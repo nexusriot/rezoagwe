@@ -43,6 +43,10 @@ class Persister(private val file: File, mode: String = "snapshot") {
         private set
     private var blocked = false
 
+    /** Successful writes, so a test can see whether changes were coalesced. */
+    @Volatile internal var saves = 0L
+        private set
+
     fun save(gen: Long, state: PersistState) {
         synchronized(lock) {
             if (gen != 0L && gen <= lastGen) return
@@ -60,6 +64,7 @@ class Persister(private val file: File, mode: String = "snapshot") {
                     if (journal.mode == "journal-sync") journal.syncDirectory()
                 }
                 lastGen = gen
+                saves++
                 health = health.copy(pending = false, durable = journal.mode == "journal-sync", lastSuccessMs = System.currentTimeMillis(), error = "")
             } catch (e: Exception) {
                 health = health.copy(error = e.message ?: e.javaClass.simpleName)

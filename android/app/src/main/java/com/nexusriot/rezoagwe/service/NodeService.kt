@@ -72,6 +72,25 @@ class NodeService : Service() {
         return START_STICKY
     }
 
+    /**
+     * Android 15 caps a dataSync foreground service at six hours per day, then
+     * calls this and expects stopSelf() within seconds — a service that does
+     * not stop is an app crash (RemoteServiceException), the whole process
+     * with it. A node meant to run indefinitely reached that every day.
+     *
+     * So stop cleanly: the roles send their goodbyes (peers drop this node at
+     * once instead of waiting out the eviction window) and the service ends.
+     * The user starts it again from the app. Moving to a service type without
+     * the cap is the lasting fix; this keeps the cap from being a crash.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        scope.launch(Dispatchers.IO) {
+            Runtime.stopNode(this@NodeService)
+            Runtime.stopBootstrap(this@NodeService)
+        }
+        stopSelf()
+    }
+
     override fun onDestroy() {
         watcher?.cancel()
         scope.coroutineContext[Job]?.cancel()

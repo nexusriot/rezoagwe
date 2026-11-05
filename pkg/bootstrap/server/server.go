@@ -32,7 +32,9 @@ type Config struct {
 
 // Server answers REGISTER and DISCOVER.
 type Server struct {
-	Model *model.Model
+	// streams caps concurrent inbound stream handlers (transport.MaxInboundStreams).
+	streams transport.StreamLimiter
+	Model   *model.Model
 
 	codec *pb.Codec
 	tr    transport.Transport
@@ -61,10 +63,11 @@ func New(cfg Config) (*Server, error) {
 		tr = udp
 	}
 	return &Server{
-		Model: model.NewModel(cfg.Port, cfg.NodeTimeout, cfg.DataPath),
-		codec: pb.NewCodec(cfg.PSK, cfg.Cluster),
-		tr:    tr,
-		stop:  make(chan struct{}),
+		Model:   model.NewModel(cfg.Port, cfg.NodeTimeout, cfg.DataPath),
+		codec:   pb.NewCodec(cfg.PSK, cfg.Cluster),
+		tr:      tr,
+		stop:    make(chan struct{}),
+		streams: transport.NewStreamLimiter(transport.MaxInboundStreams),
 	}, nil
 }
 
@@ -153,7 +156,15 @@ func (s *Server) streamLoop() {
 			if !ok {
 				return
 			}
-			go s.serveStream(conn)
+			if !s.streams.TryAcquire() {
+				log.Debugf("refuse stream from %s: %d already open", conn.RemoteAddr(), transport.MaxInboundStreams)
+				conn.Close()
+				continue
+			}
+			go func() {
+				defer s.streams.Release()
+				s.serveStream(conn)
+			}()
 		}
 	}
 }

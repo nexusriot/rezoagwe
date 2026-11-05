@@ -94,12 +94,24 @@ data class Reconciliation(
  * which reads the same for a lost compare-and-swap and a value no peer could
  * ever receive — and those need opposite answers.
  */
+/**
+ * The largest Lamport counter any replica accepts or issues, in all three
+ * ports: 2^53-1, the largest integer the JavaScript port holds exactly.
+ *
+ * The clock advances past every counter it sees, so without a ceiling one
+ * update carrying a huge counter — even one then refused for size — left the
+ * clock where no later local write could follow it, persisted, and spread to
+ * every replica by anti-entropy. Go's MaxVersionCounter.
+ */
+const val MAX_VERSION_COUNTER: Long = (1L shl 53) - 1
+
 enum class Refusal {
     NOT_REPRESENTABLE,
     UNSHIPPABLE,
     TOO_LARGE,
     TOO_MANY_KEYS,
     VERSION_MISMATCH,
+    IMPLAUSIBLE_VERSION,
     ;
 
     /** What to tell someone looking at the screen. */
@@ -112,6 +124,7 @@ enum class Refusal {
         TOO_LARGE -> "larger than this node's configured value limit"
         TOO_MANY_KEYS -> "the store is at its configured key limit"
         VERSION_MISMATCH -> "the key no longer holds the expected version"
+        IMPLAUSIBLE_VERSION -> "its version counter is beyond what the protocol carries"
     }
 }
 
@@ -304,6 +317,7 @@ class KvStore(
                     return null
                 }
             }
+            if (clock >= MAX_VERSION_COUNTER) return null
             clock++
             val version = Version(clock, nodeId)
             val entry = if (remove) {
@@ -352,6 +366,10 @@ class KvStore(
      * healthy — the one state where the counters most need to say otherwise.
      */
     fun applyWithReason(u: KVUpdate): ApplyOutcome {
+        // Checked before the clock moves: a refused update must not advance it.
+        if (u.version.counter < 0 || u.version.counter > MAX_VERSION_COUNTER) {
+            return ApplyOutcome(false, Refusal.IMPLAUSIBLE_VERSION)
+        }
         synchronized(lock) {
             if (u.version.counter > clock) clock = u.version.counter
             if (!u.deleted) {

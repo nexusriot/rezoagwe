@@ -251,3 +251,40 @@ test('an author that keeps talking is never evicted', () => {
   }
   assert.ok(tr.senders.has('busy'), 'the one author that never stopped talking was evicted');
 });
+
+// A seq is whatever the sender claims: filling the gap one entry at a time let
+// one HELLO block the main process for seconds, and one past 2^53 never return.
+test('a huge sequence jump costs at most MAX_TRACKED_GAPS', () => {
+  for (const hit of [
+    (t) => t.observe(msg('a', 3e7)),
+    (t) => t.announce('a', '10.0.0.2:3137', 3e7),
+    (t) => t.announce('a', '10.0.0.2:3137', Number.MAX_SAFE_INTEGER),
+  ]) {
+    const t = new ChatTracker();
+    t.observe(msg('a', 1));
+    const started = Date.now();
+    hit(t);
+    assert.ok(Date.now() - started < 500, 'the jump was not bounded');
+    assert.equal(t.outstanding(), MAX_TRACKED_GAPS);
+    assert.ok(t.stats()[0].lost > 0, 'gaps past the cap were not counted as lost');
+  }
+});
+
+test('a sequence past 2^53 is not gap-checked at all', () => {
+  const t = new ChatTracker();
+  t.observe(msg('a', 1));
+  assert.equal(t.observe(msg('a', 2 ** 60)), ChatOutcome.ACCEPT);
+  t.announce('a', '10.0.0.2:3137', 2 ** 60);
+  t.announce('a', '10.0.0.2:3137', 1e21);
+  assert.equal(t.outstanding(), 0);
+});
+
+// Bounding up front must give what insert-then-trim gave: newest gaps kept.
+test('the gap cap keeps the newest gaps, same as before', () => {
+  const t = new ChatTracker();
+  t.observe(msg('a', 1));
+  t.observe(msg('a', 3)); // gap {2}
+  t.observe(msg('a', 3 + MAX_TRACKED_GAPS + 10)); // gaps 4..524
+  assert.equal(t.outstanding(), MAX_TRACKED_GAPS);
+  assert.equal(t.stats()[0].lost, 10); // 4..12 plus 2
+});

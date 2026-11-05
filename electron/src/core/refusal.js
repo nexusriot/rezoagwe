@@ -33,6 +33,10 @@ class StoreRefusal extends Error {
         return 'the store is at its configured key limit';
       case REFUSAL.VERSION_MISMATCH:
         return 'the key no longer holds the expected version';
+      case REFUSAL.IMPLAUSIBLE_VERSION:
+        return 'its version or timestamps are not integers this protocol can carry';
+      case REFUSAL.CLOCK_EXHAUSTED:
+        return 'the version counter is exhausted';
       default:
         return 'refused by the store';
     }

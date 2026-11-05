@@ -598,3 +598,17 @@ func TestDurablePutAndRecovery(t *testing.T) {
 		t.Fatal("refused write mutated data")
 	}
 }
+
+// Truncation sent "0" for -ttl 500ms, which the gateway reads as no expiry.
+func TestTTLHeaderRoundsUp(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		500 * time.Millisecond:  "1",
+		time.Second:             "1",
+		1900 * time.Millisecond: "2",
+		time.Minute:             "60",
+	} {
+		if got := ttlHeader(d); got != want {
+			t.Errorf("ttlHeader(%s) = %s, want %s", d, got, want)
+		}
+	}
+}

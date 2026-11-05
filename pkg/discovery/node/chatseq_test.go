@@ -745,3 +745,57 @@ func TestAnAuthorStillServesLinesItWroteUnderAnotherAddress(t *testing.T) {
 		t.Fatalf("recovered = %d, want 1", got)
 	}
 }
+
+// A sequence number is whatever the sender claims. Filling the gap one entry
+// at a time let one datagram pin the packet loop: chat_seq 5e6 cost ~200 MB,
+// and MaxUint64 never returned at all.
+func TestChatSequenceHugeJumpIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hit  func(tr *chatTracker)
+	}{
+		{"chat line", func(tr *chatTracker) { tr.Observe(msg("a", ^uint64(0), "x")) }},
+		{"hello", func(tr *chatTracker) { tr.Announce("a", "10.0.0.2:3137", ^uint64(0)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newChatTracker()
+			tr.Observe(msg("a", 1, "one"))
+			done := make(chan struct{})
+			go func() { tc.hit(tr); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("a huge sequence jump did not return")
+			}
+			if n := tr.outstanding(); n != maxTrackedGaps {
+				t.Fatalf("outstanding = %d, want the cap %d", n, maxTrackedGaps)
+			}
+			stats := tr.Stats()
+			if len(stats) != 1 || stats[0].Lost == 0 {
+				t.Fatalf("the gaps beyond the cap were not counted as lost: %+v", stats)
+			}
+		})
+	}
+}
+
+// The bounded path must give exactly what insert-then-trim used to: the newest
+// maxTrackedGaps are asked for, everything older is lost.
+func TestChatSequenceCapKeepsTheNewestGaps(t *testing.T) {
+	tr := newChatTracker()
+	tr.Observe(msg("a", 1, "one"))
+	tr.Observe(msg("a", 3, "three"))                 // gap {2}
+	tr.Observe(msg("a", 3+maxTrackedGaps+10, "far")) // pushes 2 and 4..12 out
+	if n := tr.outstanding(); n != maxTrackedGaps {
+		t.Fatalf("outstanding = %d, want %d", n, maxTrackedGaps)
+	}
+	lo := ^uint64(0)
+	for s := range tr.senders["a"].missing {
+		lo = min(lo, s)
+	}
+	if lo != 13 { // gaps 4..524; the newest 512 are 13..524
+		t.Fatalf("oldest gap kept = %d, want 13", lo)
+	}
+	if got := tr.Stats()[0].Lost; got != 10 { // 4..12 plus the old gap 2
+		t.Fatalf("lost = %d, want 10", got)
+	}
+}

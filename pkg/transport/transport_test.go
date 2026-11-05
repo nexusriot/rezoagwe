@@ -2,7 +2,11 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -267,5 +271,58 @@ func TestReadFrameFromWidensTheDeadlineOnceTheSizeIsKnown(t *testing.T) {
 	}
 	if len(got) != len(payload) {
 		t.Fatalf("read %d bytes, want %d", len(got), len(payload))
+	}
+}
+
+// The length prefix is unauthenticated. Four bytes claiming the maximum used to
+// commit the whole MaxFrameSize before a single payload byte had arrived.
+func TestReadFrameFromDoesNotTrustTheLengthPrefix(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go func() {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], MaxFrameSize)
+		client.Write(hdr[:])
+		client.Write([]byte("only a little"))
+		client.Close()
+	}()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := ReadFrameFrom(server, time.Second)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("err = %v, want unexpected EOF", err)
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
+		t.Fatalf("a %d-byte claim allocated %d bytes before any payload", MaxFrameSize, grew)
+	}
+}
+
+func TestReadFrameFromRoundTripsALargeFrame(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	want := bytes.Repeat([]byte("x"), 3*initialFrameBuffer+7)
+	go func() {
+		WriteFrame(client, want)
+		client.Close()
+	}()
+	got, err := ReadFrameFrom(server, 5*time.Second)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("round trip: err=%v len=%d want %d", err, len(got), len(want))
+	}
+}
+
+func TestStreamLimiterRefusesPastTheCap(t *testing.T) {
+	l := NewStreamLimiter(2)
+	if !l.TryAcquire() || !l.TryAcquire() {
+		t.Fatal("could not take the first two slots")
+	}
+	if l.TryAcquire() {
+		t.Fatal("a third stream was admitted past a cap of 2")
+	}
+	l.Release()
+	if !l.TryAcquire() {
+		t.Fatal("a released slot was not reusable")
 	}
 }

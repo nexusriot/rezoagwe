@@ -1,8 +1,10 @@
 package com.nexusriot.rezoagwe.net
 
 import com.nexusriot.rezoagwe.core.NodeEngine
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -12,6 +14,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 /** One received datagram. [from] is the source the socket saw, which need not be what the sender advertises. */
@@ -138,12 +141,23 @@ class UdpTransport(
         }
     }
 
+    private val inboundStreams = Semaphore(MAX_INBOUND_STREAMS)
+
     private fun acceptLoop(server: ServerSocket) {
         while (running) {
             val conn = try {
                 server.accept()
             } catch (e: IOException) {
                 return
+            }
+            // Refused outright rather than queued, so a flood cannot also delay
+            // legitimate streams by a full timeout each.
+            if (!inboundStreams.tryAcquire()) {
+                try {
+                    conn.close()
+                } catch (_: IOException) {
+                }
+                continue
             }
             conn.soTimeout = STREAM_TIMEOUT_MS
             thread(isDaemon = true) {
@@ -152,6 +166,7 @@ class UdpTransport(
                 } catch (e: Exception) {
                     onError("handle stream", e)
                 } finally {
+                    inboundStreams.release()
                     try {
                         conn.close()
                     } catch (_: IOException) {
@@ -193,7 +208,30 @@ fun readFrame(input: InputStream): ByteArray {
     val stream = DataInputStream(input)
     val size = stream.readInt()
     if (size < 0 || size > MAX_FRAME_SIZE) throw IOException("frame exceeds maximum size")
-    val buf = ByteArray(size)
-    stream.readFully(buf)
-    return buf
+    // The length prefix is unauthenticated — the MAC is checked once the whole
+    // frame is in — so it must not decide how much memory is committed.
+    // Allocating it up front let anyone on the LAN send four bytes claiming
+    // 64 MiB per connection and run the service out of heap. Growing with the
+    // bytes that actually arrive makes a claim cost the bandwidth to back it.
+    // Go's transport.ReadFrameFrom does the same.
+    val out = ByteArrayOutputStream(minOf(size, INITIAL_FRAME_BUFFER))
+    val chunk = ByteArray(minOf(size, INITIAL_FRAME_BUFFER).coerceAtLeast(1))
+    var left = size
+    while (left > 0) {
+        val n = stream.read(chunk, 0, minOf(left, chunk.size))
+        if (n < 0) throw EOFException("stream closed after ${size - left} of $size bytes")
+        out.write(chunk, 0, n)
+        left -= n
+    }
+    return out.toByteArray()
 }
+
+/** What [readFrame] reserves before any payload has arrived. */
+private const val INITIAL_FRAME_BUFFER = 64 * 1024
+
+/**
+ * Concurrent inbound streams one transport serves. Each holds a thread, a
+ * socket and a growing buffer before anything in it is authenticated; Go's
+ * transport.MaxInboundStreams.
+ */
+const val MAX_INBOUND_STREAMS = 64

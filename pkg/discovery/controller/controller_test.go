@@ -29,8 +29,14 @@ func newRunningController(t *testing.T) *Controller {
 		t.Fatalf("new controller: %v", err)
 	}
 	c.view.App.SetScreen(tcell.NewSimulationScreen(""))
+	c.setInput() // the key bindings, as Start installs them
 	go func() { _ = c.view.App.Run() }()
-	t.Cleanup(func() { c.view.App.Stop() })
+	// refreshLoop is what key handlers signal to repaint; Start runs it too.
+	go c.refreshLoop()
+	t.Cleanup(func() {
+		close(c.done)
+		c.view.App.Stop()
+	})
 	// Let the event loop start draining the update queue before we enqueue.
 	time.Sleep(100 * time.Millisecond)
 	return c
@@ -103,22 +109,83 @@ func TestSelectedKeyStripsExpiryMarker(t *testing.T) {
 	}
 }
 
+// eventually polls cond on the event loop until it holds or 2 s pass.
+func eventually(t *testing.T, c *Controller, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var ok bool
+		onUI(t, c, func() { ok = cond() })
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// pressKeys delivers keystrokes the way a terminal does: through the event
+// loop, where key handlers run. A handler that blocks on the loop deadlocks
+// here exactly as it would in the real program.
+func pressKeys(t *testing.T, c *Controller, evs ...*tcell.EventKey) {
+	t.Helper()
+	for _, ev := range evs {
+		c.view.App.QueueEvent(ev)
+	}
+	// A frozen loop never runs this, so the watchdog in onUI catches it.
+	onUI(t, c, func() {})
+}
+
+func runeKey(r rune) *tcell.EventKey { return tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone) }
+
 func TestFilterNarrowsTheList(t *testing.T) {
 	c := newRunningController(t)
 	c.node.Set("alpha", "one", 0)
 	c.node.Set("beta", "two", 0)
 
 	runHandler(t, func() { c.setFilter("alph") })
-	var count int
-	onUI(t, c, func() { count = c.view.List.GetItemCount() })
-	if count != 1 {
-		t.Fatalf("filtered list has %d items, want 1", count)
-	}
+	eventually(t, c, "filter by key", func() bool { return c.view.List.GetItemCount() == 1 })
 
 	runHandler(t, func() { c.setFilter("two") }) // filters on values too
-	onUI(t, c, func() { count = c.view.List.GetItemCount() })
-	if count != 1 {
-		t.Fatalf("value filter matched %d items, want 1", count)
+	eventually(t, c, "filter by value", func() bool {
+		main, _ := c.view.List.GetItemText(0)
+		return c.view.List.GetItemCount() == 1 && strings.HasPrefix(main, "beta")
+	})
+}
+
+// Typing into the filter used to freeze the TUI on the first character: the
+// changed-func ran on the event loop and waited on that same loop to repaint.
+func TestTypingInTheFilterDoesNotFreezeTheUI(t *testing.T) {
+	c := newRunningController(t)
+	c.node.Set("alpha", "one", 0)
+	c.node.Set("beta", "two", 0)
+	runHandler(t, c.fillStore)
+
+	onUI(t, c, func() { c.view.App.SetFocus(c.view.Filter) })
+	pressKeys(t, c, runeKey('b'), runeKey('e'))
+	eventually(t, c, "typed filter to apply", func() bool { return c.view.List.GetItemCount() == 1 })
+
+	// Esc clears the field, which fires the same changed-func.
+	pressKeys(t, c, tcell.NewEventKey(tcell.KeyEsc, 0, tcell.ModNone))
+	eventually(t, c, "cleared filter to apply", func() bool { return c.view.List.GetItemCount() == 2 })
+}
+
+// 'a' on the key list toggled the feed by repainting from inside the handler.
+func TestActivityHotkeyDoesNotFreezeTheUI(t *testing.T) {
+	c := newRunningController(t)
+	onUI(t, c, func() { c.view.App.SetFocus(c.view.List) })
+	pressKeys(t, c, runeKey('a'))
+	if !c.activityShown() {
+		t.Fatal("'a' did not switch to the activity feed")
+	}
+	eventually(t, c, "activity feed to paint", func() bool {
+		return strings.Contains(c.view.Feed.GetText(true), "nothing replicated yet")
+	})
+	pressKeys(t, c, runeKey('a'))
+	if c.activityShown() {
+		t.Fatal("second 'a' did not switch back to chat")
 	}
 }
 
@@ -139,10 +206,10 @@ func TestFeedRendersChatAndTogglesToActivity(t *testing.T) {
 	if !c.activityShown() {
 		t.Fatal("toggle did not switch to the activity feed")
 	}
-	onUI(t, c, func() { body = c.view.Feed.GetText(true) })
-	if strings.Contains(body, "hello") {
-		t.Fatalf("activity view still shows chat: %q", body)
-	}
+	eventually(t, c, "activity view", func() bool {
+		body = c.view.Feed.GetText(true)
+		return !strings.Contains(body, "hello")
+	})
 }
 
 // Own messages, emotes and system lines must be distinguishable.

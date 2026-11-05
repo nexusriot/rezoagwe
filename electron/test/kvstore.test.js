@@ -496,3 +496,31 @@ test('a page whose last key disappears falls back to the last available page',()
  const s=new KvStore('id');for(let i=0;i<201;i++)s.write(String(i).padStart(3,'0'),'value');s.remove('200');
  const p=s.page({offset:200,limit:200});assert.equal(p.offset,0);assert.equal(p.entries.length,200);
 });
+
+// One update with a counter past 2^53 used to stick in the clock: clock++ no
+// longer moved it, every later local write shared one version, and Go refused
+// to parse the "1e+21" it was re-sent as. Mirrors Go's clockcap_test.go.
+test('an update past the counter ceiling is refused and leaves the clock alone', () => {
+  const { MAX_VERSION_COUNTER } = require('../src/core/kvstore');
+  const kv = new KvStore('me');
+  for (const counter of [1e21, MAX_VERSION_COUNTER + 2, -1, 2.5]) {
+    const r = kv.applyWithReason({ action: KVAction.SET, key: 'k', value: 'v', version: version(counter, 'evil') });
+    assert.equal(r.applied, false, `counter ${counter} applied`);
+    assert.equal(r.refusal, REFUSAL.IMPLAUSIBLE_VERSION);
+  }
+  assert.equal(kv.clock, 0);
+  assert.ok(kv.write('k', 'mine'), 'local write after a refused update');
+});
+
+test('a fractional expiry from a peer is refused, not stored and re-sent', () => {
+  const kv = new KvStore('me');
+  const r = kv.applyWithReason({ action: KVAction.SET, key: 'k', value: 'v', version: version(1, 'p'), expiresAt: 1762300000.5 });
+  assert.equal(r.refusal, REFUSAL.IMPLAUSIBLE_VERSION);
+});
+
+test('the clock stops at the ceiling instead of issuing an unrepresentable counter', () => {
+  const { MAX_VERSION_COUNTER } = require('../src/core/kvstore');
+  const kv = new KvStore('me');
+  assert.equal(kv.apply({ action: KVAction.SET, key: 'k', value: 'v', version: version(MAX_VERSION_COUNTER, 'p') }), true);
+  assert.equal(kv.write('j', 'x'), null);
+});

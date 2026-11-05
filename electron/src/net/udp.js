@@ -30,6 +30,9 @@ const DIAL_TIMEOUT_MS = 5_000;
 /** Bounds one request/response exchange on a stream. */
 const STREAM_TIMEOUT_MS = 10_000;
 
+/** Concurrent inbound streams one transport serves; matches Go's transport.MaxInboundStreams. */
+const MAX_INBOUND_STREAMS = 64;
+
 /**
  * Datagrams and streams on one port.
  *
@@ -73,7 +76,11 @@ class UdpTransport extends EventEmitter {
    */
   static async listen(port, opts = {}) {
     const host = opts.host || '0.0.0.0';
-    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    // No reuseAddr: with it a second instance on the same port bound
+    // successfully and took every unicast datagram, so two engines ran one node
+    // id with two clocks. A clean failure to bind is the right answer; UDP has
+    // no TIME_WAIT to wait out on a restart.
+    const socket = dgram.createSocket({ type: 'udp4' });
     await new Promise((resolve, reject) => {
       const onError = (e) => {
         socket.removeListener('listening', onListening);
@@ -94,6 +101,9 @@ class UdpTransport extends EventEmitter {
       server = await new Promise((resolve, reject) => {
         const srv = net.createServer();
         srv.once('error', reject);
+        // Each inbound stream holds a socket and a buffer before anything in
+        // it is authenticated; Go caps the same thing (MaxInboundStreams).
+        srv.maxConnections = MAX_INBOUND_STREAMS;
         srv.listen(bound, host, () => {
           srv.removeListener('error', reject);
           resolve(srv);
@@ -172,4 +182,5 @@ module.exports = {
   MAX_DATAGRAM_PAYLOAD,
   DIAL_TIMEOUT_MS,
   STREAM_TIMEOUT_MS,
+  MAX_INBOUND_STREAMS,
 };

@@ -80,7 +80,8 @@ func NewController(cfg node.Config, version string) (*Controller, error) {
 // Node exposes the engine so a caller can attach the HTTP gateway.
 func (c *Controller) Node() *node.Node { return c.node }
 
-// SetHTTPAddr records the gateway address for the details pane.
+// SetHTTPAddr records the gateway URL (and any warning about it) for the
+// details pane.
 func (c *Controller) SetHTTPAddr(addr string) { c.httpAdr = addr }
 
 func signal(ch chan struct{}) {
@@ -762,7 +763,10 @@ func (c *Controller) toggleFeed() *tcell.EventKey {
 	c.feedMu.Lock()
 	c.showActivity = !c.showActivity
 	c.feedMu.Unlock()
-	c.fillFeed()
+	// A key handler runs on the event loop, and fillFeed ends in a synchronous
+	// QueueUpdateDraw that only the event loop can complete: calling it here
+	// froze the whole terminal. Hand the repaint to refreshLoop instead.
+	signal(c.feedCh)
 	return nil
 }
 
@@ -943,7 +947,7 @@ func (c *Controller) fillDetails() {
 		fmt.Fprintf(c.view.Details, "[green]Data         ->[white] %s\n", c.node.Model.DataPath)
 	}
 	if c.httpAdr != "" {
-		fmt.Fprintf(c.view.Details, "[green]HTTP         ->[white] http://%s\n", c.httpAdr)
+		fmt.Fprintf(c.view.Details, "[green]HTTP         ->[white] %s\n", tview.Escape(c.httpAdr))
 	}
 }
 
@@ -1002,7 +1006,10 @@ func (c *Controller) setFilter(s string) {
 	c.filterMu.Lock()
 	c.filter = s
 	c.filterMu.Unlock()
-	c.fillStore()
+	// Called from the filter field's changed-func, i.e. on the event loop: see
+	// toggleFeed. Signalling also coalesces a burst of keystrokes into one
+	// repaint that reads the latest filter, so results never arrive out of order.
+	signal(c.kvCh)
 }
 
 func (c *Controller) fillStore() {

@@ -135,11 +135,8 @@ func (t *chatTracker) Observe(m pb.ChatMessage) chatOutcome {
 		st.last = m.Seq
 		return chatAccept
 	case m.Seq > st.last+1:
-		for s := st.last + 1; s < m.Seq; s++ {
-			st.missing[s] = 0
-		}
+		st.markMissingLocked(st.last+1, m.Seq-1)
 		st.last = m.Seq
-		st.trimLocked()
 		return chatAccept
 	}
 
@@ -172,6 +169,32 @@ func (t *chatTracker) touchLocked(st *chatSender) {
 		}
 	}
 	delete(t.senders, oldest)
+}
+
+// markMissingLocked records lo..hi (inclusive) as gaps.
+//
+// The range comes off the wire, so it is bounded by what the sender claims and
+// nothing else: inserting it one sequence at a time and trimming afterwards
+// let a single Hello with chat_seq 5e6 allocate ~200 MB on the packet loop,
+// and one with chat_seq MaxUint64 never return. Only the newest
+// maxTrackedGaps can survive trimLocked anyway, so the rest are counted as
+// lost up front — the same outcome, at a cost bounded by maxTrackedGaps.
+func (st *chatSender) markMissingLocked(lo, hi uint64) {
+	if hi < lo {
+		return
+	}
+	if span := hi - lo; span >= maxTrackedGaps {
+		skip := span - maxTrackedGaps + 1
+		st.lost += skip
+		lo += skip
+	}
+	for s := lo; ; s++ {
+		st.missing[s] = 0
+		if s == hi { // not s <= hi: hi may be MaxUint64
+			break
+		}
+	}
+	st.trimLocked()
 }
 
 // trimLocked keeps the gap set bounded by dropping the oldest, which are the
@@ -281,11 +304,8 @@ func (t *chatTracker) Announce(author, addr string, seq uint64) {
 	if seq <= st.last {
 		return
 	}
-	for s := st.last + 1; s <= seq; s++ {
-		st.missing[s] = 0
-	}
+	st.markMissingLocked(st.last+1, seq)
 	st.last = seq
-	st.trimLocked()
 }
 
 // chatPullPlan is one request to make: which author, where it lives, and which

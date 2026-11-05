@@ -647,3 +647,59 @@ func TestRepairDivergentAnswersBothReports(t *testing.T) {
 		}
 	}
 }
+
+// A web page must not be able to drive an open gateway: a cross-origin
+// text/plain POST needs no preflight, and used to write keys through /chat.
+func TestBrowserRequestsAreRefused(t *testing.T) {
+	n, base := newGateway(t)
+
+	resp := do(t, "POST", base+"/chat", "/set pwn 1", map[string]string{
+		"Origin":       "http://evil.example",
+		"Content-Type": "text/plain",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST = %d, want 403", resp.StatusCode)
+	}
+	resp = do(t, "GET", base+"/export", "", map[string]string{"Sec-Fetch-Site": "cross-site"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site cross-site = %d, want 403", resp.StatusCode)
+	}
+	if _, ok := n.Get("pwn"); ok {
+		t.Fatal("a refused request still wrote the key")
+	}
+
+	// A direct navigation (Sec-Fetch-Site: none) and a plain client are fine.
+	resp = do(t, "GET", base+"/health", "", map[string]string{"Sec-Fetch-Site": "none"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("plain GET /health = %d, want 200", resp.StatusCode)
+	}
+}
+
+// DNS rebinding: the attacker's hostname resolves to 127.0.0.1, so the request
+// is same-origin and carries no Origin — only the Host header gives it away.
+func TestLoopbackGatewayRefusesForeignHost(t *testing.T) {
+	_, base := newGateway(t)
+	req, _ := http.NewRequest("GET", base+"/export", nil)
+	req.Host = "evil.example:48080"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("rebinding Host = %d, want 421", resp.StatusCode)
+	}
+	for _, h := range []string{"localhost:1", "LOCALHOST", "127.0.0.1:9", "[::1]:9", "a.localhost"} {
+		if !loopbackHost(h) {
+			t.Errorf("loopbackHost(%q) = false", h)
+		}
+	}
+	for _, h := range []string{"evil.example", "10.0.0.1:80", "localhost.evil.example"} {
+		if loopbackHost(h) {
+			t.Errorf("loopbackHost(%q) = true", h)
+		}
+	}
+}

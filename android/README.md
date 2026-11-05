@@ -473,6 +473,41 @@ node bound to `[::]` on a host with IPv6 privacy addresses answers from a
 temporary address, so peers report it as "never answered" while it replicates
 (MANUAL §3 says to bind the advertised address).
 
+### 2026-11-05 — the hardening round, a tablet, the desktop client and Go
+
+The PRITOM M10 (Android 16), the desktop client and two Go peers plus a Go
+rendezvous on one LAN, cluster `e2elab`, run against the hardening fixes (the
+bounded chat-gap tracker, the 2^53 version ceiling, grow-as-received streams,
+debounced persistence). Happy path held on every pair: joins through the host
+rendezvous and through the **tablet's** rendezvous, writes and deletes from each
+UI reaching the other three, a Unicode key with a multi-line value, chat both
+ways with `/me` and per-author sequence numbers, the graph complete, and
+`/consistency` agreeing across all four on digest v2. Corner cases: a 2 MB value
+over the stream path, byte-identical everywhere; a fractional desktop TTL
+reaching Go as whole seconds; guarded edits refused on both clients; a desktop
+partition with conflicting writes and a delete converging without resurrection;
+a real Wi-Fi outage with writes and chat on both sides, healed by anti-entropy
+and chat pulls; a hard `force-stop` after a 100-key burst, recovered from the
+journal with the same identity (11 journal records where the old code wrote
+one per change); a draft surviving rotation; a second desktop launch refused.
+
+It found two defects, both fixed with tests:
+
+- **A Wi-Fi drop turned the node's own address into `127.0.0.1`.** The
+  advertised host was re-detected on every read and fell back to loopback with
+  no interface up, so the status bar showed it and every chat line written
+  during the outage carried sender `127.0.0.1:3137` into every peer's log.
+  `StickyHost` (and `stickyHost` on the desktop, which had the same getter)
+  keeps the last real address through an outage and still follows a real
+  change.
+- **A refused guarded write on the Keys screen was invisible.** The notice was
+  the list's first item, and a lazy list keeps its scroll anchored to the row on
+  screen, so it appeared just out of view and the edit seemed to vanish. It now
+  sits above the list; `LazyListNoticeTest` keeps it out of lazy lists.
+
+Not verified here: the Android 15 six-hour `dataSync` timeout handler, which
+needs six hours of runtime to reach.
+
 ## Known gaps
 
 * The battery cost of the 10 s gossip tick is still unmeasured; **Diag**

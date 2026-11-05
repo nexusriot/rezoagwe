@@ -295,6 +295,14 @@ all POST requests, including non-mutating repair and restore previews.
 The token goes in `Authorization: Bearer <token>` or `X-Rezoagwe-Token`. There is
 deliberately no exemption for health checks.
 
+Requests from a browser are always refused: anything carrying an `Origin`
+header (or a cross-site `Sec-Fetch-Site`) gets `403`, and a gateway bound to a
+loopback address also refuses a `Host` that is not `localhost` or a loopback IP
+(`421`). That keeps a web page from driving an open gateway on your machine.
+`curl`, `rezoagwectl` and Prometheus are unaffected. Note that `-http :8080`
+listens on every interface; use `-http 127.0.0.1:8080` unless the gateway is
+meant to be reached from elsewhere, and set a token if it is.
+
 ---
 
 ## 6. `rezoagwectl`
@@ -322,7 +330,14 @@ rezoagwectl chat
 ```
 
 Exit codes are meant to be branched on: `0` ok, `1` error, `2` no such key,
-`3` version mismatch, `4` replicas disagree.
+`3` version mismatch, `4` replicas disagree. An error is never reported
+with `0` — a failed write of the output (an `export` to a full disk, say)
+exits `1`. `export <file>` writes a temporary file and renames it, so a failed
+export leaves the previous backup intact.
+
+`-ttl` is sent in whole seconds, rounded **up**: `-ttl 500ms` expires after one
+second rather than never. A negative `-ttl` is an error. `rezoagwectl activity`
+prints the node's replication feed.
 
 > `ls` prints `key<TAB>value`, not just keys — piping `ls` with a 2 MB value in
 > the store will print the 2 MB. Use a prefix.

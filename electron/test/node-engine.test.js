@@ -75,3 +75,16 @@ test('the desktop refuses an IPv6 advertise host out loud, since its sockets are
  assert.equal(S.sanitize({...S.DEFAULTS,advertiseHost:'192.168.1.5'}).advertiseHost,'192.168.1.5');
  assert.deepEqual(S.refusals({...S.DEFAULTS,advertiseHost:'192.168.1.5'}),[]);
 });
+
+// A TTL of 1.5 produced expires_at 1762300000.5, which Go and Kotlin refuse to
+// parse — taking the whole KV batch or state sync that carried it with it.
+test('a fractional TTL becomes whole seconds on the wire', async () => {
+  const e = new NodeEngine({}, null);
+  e.now = () => 1_762_300_000_000;
+  const u = await e.set('k', 'v', 1.5);
+  assert.equal(u.expiresAt, 1_762_300_002);
+  assert.ok(Number.isSafeInteger(u.expiresAt));
+  const wire = JSON.stringify(W.encodeKVUpdate(u));
+  assert.doesNotMatch(wire, /\.\d/);
+  await assert.rejects(() => e.set('k', 'v', -1), RangeError);
+});

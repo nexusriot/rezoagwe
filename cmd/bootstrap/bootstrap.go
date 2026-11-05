@@ -36,6 +36,12 @@ func main() {
 		return
 	}
 
+	if *timeout <= 0 {
+		// A non-positive window evicts every node on each sweep.
+		fmt.Fprintln(os.Stderr, "-timeout must be positive")
+		os.Exit(1)
+	}
+
 	closeLog, err := setupLogging(*debug, *logFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "logging:", err)

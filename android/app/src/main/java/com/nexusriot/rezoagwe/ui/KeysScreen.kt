@@ -80,47 +80,52 @@ fun KeysScreen(node: NodeEngine) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            // Room for the button that would otherwise sit on the last row.
-            contentPadding = PaddingValues(bottom = 88.dp),
-        ) {
+        // The notice sits above the list, not in it. As the list's first item it
+        // was inserted above whatever row was on screen, and a LazyColumn keeps
+        // its scroll anchored to that row's key — so the refusal appeared just
+        // out of view and the edit seemed to vanish without a word. Found on
+        // the M10 with the list at its very top.
+        Column(modifier = Modifier.fillMaxSize()) {
             notice?.let { text ->
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.errorContainer)
-                            .clickable { notice = null }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = text,
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Text(
-                            text = "Dismiss",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                    }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .clickable { notice = null }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = text,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Text(
+                        text = "Dismiss",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
                 }
             }
-            items(entries, key = { it.key }) { entry ->
-                KeyRow(
-                    entry = entry,
-                    onEdit = {
-                        editingKey = entry.key
-                        editingVersionCounter = entry.version.counter
-                        editingVersionNode = entry.version.node
-                    },
-                    onHistory = { historyOf = entry.key },
-                    onDelete = { confirmDelete = entry.key },
-                )
-                HorizontalDivider()
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                // Room for the button that would otherwise sit on the last row.
+                contentPadding = PaddingValues(bottom = 88.dp),
+            ) {
+                items(entries, key = { it.key }) { entry ->
+                    KeyRow(
+                        entry = entry,
+                        onEdit = {
+                            editingKey = entry.key
+                            editingVersionCounter = entry.version.counter
+                            editingVersionNode = entry.version.node
+                        },
+                        onHistory = { historyOf = entry.key },
+                        onDelete = { confirmDelete = entry.key },
+                    )
+                    HorizontalDivider()
+                }
             }
         }
         FloatingActionButton(

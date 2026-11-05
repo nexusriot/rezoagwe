@@ -116,6 +116,9 @@ var (
 	ErrTooManyKeys     = errors.New("store is at its configured key limit")
 	ErrVersionMismatch = errors.New("key does not hold the expected version")
 	ErrClockExhausted  = errors.New("version counter exhausted")
+	// ErrImplausibleVersion refuses a remote update whose counter is past
+	// MaxVersionCounter. See that constant.
+	ErrImplausibleVersion = errors.New("version counter beyond the protocol maximum")
 	// ErrUnshippable is not a configured limit but a fact about the protocol:
 	// a value this large cannot be replicated by any path. The datagram
 	// refuses it on size, the stream refuses the frame, and a state sync
@@ -458,7 +461,7 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 	if opt.AfterCounter > nextClock {
 		nextClock = opt.AfterCounter
 	}
-	if nextClock == ^uint64(0) {
+	if nextClock >= MaxVersionCounter {
 		kv.mu.Unlock()
 		return pb.KVUpdate{}, ErrClockExhausted
 	}
@@ -494,6 +497,18 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 	return u, nil
 }
 
+// MaxVersionCounter is the largest Lamport counter any replica will accept or
+// issue: 2^53-1, the largest integer the JavaScript port can hold exactly.
+//
+// The clock advances past every counter it sees, so without a ceiling one
+// update carrying MaxUint64 — even one then refused for size — left the clock
+// exhausted and every later local write failing with ErrClockExhausted. The
+// clock is persisted and the entry spreads by anti-entropy, so one packet
+// disabled writes on every replica, across restarts. No real cluster comes
+// near 2^53 writes; a counter past it is a fault or an attack, and refusing it
+// costs nothing legitimate.
+const MaxVersionCounter = 1<<53 - 1
+
 // Apply merges a remote update under last-write-wins and reports whether it
 // changed local state. The Lamport clock is advanced past any counter seen so
 // this node's later writes sort after it.
@@ -516,6 +531,9 @@ func (kv *KVStore) Apply(u pb.KVUpdate) bool {
 func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	if err := representable(u.Key, u.Value, u.Action != pb.KVDelete); err != nil {
 		return false, err
+	}
+	if u.Version.Counter > MaxVersionCounter {
+		return false, ErrImplausibleVersion
 	}
 	kv.mu.Lock()
 	if u.Version.Counter > kv.clock {

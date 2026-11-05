@@ -249,7 +249,24 @@ function forwardEvents() {
   runtime.on('warning', (text) => send('toast', { kind: 'warn', text }));
 }
 
+// One instance per profile. A second launch used to start a second engine on
+// the same profile: it bound the same UDP port and took every datagram, ran
+// the same node id with an independent clock (equal versions holding different
+// values — a permanent split), and renamed the same state file. The lock is
+// held per userData directory, so --user-data-dir still allows separate runs.
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!primaryInstance) return;
   runtime = new Runtime(app.getPath('userData'));
   registerIpc();
   forwardEvents();
@@ -259,6 +276,12 @@ app.whenReady().then(async () => {
   const s = runtime.settings;
   if (s.autoStartBootstrap) await runtime.startBootstrap();
   if (s.autoStartNode) await runtime.startNode();
+}).catch((e) => {
+  // An exception here (a corrupt profile file, say) used to be an unhandled
+  // rejection: no window, no message, a process that just sat there.
+  console.error('startup failed:', e);
+  dialog.showErrorBox('Rezoagwe could not start', String(e && e.stack || e));
+  app.exit(1);
 });
 
 app.on('window-all-closed', () => {

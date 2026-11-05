@@ -6,6 +6,7 @@
 package transport
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -132,12 +133,52 @@ func ReadFrameFrom(conn net.Conn, base time.Duration) ([]byte, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(StreamDeadline(base, int(n)))); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(conn, buf); err != nil {
+	// The length prefix is unauthenticated — the MAC is checked only once the
+	// whole frame is in — so it must not decide how much memory is committed.
+	// Allocating it up front let anyone who could reach the port send four
+	// bytes claiming 64 MiB and hold that much for the whole deadline, once per
+	// connection. Growing the buffer as bytes actually arrive makes a claim
+	// cost the claimant the bandwidth to back it.
+	var buf bytes.Buffer
+	buf.Grow(int(min(n, initialFrameBuffer)))
+	if _, err := io.CopyN(&buf, conn, int64(n)); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
-	return buf, nil
+	return buf.Bytes(), nil
 }
+
+// initialFrameBuffer is what ReadFrameFrom reserves before any payload has
+// arrived; anything larger grows with the bytes received.
+const initialFrameBuffer = 64 << 10
+
+// MaxInboundStreams bounds how many inbound streams one process serves at
+// once. Each holds a goroutine, a socket and up to a frame of buffer for as
+// long as its deadline allows, before anything about it is authenticated.
+const MaxInboundStreams = 64
+
+// StreamLimiter is a counting semaphore for inbound stream handlers.
+type StreamLimiter chan struct{}
+
+// NewStreamLimiter returns a limiter admitting n concurrent streams.
+func NewStreamLimiter(n int) StreamLimiter { return make(StreamLimiter, n) }
+
+// TryAcquire takes a slot without waiting, reporting whether one was free.
+// Refusing outright, rather than queueing, keeps a flood from also delaying
+// the legitimate streams behind it for a full deadline each.
+func (l StreamLimiter) TryAcquire() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Release frees a slot taken by TryAcquire.
+func (l StreamLimiter) Release() { <-l }
 
 // WriteFrameTo writes one frame, giving the connection a deadline in
 // proportion to what it carries.

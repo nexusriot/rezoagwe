@@ -140,3 +140,42 @@ test('dialing a port nothing listens on rejects instead of hanging', async () =>
   await assert.rejects(t.dial('127.0.0.1:1'), /ECONNREFUSED|timed out/);
   await t.close();
 });
+
+// Re-concatenating the whole buffer on every chunk was quadratic: a 64 MB
+// frame in 64 KiB chunks cost ten seconds of synchronous copying, pre-auth.
+test('FrameReader assembles a large frame in linear time', () => {
+  const { FrameReader: Reader, frameWithLength: frame } = require('../src/net/framing');
+  const payload = Buffer.alloc(32 << 20, 7);
+  const wire = frame(payload);
+  const reader = new Reader();
+  const started = Date.now();
+  let got = [];
+  for (let off = 0; off < wire.length; off += 64 << 10) got = got.concat(reader.push(wire.subarray(off, off + (64 << 10))));
+  assert.ok(Date.now() - started < 1500, `took ${Date.now() - started} ms`);
+  assert.equal(got.length, 1);
+  assert.ok(got[0].equals(payload));
+  assert.equal(reader.buffered, 0);
+});
+
+test('FrameReader handles a header split across chunks and back-to-back frames', () => {
+  const { FrameReader: Reader, frameWithLength: frame } = require('../src/net/framing');
+  const wire = Buffer.concat([frame(Buffer.from('one')), frame(Buffer.from('two!'))]);
+  const reader = new Reader();
+  const out = [];
+  for (const b of wire) out.push(...reader.push(Buffer.from([b])));
+  assert.deepEqual(out.map(String), ['one', 'two!']);
+});
+
+// Found on hardware: a network drop made the node's own address 127.0.0.1 and
+// stamped it on every chat line written during the outage.
+test('stickyHost keeps the last real address through an outage', () => {
+  const { stickyHost } = require('../src/net/addr');
+  let detected = '192.168.88.65';
+  const host = stickyHost(() => detected);
+  assert.equal(host(), '192.168.88.65');
+  detected = '127.0.0.1';
+  assert.equal(host(), '192.168.88.65');
+  detected = '10.0.0.7';
+  assert.equal(host(), '10.0.0.7');
+  assert.equal(stickyHost(() => '127.0.0.1')(), '127.0.0.1');
+});

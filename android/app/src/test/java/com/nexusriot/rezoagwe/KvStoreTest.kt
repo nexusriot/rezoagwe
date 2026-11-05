@@ -2,6 +2,7 @@ package com.nexusriot.rezoagwe
 
 import com.nexusriot.rezoagwe.core.KvStore
 import com.nexusriot.rezoagwe.core.Limits
+import com.nexusriot.rezoagwe.core.MAX_VERSION_COUNTER
 import com.nexusriot.rezoagwe.core.Refusal
 import com.nexusriot.rezoagwe.core.WriteOptions
 import com.nexusriot.rezoagwe.proto.Digest
@@ -368,5 +369,26 @@ class KvStoreTest {
             assertNotNull("refused ${value.toByteArray().toList()}", kv.write("k:$value", value))
             assertEquals(value, kv.get("k:$value"))
         }
+    }
+
+    // Mirrors Go's clockcap_test.go: one update with a huge counter used to
+    // leave the clock where no later local write could follow it.
+    @Test
+    fun `an update past the counter ceiling is refused and leaves writes working`() {
+        val kv = KvStore("me")
+        for (c in listOf(Long.MAX_VALUE, MAX_VERSION_COUNTER + 1, -1L)) {
+            val out = kv.applyWithReason(KVUpdate(KVAction.SET, "k", "v", Version(c, "evil")))
+            assertFalse(out.applied)
+            assertEquals(Refusal.IMPLAUSIBLE_VERSION, out.refusal)
+        }
+        assertNotNull("local write after a refused update", kv.write("k", "mine"))
+        assertEquals(1L, kv.entry("k")!!.version.counter)
+    }
+
+    @Test
+    fun `the clock stops at the ceiling instead of overflowing`() {
+        val kv = KvStore("me")
+        assertTrue(kv.apply(KVUpdate(KVAction.SET, "k", "v", Version(MAX_VERSION_COUNTER, "p"))))
+        assertNull(kv.write("j", "x"))
     }
 }

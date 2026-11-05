@@ -42,6 +42,7 @@ import java.net.Socket
 import java.util.UUID
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +55,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 
 private const val CHAT_RING = 500
+
+/** How long a change waits for others to share its state-file write; Go's 250 ms flush. */
+internal const val PERSIST_DEBOUNCE_MS = 250L
 private const val ACTIVITY_RING = 300
 private const val STATE_SYNC_CHAT_LINES = 200
 
@@ -164,6 +168,8 @@ class NodeEngine(
         private set
 
     private val persister = dataFile?.let { Persister(it, config.durability) }
+    private val persistDirty = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val flushLock = Any()
     private val repairSlots = java.util.concurrent.Semaphore(2)
     private val peerLimits = java.util.concurrent.ConcurrentHashMap<String, com.nexusriot.rezoagwe.proto.StoreLimits>()
     val nodeId: String
@@ -236,7 +242,10 @@ class NodeEngine(
     private val _topology = MutableStateFlow(Topology())
     val topology: StateFlow<Topology> = _topology.asStateFlow()
 
-    val addr: String get() = joinHostPort(config.advertiseHost.ifEmpty { localIpv4() }, config.port)
+    val addr: String get() = joinHostPort(config.advertiseHost.ifEmpty { autoHost.current() }, config.port)
+
+    /** The detected LAN address, kept through an outage; see [StickyHost]. */
+    private val autoHost = StickyHost { localIpv4() }
 
     /**
      * The source address a rendezvous service last observed this node arriving
@@ -286,7 +295,12 @@ class NodeEngine(
             chatGaps.seed(saved.chat)
         }
         store.setOnChange(::persist)
-        if (saved == null || saved.nodeId != nodeId) persist()
+        // A new identity is written at once rather than debounced: until it is
+        // on disk, a crash would mint yet another one.
+        if (saved == null || saved.nodeId != nodeId) {
+            persistDirty.set(true)
+            flushPersistence()
+        }
         publishAll()
     }
 
@@ -317,13 +331,21 @@ class NodeEngine(
     internal fun awaitJoined() = kotlinx.coroutines.runBlocking { joinJob?.join() }
 
     fun stop() {
-        val tr = synchronized(lock) { transport } ?: return
+        // Pending state is written even when the node is not running: a stopped
+        // engine is what Runtime replaces on a profile switch, and it reads
+        // persistenceHealth() straight after this to decide whether it may.
+        val tr = synchronized(lock) { transport }
+        if (tr == null) {
+            flushPersistence()
+            return
+        }
         // Announce first: peers drop us at once instead of waiting out the
         // eviction timeout.
         broadcast(Kind.GOODBYE, Goodbye(from = addr, nick = nick))
         jobs.forEach { it.cancel() }
         jobs.clear()
         tr.close()
+        flushPersistence()
         // Membership is what the socket learned, so it dies with the socket. Keeping
         // it left the peer list and the graph claiming a live cluster, frozen at
         // "seen 0s ago", for a node that had stopped listening.
@@ -1714,9 +1736,51 @@ class NodeEngine(
 
     // ---- persistence & publishing --------------------------------------
 
+    /** Successful state-file writes so far (0 without a data file). */
+    internal fun persistWrites(): Long = persister?.saves ?: 0
+
     fun persistenceHealth(): PersistenceHealth = persister?.health ?: PersistenceHealth(enabled = false)
 
+    /**
+     * Marks the state dirty and schedules one write [PERSIST_DEBOUNCE_MS] from
+     * now; everything else that changes before then rides along.
+     *
+     * Every change used to rewrite the whole store and chat synchronously, on
+     * whatever thread made it — usually the UDP reader. A state sync applies
+     * entries one at a time, so N entries cost N full rewrites (O(N²) bytes),
+     * and a 64-entry KV batch was 64 rewrites while the socket buffer filled
+     * and heartbeats were dropped: peers evicted the node and it flapped in and
+     * out of the cluster. Go coalesces the same way (its flushLoop, 250 ms).
+     *
+     * The trade is the same as Go's: a process killed outright can lose up to
+     * one debounce interval of work, which anti-entropy recovers from any peer
+     * that received it. [stop] and [flushPersistence] write synchronously.
+     */
     private fun persist() {
+        if (persister == null) return
+        if (persistDirty.compareAndSet(false, true)) {
+            scope.launch(Dispatchers.IO) {
+                delay(PERSIST_DEBOUNCE_MS)
+                flushPersistence()
+            }
+        }
+    }
+
+    /**
+     * Writes pending state now, if there is any. Safe from any thread; a
+     * concurrent scheduled flush finds nothing left to do.
+     */
+    fun flushPersistence() {
+        synchronized(flushLock) {
+            // Cleared before the snapshot is taken: a change that lands while
+            // this write is in progress marks the state dirty again and
+            // schedules its own write rather than being lost.
+            if (!persistDirty.getAndSet(false)) return
+            writeState()
+        }
+    }
+
+    private fun writeState() {
         val p = persister ?: return
         val gen: Long
         val state: PersistState

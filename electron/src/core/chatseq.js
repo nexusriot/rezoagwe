@@ -88,7 +88,9 @@ class ChatTracker {
    * sender that does not number its lines would invent losses on every hop.
    */
   observe(m) {
-    if (!m.seq) return ChatOutcome.ACCEPT;
+    // A seq past 2^53 cannot be counted exactly here; treat it as unsequenced
+    // rather than let float arithmetic invent or swallow gaps.
+    if (!m.seq || !Number.isSafeInteger(m.seq) || m.seq < 0) return ChatOutcome.ACCEPT;
     const author = m.node || m.sender;
     if (!author) return ChatOutcome.ACCEPT;
 
@@ -110,9 +112,8 @@ class ChatTracker {
       return ChatOutcome.ACCEPT;
     }
     if (m.seq > st.last + 1) {
-      for (let s = st.last + 1; s < m.seq; s++) st.missing.set(s, 0);
+      this.#markMissing(st, st.last + 1, m.seq - 1);
       st.last = m.seq;
-      this.#trim(st);
       return ChatOutcome.ACCEPT;
     }
 
@@ -131,6 +132,27 @@ class ChatTracker {
    * likely to still be in the author's ring. They are counted as lost rather
    * than forgotten silently.
    */
+  /**
+   * Records lo..hi (inclusive) as gaps, at a cost bounded by MAX_TRACKED_GAPS.
+   *
+   * The range is whatever the sender claims. Filling it one entry at a time
+   * and trimming afterwards let a single HELLO with chat_seq 3e7 block the
+   * main process for seconds and grow a Map to V8's limit, and one at or past
+   * 2^53 never returned (s++ stops advancing). Only the newest
+   * MAX_TRACKED_GAPS survive #trim anyway, so the rest are counted as lost
+   * up front — the same outcome.
+   */
+  #markMissing(st, lo, hi) {
+    if (hi < lo) return;
+    if (hi - lo >= MAX_TRACKED_GAPS) {
+      const skip = hi - lo - MAX_TRACKED_GAPS + 1;
+      st.lost += skip;
+      lo += skip;
+    }
+    for (let s = lo; s <= hi; s++) st.missing.set(s, 0);
+    this.#trim(st);
+  }
+
   #trim(st) {
     if (st.missing.size <= MAX_TRACKED_GAPS) return;
     const drop = [...st.missing.keys()].sort((a, b) => a - b).slice(0, st.missing.size - MAX_TRACKED_GAPS);
@@ -194,6 +216,7 @@ class ChatTracker {
    */
   announce(author, addr, seq) {
     if (!author) return;
+    if (seq !== undefined && seq !== null && !Number.isSafeInteger(seq)) return;
     const st = this.senders.get(author);
     if (!st) {
       const fresh = { addr, last: seq || 0, missing: new Map(), lost: 0, recovered: 0, touched: 0 };
@@ -204,9 +227,8 @@ class ChatTracker {
     if (addr) st.addr = addr;
     this.#touch(st);
     if (!seq || seq <= st.last) return;
-    for (let s = st.last + 1; s <= seq; s++) st.missing.set(s, 0);
+    this.#markMissing(st, st.last + 1, seq);
     st.last = seq;
-    this.#trim(st);
   }
 
   /**

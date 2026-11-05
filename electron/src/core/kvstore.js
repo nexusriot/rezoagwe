@@ -18,7 +18,23 @@ const REFUSAL = Object.freeze({
   TOO_LARGE: 'too-large',
   TOO_MANY_KEYS: 'too-many-keys',
   VERSION_MISMATCH: 'version-mismatch',
+  IMPLAUSIBLE_VERSION: 'implausible-version',
+  CLOCK_EXHAUSTED: 'clock-exhausted',
 });
+
+/**
+ * The largest Lamport counter any replica accepts or issues, in all three
+ * ports: 2^53-1, the largest integer a JavaScript number holds exactly.
+ *
+ * The clock advances past every counter it sees. A counter of 1e21 used to
+ * stick here — `clock++` no longer changed it, so every later local write got
+ * the same version and lost LWW, and it was encoded as "1e+21", which a Go
+ * peer refuses to parse — and it was persisted. Go's MaxVersionCounter.
+ */
+const MAX_VERSION_COUNTER = Number.MAX_SAFE_INTEGER;
+
+/** Whether a wire integer is one this store can hold exactly (0..2^53-1). */
+const wireInt = (n) => Number.isSafeInteger(n) && n >= 0;
 
 /**
  * Whether a string survives a round trip through the wire unchanged.
@@ -282,6 +298,7 @@ class KvStore {
         return null;
       }
     }
+    if (this.clock >= MAX_VERSION_COUNTER) return null;
     this.clock++;
     const ver = version(this.clock, this.nodeId);
     const e = remove
@@ -316,6 +333,13 @@ class KvStore {
    * ordinary stale case.
    */
   applyWithReason(u) {
+    // Checked before the clock moves: a refused update must not advance it.
+    // expires_at / deleted_at are held to the same rule, because a fraction
+    // there is re-sent to Go and Kotlin peers, which refuse the whole batch.
+    if (!wireInt(u.version.counter) || u.version.counter > MAX_VERSION_COUNTER
+      || !wireInt(u.expiresAt || 0) || !wireInt(u.deletedAt || 0)) {
+      return { applied: false, refusal: REFUSAL.IMPLAUSIBLE_VERSION };
+    }
     if (u.version.counter > this.clock) this.clock = u.version.counter;
     // Enforced against a peer as well as a local writer: a limit that the node
     // it protects is the only one unable to fill is not a limit.
@@ -603,4 +627,4 @@ class KvStore {
   }
 }
 
-module.exports = { KvStore, HISTORY_PER_KEY, REFUSAL, bucketOf, representable, wtf8 };
+module.exports = { KvStore, HISTORY_PER_KEY, REFUSAL, MAX_VERSION_COUNTER, bucketOf, representable, wtf8 };

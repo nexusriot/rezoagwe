@@ -186,7 +186,9 @@ func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
 	before := n.CheckConsistency()
 	floor := before.Clock
 	for _, peer := range before.Peers {
-		if peer.Reachable && peer.Clock > floor {
+		// A peer's clock is its own claim; one past the protocol maximum
+		// would make every re-stamp below fail with ErrClockExhausted.
+		if peer.Reachable && peer.Clock > floor && peer.Clock < model.MaxVersionCounter {
 			floor = peer.Clock
 		}
 	}

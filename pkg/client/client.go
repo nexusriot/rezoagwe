@@ -209,8 +209,11 @@ func (c *Client) Put(key, value string, opt PutOptions) (string, error) {
 	if opt.Durable {
 		headers["X-Rezoagwe-Durability"] = "durable"
 	}
+	if opt.TTL < 0 {
+		return "", fmt.Errorf("ttl must not be negative, got %s", opt.TTL)
+	}
 	if opt.TTL > 0 {
-		headers["X-Rezoagwe-TTL"] = strconv.Itoa(int(opt.TTL.Seconds()))
+		headers["X-Rezoagwe-TTL"] = ttlHeader(opt.TTL)
 	}
 	if opt.IfMatch != "" {
 		headers["If-Match"] = opt.IfMatch
@@ -680,4 +683,16 @@ func (c *Client) ApplyRestore(id string, keys []string) (node.RepairReport, erro
 	var out node.RepairReport
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	return out, err
+}
+
+// ttlHeader renders a TTL in the whole seconds the gateway takes, rounding up.
+// Truncating sent "0" for anything under a second, which the gateway reads as
+// "no expiry" — so `-ttl 500ms` wrote a key that never expired — and shaved
+// the fraction off every other TTL.
+func ttlHeader(d time.Duration) string {
+	secs := int64(d / time.Second)
+	if d%time.Second != 0 {
+		secs++
+	}
+	return strconv.FormatInt(secs, 10)
 }

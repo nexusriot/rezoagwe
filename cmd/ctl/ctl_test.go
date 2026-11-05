@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -128,5 +131,41 @@ func TestExitCodesAreDistinct(t *testing.T) {
 			t.Errorf("%q and %q share exit code %d", name, other, code)
 		}
 		seen[code] = name
+	}
+}
+
+// A failed write of the output used to print an error and still exit 0.
+func TestAnErrorIsNeverExitOK(t *testing.T) {
+	if got := exitCode(exitOK, errors.New("write: no space left on device")); got != exitError {
+		t.Fatalf("exitOK + error = %d, want %d", got, exitError)
+	}
+	if got := exitCode(exitNotFound, errors.New("no such key")); got != exitNotFound {
+		t.Fatalf("a specific failure code was overwritten: %d", got)
+	}
+	if got := exitCode(exitOK, nil); got != exitOK {
+		t.Fatalf("success = %d", got)
+	}
+}
+
+// An export that fails must leave the previous backup intact.
+func TestWriteFileAtomicKeepsTheOldFileOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "backup.json")
+	if err := writeFileAtomic(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "missing-dir", "x.json"), []byte("new"), 0o644); err == nil {
+		t.Fatal("writing into a missing directory succeeded")
+	}
+	if err := writeFileAtomic(path, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != "new" {
+		t.Fatalf("content = %q", got)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("temp files left behind: %v", entries)
 	}
 }

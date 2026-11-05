@@ -75,6 +75,9 @@ type Server struct {
 	http *http.Server
 	addr string
 	cfg  Config
+	// loopback is set when the listener only accepts local connections, which
+	// is what lets refuseBrowsers pin the Host header.
+	loopback bool
 }
 
 // Serve starts the gateway and returns immediately.
@@ -95,6 +98,7 @@ func Serve(cfg Config, n *node.Node) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{node: n, addr: ln.Addr().String(), cfg: cfg}
+	s.loopback = isLoopbackListener(ln.Addr())
 	s.http = &http.Server{
 		Handler:           s.mux(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -148,7 +152,65 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("GET /topology", s.handleTopology)
 	mux.HandleFunc("GET /diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("GET /consistency", s.handleConsistency)
-	return s.count(s.authenticate(s.guardWrites(mux)))
+	return s.count(s.refuseBrowsers(s.authenticate(s.guardWrites(mux))))
+}
+
+// refuseBrowsers keeps web pages off the gateway.
+//
+// With no token (the default) every route is open to anything that can reach
+// the port — and a browser on the same machine can always reach 127.0.0.1. A
+// page the user merely visits could send a "simple" cross-origin POST (a
+// text/plain body needs no CORS preflight) to /import, /repair or /chat and
+// rewrite the cluster, without ever reading a response. DNS rebinding goes
+// further: the page's own hostname is re-pointed at 127.0.0.1, the request is
+// then same-origin, and GET /export can be read back.
+//
+// No legitimate client of this gateway is a browser — rezoagwectl, the Go
+// client, curl and Prometheus send no Origin — so:
+//   - any request carrying an Origin header, or a Sec-Fetch-Site other than
+//     "none", is refused;
+//   - on a loopback-only listener the Host header must name a loopback
+//     address or "localhost", which is what defeats rebinding there.
+//
+// A gateway bound to a LAN address cannot know every name it is reached by,
+// so only the first rule applies to it; that is what -http-token is for.
+func (s *Server) refuseBrowsers(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" {
+			writeErr(w, http.StatusForbidden, "browser requests are refused (Origin %q)", r.Header.Get("Origin"))
+			return
+		}
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "none" {
+			writeErr(w, http.StatusForbidden, "browser requests are refused (Sec-Fetch-Site %q)", site)
+			return
+		}
+		if s.loopback && !loopbackHost(r.Host) {
+			writeErr(w, http.StatusMisdirectedRequest, "host %q is not this loopback gateway", r.Host)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// isLoopbackListener reports whether addr is bound to a loopback IP (and so
+// not to a wildcard or a LAN address).
+func isLoopbackListener(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP != nil && tcp.IP.IsLoopback()
+}
+
+// loopbackHost reports whether a Host header names this machine by a loopback
+// literal or "localhost", with or without a port.
+func loopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) count(h http.Handler) http.Handler {

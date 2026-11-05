@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +46,7 @@ store
   ls [prefix]               list keys
   watch [prefix]            stream changes as they happen
   history <key>             the recorded versions of a key
+  activity                  the node's replication feed
 
 cluster
   peers                     who this node can see
@@ -144,7 +146,47 @@ func run() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rezoagwectl:", err)
 	}
+	return exitCode(code, err)
+}
+
+// exitCode never reports success alongside an error. Many commands end in
+// `return exitOK, writeJSON(...)` or `return exitOK, os.WriteFile(...)`, so a
+// failed write of the output — an export to a full or read-only disk — printed
+// an error and exited 0, and a cron backup recorded a backup that never
+// happened.
+func exitCode(code int, err error) int {
+	if err != nil && code == exitOK {
+		return exitError
+	}
 	return code
+}
+
+// writeFileAtomic replaces path only once the new content is safely on disk.
+// Writing in place truncated the previous export first, so an error partway
+// through (ENOSPC, Ctrl+C) destroyed the last good backup along with the new
+// one.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name) // a no-op once the rename has happened
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, perm); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // splitArgs separates the command and its positionals from flags that may
@@ -487,7 +529,12 @@ func (c *command) export() (int, error) {
 		return codeFor(err), err
 	}
 	if path := c.arg(0); path != "" {
-		return exitOK, os.WriteFile(path, data, 0o644)
+		if err := writeFileAtomic(path, data, 0o644); err != nil {
+			// The temp file's name is an implementation detail; say which
+			// export failed.
+			return exitError, fmt.Errorf("write export to %s: %w", path, err)
+		}
+		return exitOK, nil
 	}
 	_, err = os.Stdout.Write(data)
 	return exitOK, err

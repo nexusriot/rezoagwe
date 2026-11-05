@@ -85,6 +85,8 @@ rezoagwe/
 │       ├── model/kvstore.go         versioned store: LWW, CAS, TTL, digest, GC
 │       ├── model/model.go           peers, nicks, ids, chat ring, identity
 │       ├── model/persist.go         atomic, generation-guarded state file
+│       ├── model/journal.go         journal / journal-sync delta records + checkpoints
+│       ├── model/profiles.go        per-cluster state/identity profile paths
 │       ├── node/node.go             engine lifecycle and loops
 │       ├── node/handlers.go         packet dispatch
 │       ├── node/antientropy.go      digest exchange and repair
@@ -96,6 +98,9 @@ rezoagwe/
 │       ├── node/snapshot.go         periodic exports with rotation
 │       ├── node/mdnsjoin.go         LAN discovery wired into the peer table
 │       ├── node/consistency.go      fingerprint exchange: are the replicas equal?
+│       ├── node/repair.go           guarded repair: re-stamp and replicate named keys
+│       ├── node/restore.go          restore preview + apply from a backup
+│       ├── node/reflexive.go        the address the rendezvous saw us arrive from
 │       ├── node/diagnose.go         assembles the diagnostics snapshot
 │       ├── node/api.go              public operations (Set/CAS/Import/…)
 │       ├── mdns/                    minimal multicast DNS / DNS-SD
@@ -109,6 +114,7 @@ rezoagwe/
 ├── electron/                        JS port: node + bootstrap + desktop UI
 ├── e2e/                             containerised cluster + the suite that drives it
 ├── scripts/                         e2e.sh, render-chart.sh, shell helpers
+├── testdata/                        cross-port fixtures: boundaries.json, journal.json
 ├── packaging/                       systemd units, /etc/default files, layout.sh
 ├── DEBIAN/                          Debian packaging metadata + maintainer scripts
 ├── .github/workflows/ci.yml         Go, cross-build, desktop, Android, e2e
@@ -191,19 +197,19 @@ vectors in all three suites.
 | 2    | `StateRequest`       | "send me your store"                             |
 | 3    | `StateResponse`      | versioned entries + recent chat                  |
 | 4    | `PeerGossip`         | "here are the peers I know"                      |
-| 5    | `Hello`              | "hi, I am `addr`, id `uuid`"                     |
+| 5    | `Hello`              | "hi, I am `addr`, id `uuid`" + chat position + store limits |
 | 6    | `Goodbye`            | "I am shutting down" (clean leave)               |
 | 7    | `Digest`             | anti-entropy: what I hold for a key range        |
 | 8    | `PullRequest`        | anti-entropy: "(re)send me these keys"           |
 | 9    | `KVBatch`            | several updates in one packet (repair traffic)   |
 | 10   | `DirectMessage`      | chat to one peer only                            |
-| 11   | `Fingerprint`        | "summarise your whole store"                     |
+| 11   | `Fingerprint`        | "summarise your whole store" (optionally `digest_version: 2`) |
 | 12   | `FingerprintReply`   | bucket digests, and the keys in the buckets asked for |
 | 13   | `ChatPull`           | "re-send these of your own chat lines"           |
 | 14   | `ChatBacklog`        | the lines asked for, and the ones gone for good  |
 | 20   | `BootstrapRegister`  | "I exist at `addr`"                              |
 | 21   | `BootstrapDiscover`  | "who is in the cluster?"                         |
-| 22   | `BootstrapRoster`    | the roster, with nicknames                       |
+| 22   | `BootstrapRoster`    | the roster, with nicknames, and where the asker was seen from |
 
 ---
 
@@ -327,6 +333,14 @@ Anti-entropy can recover lost writes only when another peer received them.
 The file is compact rather than indented for the same reason: it is read by
 the node, not by a person.
 
+The ports coalesce too. Kotlin debounces the same 250 ms on a background
+coroutine and flushes synchronously in `stop()` and for a newly minted
+identity; it used to rewrite the whole file on every change, on the UDP reader
+thread, so a state sync of N entries cost N full rewrites while heartbeats
+queued behind them and peers evicted the phone. JavaScript writes
+asynchronously and keeps only the newest pending state, so a burst becomes at
+most one write in flight and one queued.
+
 Identity is persisted rather than derived from the listen address: a node
 that moves to a different port is still the same writer, and its version
 tiebreak has to stay stable or its old and new writes sort oddly against
@@ -362,6 +376,16 @@ in half.
 A version is `{counter, node}`. Higher counter wins; ties break on node id.
 Equal is *not* newer, so re-delivery is idempotent. Applying a remote
 version advances the local Lamport clock past it.
+
+Counters are capped at **2^53−1** (`MaxVersionCounter` in Go,
+`MAX_VERSION_COUNTER` in JavaScript, `MAX_VERSION_COUNTER` in Kotlin) — the
+largest integer the JavaScript port holds exactly. A remote update past it is
+refused before it can move the clock, and a node whose clock reaches it stops
+issuing writes instead of wrapping. Without the ceiling, one update carrying
+`MaxUint64` (even one then refused for size) exhausted the clock: every later
+local write failed, the clock was persisted, and anti-entropy spread the entry
+to every replica. JavaScript also refuses a non-integer `expires_at` or
+`deleted_at`, which Go and Kotlin cannot parse at all.
 
 ### 5.2 Expiry keeps the version
 
@@ -752,8 +776,19 @@ exemption for `/health` or `/metrics` — an unauthenticated route is one
 somebody eventually hangs something else off), `-http-tls-cert` and
 `-http-tls-key` serve HTTPS, and `-http-readonly` refuses every mutating
 method. Without a token, anything that can reach the port can rewrite the
-whole cluster through `POST /import?mode=seed`, so the startup line says so
-out loud.
+whole cluster through `POST /import?mode=seed`, so the startup line (and the
+TUI's details pane) says so out loud.
+
+Browsers are refused outright. No client of the gateway is a web page, and a
+page the user merely visits can reach `127.0.0.1`: a cross-origin `text/plain`
+POST needs no CORS preflight, so it could rewrite the cluster through `/chat`,
+`/import` or `/repair` without reading a reply, and DNS rebinding makes the
+request same-origin and lets it read `/export`. So any request carrying an
+`Origin` header, or a `Sec-Fetch-Site` other than `none`, gets `403`; and on a
+loopback-only listener the `Host` header must name a loopback address or
+`localhost` (`421` otherwise), which is what defeats rebinding. A gateway bound
+to a LAN address cannot know every name it is reached by, so there only the
+first rule applies — use `-http-token`. `-http :8080` binds every interface.
 
 `GET /kv/{key}` honours `If-None-Match` against the same version it puts in
 the `ETag`, so a poller asks "has this changed?" instead of re-fetching a
@@ -956,7 +991,7 @@ replicates through them in both directions.
 | Tombstones       | GC is age-based and off by default                                 | Track cluster-wide acknowledgement            |
 | Chat             | A dropped line is named and asked for (§5.7), but only the **author** can answer it, and only while the line is still in that node's ring — so a line lost while its author is away for longer than the ring is gone for good, and reported as such. Relaying (§5.8) closes the window where the author never knew a node existed, but only where gossip has already shown the asymmetry. No history beyond that ring, and no attachments | Persist chat beyond the ring; paged history |
 | Watch | Cursors replay bounded process-local history; an expired cursor or node restart requires resnapshot (§16) | Persisted event history and automatic client reconnect policies |
-| Android          | Runs on hardware; the battery cost of the 10 s gossip tick is still unmeasured | Measure it over a night |
+| Android          | Runs on hardware; the battery cost of the 10 s gossip tick is still unmeasured. The foreground service is `dataSync`, which Android 15 caps at 6 h per 24 h: the service now stops cleanly (goodbyes sent) when the cap is reached instead of crashing, and has to be restarted from the app | Measure the battery cost over a night; move to a foreground-service type without the cap |
 | Store limits UI  | `maxValueBytes` / `maxKeys` are constructor options in the Kotlin and JavaScript engines, but neither Settings screen exposes them; only the Go node has flags | Add the two fields to both settings screens |
 | Desktop          | Closing the window stops the node on Linux and Windows: no tray icon | Tray icon + close-to-tray                     |
 
@@ -1260,6 +1295,43 @@ The end-to-end suite runs it against the twins of §14.1: two processes started
 from copies of one state file, split on a key at the identical version, which
 the suite first asserts no amount of anti-entropy resolves.
 
+### 14.3 Digest negotiation and persistence diagnostics
+
+All three ports understand an optional `digest_version: 2` fingerprint request.
+Replies advertise `digest-v2`, `empty-value-hash`, and `expiry-metadata` capabilities.
+A v2 reply sets `digest_version: 2`; requests without it retain the legacy bucket
+algorithm, so old checkers can continue to read upgraded nodes.
+
+Version 2 folds the existing entry summary plus NUL and the decimal absolute
+expiry into each bucket. Named entries carry `expires_at`. The version itself
+makes an empty value hash meaningful, distinct from an old peer that never
+supplied hashes. Same-version empty/nonempty and expiry-only differences are
+therefore named and repairable. Tombstone value bytes remain irrelevant.
+
+New checkers request v2. An old peer that cannot answer v2 is **unsupported**,
+not evidence of agreement. Reports expose the peer's `digest_version`,
+`capabilities`, `comparable`, and error; the report includes `unsupported` and
+`complete`. Desktop, Android, and the Go TUI show comparison-unavailable errors.
+An unsupported peer prevents a verified-complete report. Ordinary replication
+is unaffected, and no global wire-frame version was changed.
+
+Persistence diagnostics expose enabled/pending state, save errors, last success,
+recovery-file paths and durability status. Corrupt snapshots are retained under
+`.corrupt-*` names before a fresh state is written. Complete corrupt journal
+records or a missing checkpoint block saving. Profile replacement refuses to
+abandon unsaved state after a persistence failure.
+
+`testdata/boundaries.json` pins cross-language UTF-8 ordering, version counters,
+expiry-aware digests and encoder byte lengths. `testdata/journal.json` checks
+recovery of Go/Electron journal records in all three ports. These fixtures do
+not establish physical power-loss guarantees.
+
+See the [operating manual](MANUAL.md#14-persistence-watches-and-restore) for
+journal modes, watch cursors, paging, repair limits and guarded restore, and
+[the roadmap](ROADMAP.md) for unfinished capabilities.
+
+---
+
 ## 15. Command-line reference
 
 Every flag all three binaries accept. The README shows the ones a first run needs;
@@ -1479,38 +1551,3 @@ lwa of the sea — a fitting name for a protocol whose packets drift
 through the network with no guarantee of arrival. *Rezo* is Haitian
 Creole for "network". The PoC is the small boat; production hardening
 would be the larger ship.
-
-### Digest negotiation and persistence diagnostics
-
-All three ports understand an optional `digest_version: 2` fingerprint request.
-Replies advertise `digest-v2`, `empty-value-hash`, and `expiry-metadata` capabilities.
-A v2 reply sets `digest_version: 2`; requests without it retain the legacy bucket
-algorithm, so old checkers can continue to read upgraded nodes.
-
-Version 2 folds the existing entry summary plus NUL and the decimal absolute
-expiry into each bucket. Named entries carry `expires_at`. The version itself
-makes an empty value hash meaningful, distinct from an old peer that never
-supplied hashes. Same-version empty/nonempty and expiry-only differences are
-therefore named and repairable. Tombstone value bytes remain irrelevant.
-
-New checkers request v2. An old peer that cannot answer v2 is **unsupported**,
-not evidence of agreement. Reports expose the peer's `digest_version`,
-`capabilities`, `comparable`, and error; the report includes `unsupported` and
-`complete`. Desktop, Android, and the Go TUI show comparison-unavailable errors.
-An unsupported peer prevents a verified-complete report. Ordinary replication
-is unaffected, and no global wire-frame version was changed.
-
-Persistence diagnostics expose enabled/pending state, save errors, last success,
-recovery-file paths and durability status. Corrupt snapshots are retained under
-`.corrupt-*` names before a fresh state is written. Complete corrupt journal
-records or a missing checkpoint block saving. Profile replacement refuses to
-abandon unsaved state after a persistence failure.
-
-`testdata/boundaries.json` pins cross-language UTF-8 ordering, version counters,
-expiry-aware digests and encoder byte lengths. `testdata/journal.json` checks
-recovery of Go/Electron journal records in all three ports. These fixtures do
-not establish physical power-loss guarantees.
-
-See the [operating manual](MANUAL.md#14-persistence-watches-and-restore) for
-journal modes, watch cursors, paging, repair limits and guarded restore, and
-[the roadmap](ROADMAP.md) for unfinished capabilities.

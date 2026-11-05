@@ -9,8 +9,8 @@ const { Codec, DecodeError, DecodeException, keyFingerprint } = require('../prot
 const { UdpTransport, PacketTooLargeError } = require('../net/udp');
 const { StoreRefusal } = require('./refusal');
 const { writeFrame, readFrame, frameWithLength } = require('../net/framing');
-const { normalizeAddr, validPeerAddr, joinHostPort, localIpv4, splitHostPort, sameHost } = require('../net/addr');
-const { KvStore } = require('./kvstore');
+const { normalizeAddr, validPeerAddr, joinHostPort, localIpv4, splitHostPort, sameHost, stickyHost } = require('../net/addr');
+const { KvStore, REFUSAL, MAX_VERSION_COUNTER } = require('./kvstore');
 const { ChatTracker, ChatOutcome } = require('./chatseq');
 const { Metrics } = require('./metrics');
 const { Persister } = require('./persistence');
@@ -188,7 +188,8 @@ class NodeEngine extends EventEmitter {
 
   /** The address peers are told to reach this node at. */
   get addr() {
-    return joinHostPort(this.config.advertiseHost || localIpv4(), this.config.port);
+    if (!this.autoHost) this.autoHost = stickyHost(localIpv4);
+    return joinHostPort(this.config.advertiseHost || this.autoHost(), this.config.port);
   }
 
   /**
@@ -552,7 +553,15 @@ class NodeEngine extends EventEmitter {
     const refusal = this.store.admit(key, value);
     if (refusal) throw new StoreRefusal(refusal, key);
 
-    const expiresAt = ttlSeconds > 0 ? Math.floor(this.now() / 1000) + Number(ttlSeconds) : 0;
+    // Whole seconds only. A TTL of 1.5 used to produce expires_at 1762300000.5,
+    // which Go and Kotlin cannot parse as an integer — so they refused the
+    // entire KV batch or state sync that carried it, not just this key.
+    const ttl = Number(ttlSeconds);
+    if (ttlSeconds != null && ttlSeconds !== '' && (!Number.isFinite(ttl) || ttl < 0)) {
+      throw new RangeError(`TTL must be a non-negative number of seconds, got ${ttlSeconds}`);
+    }
+    const expiresAt = ttl > 0 ? Math.floor(this.now() / 1000) + Math.ceil(ttl) : 0;
+    if (this.store.clock >= MAX_VERSION_COUNTER) throw new StoreRefusal(REFUSAL.CLOCK_EXHAUSTED, key);
     const update = this.store.write(key, value, { expiresAt, expect });
     if (!update) {
       this.metrics.kvCasFailures++;

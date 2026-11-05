@@ -166,6 +166,8 @@ func unspecifiedHost(host string) bool {
 
 // Node is a running peer.
 type Node struct {
+	// streams caps concurrent inbound stream handlers (transport.MaxInboundStreams).
+	streams    transport.StreamLimiter
 	bulk       chan repairJob
 	limitsMu   sync.Mutex
 	peerLimits map[string]pb.StoreLimits
@@ -243,6 +245,14 @@ type Node struct {
 // New builds a node. It does not touch the network until Start.
 func New(cfg Config, ev Events) (*Node, error) {
 	cfg.applyDefaults()
+	// time.NewTicker panics on a non-positive interval, and in TUI mode that
+	// panic also left the terminal unusable.
+	if cfg.Snapshot.Dir != "" && cfg.Snapshot.Interval < 0 {
+		return nil, fmt.Errorf("snapshot interval must be positive, got %s", cfg.Snapshot.Interval)
+	}
+	if cfg.TombstoneTTL < 0 {
+		return nil, fmt.Errorf("tombstone TTL must not be negative, got %s", cfg.TombstoneTTL)
+	}
 	if cfg.Durability != "" && cfg.Durability != "snapshot" && cfg.Durability != "journal" && cfg.Durability != "journal-sync" {
 		return nil, fmt.Errorf("invalid durability mode %q", cfg.Durability)
 	}
@@ -276,6 +286,7 @@ func New(cfg Config, ev Events) (*Node, error) {
 		ev:         ev,
 		startedAt:  time.Now(),
 		stop:       make(chan struct{}),
+		streams:    transport.NewStreamLimiter(transport.MaxInboundStreams),
 		rnd:        rand.New(rand.NewSource(time.Now().UnixNano())),
 		aeCursors:  make(map[string]string),
 		strangers:  make(map[string]int64),

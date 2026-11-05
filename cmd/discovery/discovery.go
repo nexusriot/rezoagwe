@@ -39,7 +39,7 @@ func main() {
 	maxKeys := flag.Int("max-keys", 0, "refuse writes that would exceed this many live keys (0 disables)")
 	doctor := flag.Bool("doctor", false, "start a node, join, print a diagnostics report, then exit")
 	tombstoneTTL := flag.Duration("tombstone-ttl", 0, "reclaim tombstones older than this (0 disables GC)")
-	snapshotDir := flag.String("snapshot-dir", "", "write periodic store exports to this directory (0 disables)")
+	snapshotDir := flag.String("snapshot-dir", "", "write periodic store exports to this directory (empty disables)")
 	snapshotEvery := flag.Duration("snapshot-interval", time.Hour, "how often to write a snapshot")
 	snapshotKeep := flag.Int("snapshot-keep", 24, "how many snapshots to retain")
 	useMDNS := flag.Bool("mdns", false, "find peers on the LAN with no seeds configured")
@@ -153,7 +153,9 @@ func main() {
 			os.Exit(1)
 		}
 		defer srv.Close()
-		ctrl.SetHTTPAddr(srv.Addr())
+		// The full URL (so TLS shows as https) plus the same warning the
+		// headless startup line gives: an open gateway must not be silent here.
+		ctrl.SetHTTPAddr(srv.URL() + gatewayNote(httpCfg))
 	}
 
 	if err := ctrl.Start(); err != nil {

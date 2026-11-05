@@ -167,3 +167,16 @@ func TestSnapshotDefaultsApplyOnlyWhenEnabled(t *testing.T) {
 		t.Errorf("keep = %d, want 24", on.Snapshot.Keep)
 	}
 }
+
+// A negative -snapshot-interval reached time.NewTicker and panicked.
+func TestNegativeSnapshotIntervalIsRefused(t *testing.T) {
+	net := transport.NewMemNet(1)
+	_, err := New(Config{
+		NodeAddr:  "10.0.0.1:3137",
+		Transport: net.Node("10.0.0.1:3137"),
+		Snapshot:  SnapshotConfig{Dir: t.TempDir(), Interval: -time.Second},
+	}, nil)
+	if err == nil {
+		t.Fatal("a negative snapshot interval was accepted")
+	}
+}

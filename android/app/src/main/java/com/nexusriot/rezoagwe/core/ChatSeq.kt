@@ -156,9 +156,8 @@ class ChatTracker {
                     return ChatOutcome.ACCEPT
                 }
                 m.seq > st.last + 1 -> {
-                    for (s in (st.last + 1) until m.seq) st.missing[s] = 0
+                    markMissing(st, st.last + 1, m.seq - 1)
                     st.last = m.seq
-                    trim(st)
                     return ChatOutcome.ACCEPT
                 }
             }
@@ -171,6 +170,27 @@ class ChatTracker {
             }
             return ChatOutcome.DUPLICATE
         }
+    }
+
+    /**
+     * Records lo..hi (inclusive) as gaps, at a cost bounded by MAX_TRACKED_GAPS.
+     *
+     * The range is whatever the sender claims. Filling it one entry at a time
+     * and trimming afterwards let one HELLO with a huge chat_seq allocate
+     * hundreds of megabytes under the tracker lock. Only the newest
+     * MAX_TRACKED_GAPS survive [trim] anyway, so the rest are counted as lost
+     * up front: the same outcome.
+     */
+    private fun markMissing(st: ChatSenderState, from: Long, hi: Long) {
+        if (hi < from) return
+        var lo = from
+        if (hi - lo >= MAX_TRACKED_GAPS) {
+            val skip = hi - lo - MAX_TRACKED_GAPS + 1
+            st.lost += skip
+            lo += skip
+        }
+        for (s in lo..hi) st.missing[s] = 0
+        trim(st)
     }
 
     /**
@@ -244,9 +264,8 @@ class ChatTracker {
         if (addr.isNotEmpty()) st.addr = addr
         touch(st)
         if (seq <= st.last) return@synchronized
-        for (s in (st.last + 1)..seq) st.missing[s] = 0
+        markMissing(st, st.last + 1, seq)
         st.last = seq
-        trim(st)
     }
 
     /**

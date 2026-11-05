@@ -408,4 +408,32 @@ class ChatSeqTest {
         assertTrue(ownsChatEntry("", "192.168.1.5:3137", "node-a", "192.168.1.5:3137"))
         assertFalse(ownsChatEntry("", "192.168.1.9:3137", "node-a", "192.168.1.5:3137"))
     }
+
+    // A seq is whatever the sender claims: filling the gap one entry at a time
+    // let one HELLO allocate hundreds of megabytes under the tracker lock.
+    @Test(timeout = 5_000)
+    fun `a huge sequence jump costs at most MAX_TRACKED_GAPS`() {
+        val hits = listOf<(ChatTracker) -> Unit>(
+            { it.observe(msg("a", Long.MAX_VALUE)) },
+            { it.announce("a", "10.0.0.2:3137", Long.MAX_VALUE) },
+        )
+        for (hit in hits) {
+            val tr = ChatTracker()
+            tr.observe(msg("a", 1))
+            hit(tr)
+            assertEquals(MAX_TRACKED_GAPS, tr.outstanding())
+            assertTrue("gaps past the cap were not counted as lost", tr.stats()[0].lost > 0)
+        }
+    }
+
+    // Bounding up front must give what insert-then-trim gave: newest gaps kept.
+    @Test
+    fun `the gap cap keeps the newest gaps, same as before`() {
+        val tr = ChatTracker()
+        tr.observe(msg("a", 1))
+        tr.observe(msg("a", 3)) // gap {2}
+        tr.observe(msg("a", 3L + MAX_TRACKED_GAPS + 10)) // gaps 4..524
+        assertEquals(MAX_TRACKED_GAPS, tr.outstanding())
+        assertEquals(10L, tr.stats()[0].lost) // 4..12 plus 2
+    }
 }

@@ -90,4 +90,28 @@ function sameHost(advertised, observed) {
   return true;
 }
 
-module.exports = { splitHostPort, joinHostPort, validPeerAddr, normalizeAddr, targetOf, localIpv4, sameHost };
+/**
+ * The auto-detected advertise host, which does not fall back to loopback once a
+ * real address has been seen. localIpv4 answers 127.0.0.1 whenever no interface
+ * has an IPv4 address, so a network drop made the node's own address 127.0.0.1
+ * for the length of the outage — and every chat line written meanwhile kept
+ * that sender in every peer's log. A real change of address is still followed.
+ * The Kotlin port's StickyHost.
+ */
+function stickyHost(detect = localIpv4) {
+  let lastReal = '';
+  return () => {
+    const found = detect();
+    if (!isLoopbackHost(found)) {
+      lastReal = found;
+      return found;
+    }
+    return lastReal || found;
+  };
+}
+
+function isLoopbackHost(host) {
+  return !host || host === 'localhost' || host.startsWith('127.') || host === '::1';
+}
+
+module.exports = { splitHostPort, joinHostPort, validPeerAddr, normalizeAddr, targetOf, localIpv4, sameHost, stickyHost };

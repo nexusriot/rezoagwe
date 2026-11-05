@@ -531,7 +531,16 @@ func (n *Node) streamLoop() {
 			if !ok {
 				return
 			}
-			go n.serveStream(conn)
+			if !n.streams.TryAcquire() {
+				n.Metrics.StreamErrors.Add(1)
+				log.Debugf("refuse stream from %s: %d already open", conn.RemoteAddr(), transport.MaxInboundStreams)
+				conn.Close()
+				continue
+			}
+			go func() {
+				defer n.streams.Release()
+				n.serveStream(conn)
+			}()
 		}
 	}
 }
