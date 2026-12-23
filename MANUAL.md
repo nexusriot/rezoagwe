@@ -521,6 +521,10 @@ rezoagwectl import backup.json          # merge: normal last-write-wins rules
 rezoagwectl -seed import backup.json    # seed: the import wins outright
 ```
 
+Entries the node will not store, because of `-max-value-bytes` or `-max-keys`
+for example, are counted and the first is explained; the rest still go in, and
+`rezoagwectl` exits 1.
+
 Merge is the safe default and the only one you want on a running cluster. Seed
 exists for restoring into an empty one.
 

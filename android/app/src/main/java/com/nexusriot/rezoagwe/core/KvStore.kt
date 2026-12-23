@@ -372,12 +372,15 @@ class KvStore(
         }
         synchronized(lock) {
             if (u.version.counter > clock) clock = u.version.counter
+            // Staleness first: an update that lost the race would not have been
+            // stored whatever its size, so calling it refused reports a
+            // divergence that does not exist.
+            val current = store[u.key]
+            if (current != null && !u.version.newerThan(current.version)) return ApplyOutcome(false)
             if (!u.deleted) {
                 val refusal = admitLocked(u.key, u.value, nowSec())
                 if (refusal != null) return ApplyOutcome(false, refusal)
             }
-            val current = store[u.key]
-            if (current != null && !u.version.newerThan(current.version)) return ApplyOutcome(false)
             val entry = KvEntry(
                 value = u.value,
                 version = u.version,

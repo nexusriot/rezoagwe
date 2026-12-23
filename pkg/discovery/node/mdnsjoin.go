@@ -98,6 +98,11 @@ func (n *Node) adoptMDNS() {
 				who = e.Addr
 			}
 			n.logActivity("found %s on the LAN", who)
+			// Announced like a peer learned any other way: eviction always
+			// says "left", so a silent adoption reads as a node leaving that
+			// was never seen to join.
+			n.Model.SetNick(e.Addr, e.Nick)
+			n.announceJoin(e.Addr, e.Nick)
 			log.Debugf("mdns: adopted %s (%s)", e.Addr, e.Nick)
 			n.send(e.Addr, pb.KindHello, n.helloMessage())
 			n.ev.PeersChanged()

@@ -612,3 +612,18 @@ func TestTTLHeaderRoundsUp(t *testing.T) {
 		}
 	}
 }
+
+// A refused entry used to be counted as applied, or passed over in silence.
+func TestImportReportsWhatTheNodeRefused(t *testing.T) {
+	n, c := gateway(t, httpapi.Config{})
+	n.Model.Store.SetLimits(model.Limits{MaxValueBytes: 4})
+	file := []byte(`{"entries":[
+		{"action":"set","key":"big","value":"too-large","version":{"counter":1,"node":"x"}},
+		{"action":"set","key":"ok","value":"fine","version":{"counter":2,"node":"x"}}]}`)
+	for _, seed := range []bool{false, true} {
+		res, err := c.ImportEntries(file, seed)
+		if err != nil || res.Refused != 1 || !strings.HasPrefix(res.Refusal, "big: ") {
+			t.Fatalf("seed=%v: %+v, %v", seed, res, err)
+		}
+	}
+}

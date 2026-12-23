@@ -446,6 +446,10 @@ that refused each entry in the activity feed, and raises a diagnostics
 **error** (§13) — because this is the one condition in the whole system
 that waiting does not fix.
 
+Staleness is decided first. An update that lost the race would not have been
+stored whatever its size, so checking the limits before the version reported a
+divergence that did not exist, for as long as a peer kept offering the old copy.
+
 A node whose limits are turning a peer away used to count every refusal as
 a stale rejection, narrate `ignored stale set for <key>` for keys it had
 never held, and report itself healthy while the consistency check said it
@@ -805,7 +809,7 @@ value it holds.
 | `GET`    | `/chat`          | chat log; `POST` sends (slash commands included)   |
 | `GET`    | `/activity`      | replication activity feed                          |
 | `GET`    | `/export`        | whole store, versions included                     |
-| `POST`   | `/import`        | merge by version; `?mode=seed` re-stamps as local, any other mode is a 400 |
+| `POST`   | `/import`        | merge by version; `?mode=seed` re-stamps as local, any other mode is a 400. Answers `applied`, `refused` and, when anything was, a `refusal` explaining the first |
 | `GET`    | `/health`        | status                                             |
 | `GET`    | `/metrics`       | Prometheus exposition, counters and gauges         |
 | `GET`    | `/topology`      | the cluster graph (§12)                            |

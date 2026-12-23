@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 
 	"github.com/nexusriot/rezoagwe/pkg/discovery/node"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
@@ -176,17 +177,15 @@ func TestTypingInTheFilterDoesNotFreezeTheUI(t *testing.T) {
 func TestActivityHotkeyDoesNotFreezeTheUI(t *testing.T) {
 	c := newRunningController(t)
 	onUI(t, c, func() { c.view.App.SetFocus(c.view.List) })
+	// Polled, not asserted: tview takes key events and queued updates from two
+	// channels, so the barrier in pressKeys can run before the key does.
 	pressKeys(t, c, runeKey('a'))
-	if !c.activityShown() {
-		t.Fatal("'a' did not switch to the activity feed")
-	}
+	eventually(t, c, "'a' to switch to the activity feed", c.activityShown)
 	eventually(t, c, "activity feed to paint", func() bool {
 		return strings.Contains(c.view.Feed.GetText(true), "nothing replicated yet")
 	})
 	pressKeys(t, c, runeKey('a'))
-	if c.activityShown() {
-		t.Fatal("second 'a' did not switch back to chat")
-	}
+	eventually(t, c, "second 'a' to switch back to chat", func() bool { return !c.activityShown() })
 }
 
 func TestFeedRendersChatAndTogglesToActivity(t *testing.T) {
@@ -404,6 +403,37 @@ func TestLongUnicodeIsTruncatedOnARuneBoundary(t *testing.T) {
 		}
 		if !utf8.ValidString(got) {
 			t.Errorf("%s produced invalid UTF-8: %q", name, got)
+		}
+	}
+}
+
+// A nickname, key or value is someone else's text. tview reads "[red]" as a
+// colour tag, so drawn raw it vanished and recoloured whatever followed.
+func TestForeignTextIsNotReadAsMarkup(t *testing.T) {
+	c := newRunningController(t)
+	c.node.Set("[red]key", "[blue]value", 0)
+	runHandler(t, c.fillStore)
+	var main, secondary string
+	onUI(t, c, func() { main, secondary = c.view.List.GetItemText(0) })
+	if main != tview.Escape("[red]key") || secondary != tview.Escape("[blue]value") {
+		t.Fatalf("row drawn as %q / %q", main, secondary)
+	}
+
+	c.node.Model.AppendChat(pb.ChatEntry{TS: 1, Sender: "10.0.0.2:3137", Nick: "[red]bob", Text: "hi"})
+	runHandler(t, c.fillFeed)
+	var body string
+	onUI(t, c, func() { body = c.view.Feed.GetText(true) })
+	if !strings.Contains(body, "[red]bob") {
+		t.Fatalf("nickname was read as markup: %q", body)
+	}
+
+	report := renderConsistency(node.ConsistencyReport{Peers: []node.PeerConsistency{{
+		Reachable: true, Nick: "[red]eve", Addr: "10.0.0.3:3137",
+		Differences: []node.KeyDifference{{Key: "[blue]k"}},
+	}}})
+	for _, want := range []string{"[red]eve", "[blue]k"} {
+		if !strings.Contains(report, tview.Escape(want)) {
+			t.Errorf("consistency report does not escape %q", want)
 		}
 	}
 }

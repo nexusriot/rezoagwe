@@ -844,3 +844,14 @@ func TestTheSavedStateLineReadsAsATime(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestLoopbackRecognisesEverySpelling(t *testing.T) {
+	for addr, want := range map[string]bool{
+		":3137": true, "127.0.0.1:3137": true, "127.9.9.9:3137": true, "localhost:3137": true, "[::1]:3137": true,
+		"10.0.0.1:3137": false, "[2001:db8::1]:3137": false, "127.example.com:3137": false, "nonsense": false,
+	} {
+		if got := loopback(addr); got != want {
+			t.Errorf("loopback(%q) = %v, want %v", addr, got, want)
+		}
+	}
+}

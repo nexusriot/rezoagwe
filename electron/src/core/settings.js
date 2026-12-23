@@ -163,8 +163,9 @@ class SettingsStore {
  * replica here — export and import are the documented way to migrate between
  * clusters, so it is allowed, but it is named rather than passed over.
  */
-function importMessage(applied, fromCluster, currentCluster) {
-  const base = `Imported ${applied} entr${applied === 1 ? 'y' : 'ies'}`;
+function importMessage(applied, fromCluster, currentCluster, { refused = 0, refusal = '' } = {}) {
+  let base = `Imported ${applied} entr${applied === 1 ? 'y' : 'ies'}`;
+  if (refused > 0) base += `, refused ${refused} (${refusal})`;
   return fromCluster && fromCluster !== currentCluster ? `${base}, from cluster ${fromCluster}, not ${currentCluster}` : base;
 }
 

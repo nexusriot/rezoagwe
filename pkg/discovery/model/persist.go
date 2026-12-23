@@ -26,6 +26,7 @@ type Persister struct {
 	mu             sync.Mutex
 	lastGen        uint64
 	epoch          uint64
+	durableEpoch   uint64 // the newest epoch known to be synced to disk
 	health         PersistenceHealth
 	blocked        bool
 }
@@ -47,8 +48,12 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 		return
 	}
 	p.healthMu.Lock()
-	p.health.Pending = true
-	p.health.Durable = false
+	// The background flush rewrites state an explicit one has just synced.
+	// Rewriting it does not make it any less durable meanwhile.
+	if p.mode != "journal-sync" || p.durableEpoch == 0 || p.durableEpoch < p.epoch {
+		p.health.Pending = true
+		p.health.Durable = false
+	}
 	p.healthMu.Unlock()
 	if p.blocked {
 		return
@@ -59,6 +64,8 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 	}
 	if err := write(state); err != nil {
 		p.healthMu.Lock()
+		p.health.Pending = true
+		p.health.Durable = false
 		p.health.Error = err.Error()
 		p.healthMu.Unlock()
 		log.Errorf("persist store to %s: %s", p.path, err)
@@ -71,6 +78,9 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 	p.health.Durable = p.mode == "journal-sync" && p.epoch == epoch
 	if p.health.Durable {
 		p.health.LastDurable = p.health.LastSuccess
+	}
+	if p.mode == "journal-sync" && epoch > p.durableEpoch {
+		p.durableEpoch = epoch
 	}
 	p.health.Error = ""
 	p.health.Pending = p.epoch != epoch
@@ -188,6 +198,20 @@ func (p *Persister) Health() PersistenceHealth {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
 	return p.health
+}
+
+// durableSince reports nil once the state as of epoch has been synced to disk,
+// however much has changed since.
+func (p *Persister) durableSince(epoch uint64) error {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if p.mode == "journal-sync" && p.durableEpoch >= epoch {
+		return nil
+	}
+	if p.health.Error != "" {
+		return errors.New(p.health.Error)
+	}
+	return fmt.Errorf("persistence mode %s does not sync to disk", p.mode)
 }
 func (p *Persister) MarkDirty() {
 	p.healthMu.Lock()

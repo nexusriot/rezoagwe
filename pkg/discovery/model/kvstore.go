@@ -221,6 +221,11 @@ type KVStore struct {
 	onMutate func([]KVEvent)
 	limits   Limits
 
+	// pending holds events accepted but not yet delivered; guarded by mu.
+	pending []KVEvent
+	// emitMu serialises delivery. It is taken before mu, never while holding it.
+	emitMu sync.Mutex
+
 	// now is overridable so expiry and GC can be tested without sleeping.
 	now func() time.Time
 }
@@ -322,19 +327,35 @@ func (kv *KVStore) SetOnMutate(f func([]KVEvent)) {
 	kv.mu.Unlock()
 }
 
-// mutated captures the mutation callback under the lock, for the caller to
-// invoke after unlocking — the same contract as changed.
-func (kv *KVStore) mutated() func([]KVEvent) {
-	return kv.onMutate
+// queueLocked records an event in the order its mutation was accepted. The
+// caller holds kv.mu and calls deliver once it has released it.
+func (kv *KVStore) queueLocked(ev KVEvent) {
+	if kv.onMutate != nil {
+		kv.pending = append(kv.pending, ev)
+	}
 }
 
-// emit delivers events to a captured callback, skipping the work entirely when
-// nobody registered one.
-func emit(f func([]KVEvent), events []KVEvent) {
-	if f == nil || len(events) == 0 {
-		return
+// deliver hands every queued event to the mutation callback, in the order the
+// store accepted them.
+//
+// Each mutation used to call the callback itself after unlocking, so two
+// concurrent writers could publish in the opposite order to the one the store
+// applied: a watcher saw the older value last and kept it. Queueing under the
+// store's lock and draining under a second one makes the order the store's.
+// By the time a mutation returns its own event has been delivered, whether by
+// it or by a writer that drained the queue first.
+//
+// The callback may read the store but must not mutate it.
+func (kv *KVStore) deliver() {
+	kv.emitMu.Lock()
+	defer kv.emitMu.Unlock()
+	kv.mu.Lock()
+	f, events := kv.onMutate, kv.pending
+	kv.pending = nil
+	kv.mu.Unlock()
+	if f != nil && len(events) > 0 {
+		f(events)
 	}
-	f(events)
 }
 
 func (kv *KVStore) NodeID() string {
@@ -475,12 +496,6 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 	}
 	kv.store[key] = e
 	kv.recordLocked(key, e, true)
-	cb := kv.changed()
-	watch := kv.mutated()
-	kv.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
 	action := pb.KVSet
 	if remove {
 		action = pb.KVDelete
@@ -493,7 +508,13 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 		ExpiresAt: e.ExpiresAt,
 		DeletedAt: e.DeletedAt,
 	}
-	emit(watch, []KVEvent{{Source: KVSourceLocal, Update: u}})
+	kv.queueLocked(KVEvent{Source: KVSourceLocal, Update: u})
+	cb := kv.changed()
+	kv.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	kv.deliver()
 	return u, nil
 }
 
@@ -539,15 +560,18 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	if u.Version.Counter > kv.clock {
 		kv.clock = u.Version.Counter
 	}
+	// Staleness first: an update that lost the race would not have been stored
+	// whatever its size, so calling it refused reports a divergence that does
+	// not exist. A refusal means "newer than what is here, and still not held".
+	if cur, ok := kv.store[u.Key]; ok && !u.Version.Newer(cur.Version) {
+		kv.mu.Unlock()
+		return false, nil
+	}
 	if u.Action != pb.KVDelete {
 		if err := kv.admitLocked(u.Key, u.Value, kv.now().Unix()); err != nil {
 			kv.mu.Unlock()
 			return false, err
 		}
-	}
-	if cur, ok := kv.store[u.Key]; ok && !u.Version.Newer(cur.Version) {
-		kv.mu.Unlock()
-		return false, nil
 	}
 	e := kvEntry{
 		Value:     u.Value,
@@ -561,13 +585,13 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	}
 	kv.store[u.Key] = e
 	kv.recordLocked(u.Key, e, false)
+	kv.queueLocked(KVEvent{Source: KVSourceRemote, Update: entryUpdate(u.Key, e)})
 	cb := kv.changed()
-	watch := kv.mutated()
 	kv.mu.Unlock()
 	if cb != nil {
 		cb()
 	}
-	emit(watch, []KVEvent{{Source: KVSourceRemote, Update: entryUpdate(u.Key, e)}})
+	kv.deliver()
 	return true, nil
 }
 
@@ -886,7 +910,6 @@ func (kv *KVStore) SweepExpired() int {
 	kv.mu.Lock()
 	now := kv.now().Unix()
 	n := 0
-	var events []KVEvent
 	for k, e := range kv.store {
 		if e.Deleted || !e.expired(now) {
 			continue
@@ -896,21 +919,17 @@ func (kv *KVStore) SweepExpired() int {
 		e.DeletedAt = now
 		kv.store[k] = e
 		n++
-		if kv.onMutate != nil {
-			events = append(events, KVEvent{Source: KVSourceExpiry, Update: entryUpdate(k, e)})
-		}
+		kv.queueLocked(KVEvent{Source: KVSourceExpiry, Update: entryUpdate(k, e)})
 	}
 	var cb func()
-	var watch func([]KVEvent)
 	if n > 0 {
 		cb = kv.changed()
-		watch = kv.mutated()
 	}
 	kv.mu.Unlock()
 	if cb != nil {
 		cb()
 	}
-	emit(watch, events)
+	kv.deliver()
 	return n
 }
 

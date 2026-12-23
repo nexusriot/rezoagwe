@@ -61,6 +61,8 @@ class BootstrapServer(
     private val scope: CoroutineScope,
 ) {
     private val lock = Any()
+    /** Serialises roster writes: the UDP, stream and sweep threads all save. */
+    private val saveLock = Any()
     private val nodes = LinkedHashMap<String, RosterEntry>()
     private var codec = Codec(config.psk, config.cluster)
     private var transport: UdpTransport? = null
@@ -253,17 +255,22 @@ class BootstrapServer(
 
     private fun save() {
         val file = dataFile ?: return
-        try {
-            val snapshot = synchronized(lock) { RosterFile(nodes.values.toList()) }
-            file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(WireJson.encodeToString(snapshot))
-            if (!tmp.renameTo(file)) {
-                file.writeText(tmp.readText())
-                tmp.delete()
+        // One writer at a time, and the snapshot taken inside: two at once
+        // interleaved in the same temporary file, and could leave the older
+        // roster on disk.
+        synchronized(saveLock) {
+            try {
+                val snapshot = synchronized(lock) { RosterFile(nodes.values.toList()) }
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, file.name + ".tmp")
+                tmp.writeText(WireJson.encodeToString(snapshot))
+                if (!tmp.renameTo(file)) {
+                    file.writeText(tmp.readText())
+                    tmp.delete()
+                }
+            } catch (e: Exception) {
+                // Best effort.
             }
-        } catch (e: Exception) {
-            // Best effort.
         }
     }
 

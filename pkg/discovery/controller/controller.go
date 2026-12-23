@@ -342,7 +342,7 @@ func (c *Controller) delete() *tcell.EventKey {
 	if _, ok := c.node.Get(key); !ok {
 		return nil
 	}
-	delQ := c.view.NewDeleteQ(key)
+	delQ := c.view.NewDeleteQ(tview.Escape(displayKey(key)))
 	delQ.SetDoneFunc(func(buttonIndex int, buttonLabel string) {
 		c.closeModal()
 		if buttonLabel == "ok" {
@@ -409,12 +409,12 @@ func (c *Controller) history() *tcell.EventKey {
 		}
 		fmt.Fprintf(&b, "[white]v%d[-] [gray]%s[-] %s by [::b]%s[::-] %s\n",
 			e.Version.Counter, e.At.Format("15:04:05"), what,
-			c.node.Model.WriterName(e.Version.Node), origin)
+			tview.Escape(c.node.Model.WriterName(e.Version.Node)), origin)
 		if !e.Deleted {
 			fmt.Fprintf(&b, "    %s\n", tview.Escape(previewValue(e.Value)))
 		}
 	}
-	tv := c.view.NewTextModal("History of "+key, b.String())
+	tv := c.view.NewTextModal("History of "+tview.Escape(displayKey(key)), b.String())
 	c.showModal(tv, 80, 20, tv)
 	return nil
 }
@@ -502,8 +502,10 @@ func (c *Controller) topology() *tcell.EventKey {
 		if n.Advertised >= 0 {
 			advertised = fmt.Sprintf("%d", n.Advertised)
 		}
-		fmt.Fprintf(&b, "  [%s]%-24s[-] [darkgray]%-8s[-] links %-3d advertises %s\n",
-			colour, truncate(n.Label, 24), n.Role, n.Degree, advertised)
+		// Padded before escaping, which adds characters that are not drawn.
+		label := tview.Escape(fmt.Sprintf("%-24s", truncate(escapeControl(n.Label), 24)))
+		fmt.Fprintf(&b, "  [%s]%s[-] [darkgray]%-8s[-] links %-3d advertises %s\n",
+			colour, label, n.Role, n.Degree, advertised)
 	}
 
 	if len(g.Links) > 0 {
@@ -513,7 +515,8 @@ func (c *Controller) topology() *tcell.EventKey {
 			if l.Kind == topology.LinkObserved {
 				colour = "darkgray"
 			}
-			fmt.Fprintf(&b, "  [%s]%s — %s[-] [darkgray](%s)[-]\n", colour, l.A, l.B, l.Kind)
+			fmt.Fprintf(&b, "  [%s]%s — %s[-] [darkgray](%s)[-]\n", colour,
+				tview.Escape(l.A), tview.Escape(l.B), l.Kind)
 		}
 		b.WriteString("\n[darkgray]observed = claimed by one end only; " +
 			"mutual = both ends agree[-]\n")
@@ -531,11 +534,11 @@ func (c *Controller) diagnostics() *tcell.EventKey {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "[::b]%s[::-]  [darkgray]cluster %s, key %s[-]\n\n",
-		snap.Addr, snap.Cluster, snap.KeyFingerprint)
+		tview.Escape(snap.Addr), tview.Escape(snap.Cluster), snap.KeyFingerprint)
 	for _, ch := range checks {
 		fmt.Fprintf(&b, "[%s]%-5s[-] [::b]%s[::-]\n", severityColour(ch.Severity),
-			strings.ToUpper(string(ch.Severity)), ch.Title)
-		fmt.Fprintf(&b, "      [darkgray]%s[-]\n\n", ch.Detail)
+			strings.ToUpper(string(ch.Severity)), tview.Escape(ch.Title))
+		fmt.Fprintf(&b, "      [darkgray]%s[-]\n\n", tview.Escape(ch.Detail))
 	}
 	tv := c.view.NewTextModal("Diagnostics", b.String())
 	c.showModal(tv, 80, 30, tv)
@@ -589,11 +592,12 @@ func renderConsistency(r node.ConsistencyReport) string {
 		if p.Nick != "" {
 			name = fmt.Sprintf("%s (%s)", p.Nick, p.Addr)
 		}
+		name = tview.Escape(escapeControl(name))
 		switch {
 		case !p.Reachable:
-			fmt.Fprintf(&b, "  [yellow]?[-] %s\n      [darkgray]did not answer: %s[-]\n", name, p.Error)
+			fmt.Fprintf(&b, "  [yellow]?[-] %s\n      [darkgray]did not answer: %s[-]\n", name, tview.Escape(p.Error))
 		case p.Error != "":
-			fmt.Fprintf(&b, "  [yellow]?[-] %s\n      comparison unavailable: %s\n", name, p.Error)
+			fmt.Fprintf(&b, "  [yellow]?[-] %s\n      comparison unavailable: %s\n", name, tview.Escape(p.Error))
 		case p.Agrees:
 			fmt.Fprintf(&b, "  [green]=[-] %s  [darkgray]%d keys, clock %d[-]\n", name, p.Keys, p.Clock)
 		default:
@@ -608,7 +612,7 @@ func renderConsistency(r node.ConsistencyReport) string {
 			}
 			for _, d := range p.Differences {
 				fmt.Fprintf(&b, "      [white]%s[-]  %s\n",
-					truncate(d.Key, 28), describeDifference(d))
+					tview.Escape(truncate(escapeControl(d.Key), 28)), describeDifference(d))
 			}
 			if p.MoreDifferences > 0 {
 				fmt.Fprintf(&b, "      [darkgray]and %d more[-]\n", p.MoreDifferences)
@@ -746,12 +750,16 @@ func (c *Controller) importDialog() *tcell.EventKey {
 				c.notify("import failed: %s", err)
 				return
 			}
-			n, err := c.node.Import(data, seed)
+			res, err := c.node.ImportEntries(data, seed)
 			if err != nil {
 				c.notify("import failed: %s", err)
 				return
 			}
-			c.notify("imported %d entries from %s", n, path)
+			if res.Refused > 0 {
+				c.notify("imported %d entries from %s, refused %d: %s", res.Applied, path, res.Refused, res.Refusal)
+				return
+			}
+			c.notify("imported %d entries from %s", res.Applied, path)
 		}()
 	})
 	f.Form.AddButton("Cancel", func() { c.closeModal() })
@@ -786,7 +794,7 @@ func (c *Controller) fillNodes() {
 			if p.Nick != "" {
 				label = fmt.Sprintf("%s — %s", p.Addr, p.Nick)
 			}
-			c.view.NodeList.AddItem(label, p.Addr, 0, nil)
+			c.view.NodeList.AddItem(tview.Escape(escapeControl(label)), tview.Escape(p.Addr), 0, nil)
 		}
 	})
 }
@@ -823,21 +831,21 @@ func (c *Controller) renderChat(e pb.ChatEntry) string {
 	case pb.ChatAction:
 		name := c.senderName(e, own)
 		return fmt.Sprintf("[gray]%s[-] [darkgray]*[-] [::b][%s]%s[-][::-] %s",
-			stamp, colorFor(e.Sender), name, text)
+			stamp, colorFor(e.Sender), tview.Escape(name), text)
 	case pb.ChatDirect:
 		if own {
 			return fmt.Sprintf("[gray]%s[-] [::b][magenta]dm → %s[-][::-]: %s",
-				stamp, c.peerLabel(e.To), text)
+				stamp, tview.Escape(c.peerLabel(e.To)), text)
 		}
 		return fmt.Sprintf("[gray]%s[-] [::b][magenta]dm ← %s[-][::-]: %s",
-			stamp, c.senderName(e, false), text)
+			stamp, tview.Escape(c.senderName(e, false)), text)
 	}
 
 	if own {
 		return fmt.Sprintf("[gray]%s[-] [::b][aqua]you[-][::-]: [white]%s[-]", stamp, text)
 	}
 	return fmt.Sprintf("[gray]%s[-] [::b][%s]%s[-][::-][gray]@%s[-]: %s",
-		stamp, colorFor(e.Sender), c.senderName(e, false), e.Sender, text)
+		stamp, colorFor(e.Sender), tview.Escape(c.senderName(e, false)), tview.Escape(e.Sender), text)
 }
 
 func (c *Controller) senderName(e pb.ChatEntry, own bool) string {
@@ -920,8 +928,8 @@ func (c *Controller) refreshStatus() {
 	line := fmt.Sprintf(
 		" %s  [white]%s[-] [gray]([-][yellow]%s[-][gray])[-]  [white]peers:[-][cyan]%d[-]  [white]keys:[-][cyan]%d[-]%s  [white]up:[-][cyan]%s[-]",
 		stateTag,
-		st.Addr,
-		st.Nick,
+		tview.Escape(st.Addr),
+		tview.Escape(st.Nick),
 		st.Peers,
 		st.Keys,
 		tombs,
@@ -937,14 +945,14 @@ func (c *Controller) refreshStatus() {
 func (c *Controller) fillDetails() {
 	st := c.node.Status()
 	c.view.Details.Clear()
-	fmt.Fprintf(c.view.Details, "[blue]Nick         ->[gray] %s\n", st.Nick)
+	fmt.Fprintf(c.view.Details, "[blue]Nick         ->[gray] %s\n", tview.Escape(st.Nick))
 	fmt.Fprintf(c.view.Details, "[blue]Node ID      ->[gray] %s\n", st.NodeID)
-	fmt.Fprintf(c.view.Details, "[blue]Node Address ->[gray] %s\n", st.Addr)
-	fmt.Fprintf(c.view.Details, "[blue]Cluster      ->[gray] %s\n", st.Cluster)
+	fmt.Fprintf(c.view.Details, "[blue]Node Address ->[gray] %s\n", tview.Escape(st.Addr))
+	fmt.Fprintf(c.view.Details, "[blue]Cluster      ->[gray] %s\n", tview.Escape(st.Cluster))
 	seeds := strings.Join(c.node.Model.BootstrapAddrs, ", ")
-	fmt.Fprintf(c.view.Details, "[green]Bootstrap    ->[white] %s\n", seeds)
+	fmt.Fprintf(c.view.Details, "[green]Bootstrap    ->[white] %s\n", tview.Escape(seeds))
 	if c.node.Model.DataPath != "" {
-		fmt.Fprintf(c.view.Details, "[green]Data         ->[white] %s\n", c.node.Model.DataPath)
+		fmt.Fprintf(c.view.Details, "[green]Data         ->[white] %s\n", tview.Escape(c.node.Model.DataPath))
 	}
 	if c.httpAdr != "" {
 		fmt.Fprintf(c.view.Details, "[green]HTTP         ->[white] %s\n", tview.Escape(c.httpAdr))
@@ -1054,7 +1062,9 @@ func (c *Controller) fillStore() {
 		prev := c.currentSelectedKey()
 		c.view.List.Clear()
 		for _, r := range rows {
-			c.view.List.AddItem(r.label, r.secondary, 0, nil)
+			// Keys, values and nicknames are other people's text. Drawn raw,
+			// "[red]" in one recolours the row instead of being shown.
+			c.view.List.AddItem(tview.Escape(r.label), tview.Escape(r.secondary), 0, nil)
 		}
 		c.rowsMu.Lock()
 		c.rowKeys = keys

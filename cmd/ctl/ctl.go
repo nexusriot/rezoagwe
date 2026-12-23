@@ -552,11 +552,14 @@ func (c *command) importFile() (int, error) {
 	if err != nil {
 		return exitError, err
 	}
-	applied, err := c.client.Import(data, c.seed)
+	res, err := c.client.ImportEntries(data, c.seed)
 	if err != nil {
 		return codeFor(err), err
 	}
-	fmt.Printf("%d entr%s applied\n", applied, plural(applied))
+	fmt.Printf("%d entr%s applied\n", res.Applied, plural(res.Applied))
+	if res.Refused > 0 {
+		return exitError, fmt.Errorf("%d entr%s refused, first %s", res.Refused, plural(res.Refused), res.Refusal)
+	}
 	return exitOK, nil
 }
 

@@ -831,12 +831,12 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seed := mode == "seed"
-	applied, err := s.node.Import(data, seed)
+	res, err := s.node.ImportEntries(data, seed)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "import: %s", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"applied": applied})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleRepairPreview(w http.ResponseWriter, r *http.Request) {
@@ -932,10 +932,8 @@ func (s *Server) handleRestoreApply(w http.ResponseWriter, r *http.Request) {
 func (s *Server) finishPut(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Rezoagwe-Accepted", "memory")
 	if r.Header.Get("X-Rezoagwe-Durability") == "durable" {
-		s.node.Model.Flush()
-		h := s.node.Model.PersistenceHealth()
-		if !h.Durable || h.Pending || h.Error != "" {
-			writeErr(w, 503, "write accepted in memory; durable save not confirmed: %s", h.Error)
+		if err := s.node.Model.FlushDurable(); err != nil {
+			writeErr(w, 503, "write accepted in memory; durable save not confirmed: %s", err)
 			return
 		}
 		w.Header().Set("X-Rezoagwe-Accepted", "durable")

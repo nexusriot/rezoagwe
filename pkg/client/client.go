@@ -357,20 +357,34 @@ func (c *Client) Export() ([]byte, error) {
 // it wins; otherwise the exported versions are preserved and the data merges
 // under the usual last-write-wins rule.
 func (c *Client) Import(data []byte, seed bool) (int, error) {
+	res, err := c.ImportEntries(data, seed)
+	return res.Applied, err
+}
+
+// ImportResult is what the node did with an import's entries.
+type ImportResult struct {
+	Applied int `json:"applied"`
+	// Refused counts entries the node would not store at all, and Refusal
+	// explains the first of them. A gateway too old to report either leaves
+	// both empty.
+	Refused int    `json:"refused"`
+	Refusal string `json:"refusal"`
+}
+
+// ImportEntries is Import, and additionally reports what the node refused.
+func (c *Client) ImportEntries(data []byte, seed bool) (ImportResult, error) {
+	var out ImportResult
 	path := "/import"
 	if seed {
 		path += "?mode=seed"
 	}
 	resp, err := c.request(http.MethodPost, path, bytes.NewReader(data), nil)
 	if err != nil {
-		return 0, err
+		return out, err
 	}
 	defer resp.Body.Close()
-	var out struct {
-		Applied int `json:"applied"`
-	}
 	err = json.NewDecoder(resp.Body).Decode(&out)
-	return out.Applied, err
+	return out, err
 }
 
 // Repair makes this node's copy of the named keys authoritative across the

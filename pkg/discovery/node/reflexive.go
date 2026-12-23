@@ -130,7 +130,10 @@ func ResolveAdvertise(cfg Config, timeout time.Duration) (string, error) {
 		return "", fmt.Errorf("parse -node %q: %w", cfg.NodeAddr, err)
 	}
 	codec := pb.NewCodec(cfg.PSK, cfg.Cluster)
-	req := pb.BootstrapDiscover{From: cfg.AdvertiseAddr}
+	// No From: the address to advertise is the question being asked. Naming one
+	// registers it, and what stands here is the unresolved bind address — so
+	// every other node was handed a ":3137" that resolves to itself.
+	req := pb.BootstrapDiscover{}
 	pkt, err := codec.Encode(pb.KindBootstrapDiscover, req)
 	if err != nil {
 		return "", err

@@ -13,7 +13,6 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketException
 import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
@@ -49,6 +48,7 @@ const val MAX_FRAME_SIZE = 64 shl 20
 
 private const val DIAL_TIMEOUT_MS = 5_000
 private const val STREAM_TIMEOUT_MS = 10_000
+private const val RETRY_DELAY_MS = 50L
 
 /**
  * Datagrams and streams on one port.
@@ -63,8 +63,13 @@ class UdpTransport(
     private val onStream: (Socket) -> Unit,
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
 ) {
+    // Declared before init starts the threads that use it.
+    private val inboundStreams = Semaphore(MAX_INBOUND_STREAMS)
+
+    // No reuseAddress: with it a second bind of the same port succeeds — the
+    // node and the rendezvous service set to one port, say — and one of the
+    // two silently gets no datagrams. UDP has no TIME_WAIT to wait out.
     private val socket = DatagramSocket(null).apply {
-        reuseAddress = true
         bind(InetSocketAddress(bindPort))
     }
     private val server: ServerSocket? = try {
@@ -125,10 +130,13 @@ class UdpTransport(
             val packet = DatagramPacket(buf, buf.size)
             try {
                 socket.receive(packet)
-            } catch (e: SocketException) {
-                return // socket closed
             } catch (e: IOException) {
-                if (running) onError("read datagram", e)
+                // Only a closed socket ends the loop. Android raises
+                // SocketException for a network that went away too, and
+                // returning on that left a running node deaf for good.
+                if (!running || socket.isClosed) return
+                onError("read datagram", e)
+                pause()
                 continue
             }
             val data = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
@@ -141,14 +149,18 @@ class UdpTransport(
         }
     }
 
-    private val inboundStreams = Semaphore(MAX_INBOUND_STREAMS)
+    /** Paces a loop whose socket keeps failing, so it does not spin. */
+    private fun pause() = Thread.sleep(RETRY_DELAY_MS)
 
     private fun acceptLoop(server: ServerSocket) {
         while (running) {
             val conn = try {
                 server.accept()
             } catch (e: IOException) {
-                return
+                if (!running || server.isClosed) return
+                onError("accept stream", e)
+                pause()
+                continue
             }
             // Refused outright rather than queued, so a flood cannot also delay
             // legitimate streams by a full timeout each.

@@ -227,7 +227,10 @@ func (n *Node) Submit(text string) {
 			n.system("usage: /set <key> <value>")
 			return
 		}
-		n.Set(key, value, 0)
+		if _, err := n.Set(key, value, 0); err != nil {
+			n.system("%s was not set: %s", preview(key), err)
+			return
+		}
 		n.system("set %s", key)
 	case "setttl":
 		key, remainder := split2(rest)
@@ -237,14 +240,20 @@ func (n *Node) Submit(text string) {
 			n.system("usage: /setttl <key> <seconds> <value>")
 			return
 		}
-		n.Set(key, value, time.Duration(ttl)*time.Second)
+		if _, err := n.Set(key, value, time.Duration(ttl)*time.Second); err != nil {
+			n.system("%s was not set: %s", preview(key), err)
+			return
+		}
 		n.system("set %s (expires in %ds)", key, ttl)
 	case "del", "delete":
 		if rest == "" {
 			n.system("usage: /del <key>")
 			return
 		}
-		n.Delete(rest)
+		if _, err := n.Delete(rest); err != nil {
+			n.system("%s was not deleted: %s", preview(rest), err)
+			return
+		}
 		n.system("deleted %s", rest)
 	default:
 		n.system("unknown command: /%s (try /help)", cmd)

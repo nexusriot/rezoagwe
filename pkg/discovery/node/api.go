@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -160,15 +161,41 @@ func (n *Node) Export() ([]byte, error) {
 // entry as a fresh local write forces it to win. The first is a restore, the
 // second is a seed.
 func (n *Node) Import(data []byte, asLocalWrites bool) (int, error) {
+	res, err := n.ImportEntries(data, asLocalWrites)
+	return res.Applied, err
+}
+
+// ImportResult is what an import did with the entries it was given.
+type ImportResult struct {
+	Applied int `json:"applied"`
+	// Refused counts entries this node would not store at all, as opposed to
+	// ones it already held something newer for.
+	Refused int `json:"refused"`
+	// Refusal explains the first refusal, naming its key.
+	Refusal string `json:"refusal,omitempty"`
+}
+
+func (r *ImportResult) refuse(key string, err error) {
+	r.Refused++
+	if r.Refusal == "" {
+		r.Refusal = fmt.Sprintf("%s: %s", preview(key), err)
+	}
+}
+
+// ImportEntries is Import, and additionally says which entries were refused. An
+// entry over a store limit used to be counted as applied in seed mode and
+// passed over in silence in merge mode.
+func (n *Node) ImportEntries(data []byte, asLocalWrites bool) (ImportResult, error) {
+	var res ImportResult
 	var f ExportFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return 0, err
+		return res, err
 	}
-	applied := 0
 	for _, u := range f.Entries {
 		if asLocalWrites {
+			var err error
 			if u.Action == pb.KVDelete {
-				n.Delete(u.Key)
+				_, err = n.Delete(u.Key)
 			} else {
 				var ttl time.Duration
 				if u.ExpiresAt > 0 {
@@ -177,21 +204,31 @@ func (n *Node) Import(data []byte, asLocalWrites bool) (int, error) {
 						continue // already expired; nothing to seed
 					}
 				}
-				n.Set(u.Key, u.Value, ttl)
+				_, err = n.Set(u.Key, u.Value, ttl)
 			}
-			applied++
+			if err != nil {
+				res.refuse(u.Key, err)
+			} else {
+				res.Applied++
+			}
 			continue
 		}
-		if n.Model.Store.Apply(u) {
-			applied++
+		applied, err := n.Model.Store.ApplyWithReason(u)
+		if err != nil {
+			res.refuse(u.Key, err)
+		} else if applied {
+			res.Applied++
 			n.broadcast(pb.KindKV, u)
 		}
 	}
-	if applied > 0 {
-		n.logActivity("imported %d entr%s", applied, plural(applied))
+	if res.Refused > 0 {
+		n.logActivity("import refused %d entr%s, first %s", res.Refused, plural(res.Refused), res.Refusal)
+	}
+	if res.Applied > 0 {
+		n.logActivity("imported %d entr%s", res.Applied, plural(res.Applied))
 		n.ev.KVChanged()
 	}
-	return applied, nil
+	return res, nil
 }
 
 // Status is a snapshot of node health for status bars and /health.

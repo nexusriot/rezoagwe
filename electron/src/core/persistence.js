@@ -46,6 +46,7 @@ class Persister {
    */
   replay(state) {try{return this.journal.load(state);}catch(e){this.blocked=true;this.health.error=e.message;throw e;}}
 
+  /** state may be a function, called when the write starts: see drain. */
   save(gen, state) {
     if (gen !== 0 && (gen < this.lastGen || (gen === this.lastGen && !this.health.error))) return;
     this.lastGen = gen;
@@ -58,9 +59,13 @@ class Persister {
 
   async drain() {
     while (this.queued) {
-      const state = this.queued;
+      const queued = this.queued;
       this.queued = null;
       try {
+        // Built here, not at the call: a snapshot is the whole store, and one
+        // per mutation made merging N entries cost N times the store — on the
+        // main process, with the window frozen while it ran.
+        const state = typeof queued === 'function' ? queued() : queued;
         await this.journal.save(state,s=>this.writeAtomic(s));
         this.health.lastSuccessMs = Date.now();
         this.health.error = '';

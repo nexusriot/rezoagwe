@@ -61,3 +61,4 @@ electron/shots/
 !electron/build/
 electron/build/icon.png
 electron/build/icons/
+.serena/

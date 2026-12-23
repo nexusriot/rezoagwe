@@ -341,14 +341,17 @@ class KvStore {
       return { applied: false, refusal: REFUSAL.IMPLAUSIBLE_VERSION };
     }
     if (u.version.counter > this.clock) this.clock = u.version.counter;
+    // Staleness first: an update that lost the race would not have been stored
+    // whatever its size, so calling it refused reports a divergence that does
+    // not exist.
+    const current = this.store.get(u.key);
+    if (current && !versionNewer(u.version, current.version)) return { applied: false, refusal: null };
     // Enforced against a peer as well as a local writer: a limit that the node
     // it protects is the only one unable to fill is not a limit.
     if (u.action !== KVAction.DELETE) {
       const refusal = this.admit(u.key, u.value, this.nowSec());
       if (refusal !== null) return { applied: false, refusal };
     }
-    const current = this.store.get(u.key);
-    if (current && !versionNewer(u.version, current.version)) return { applied: false, refusal: null };
     const deleted = u.action === KVAction.DELETE;
     const e = {
       value: u.value || '',

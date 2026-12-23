@@ -616,9 +616,26 @@ class NodeEngine extends EventEmitter {
    * seed.
    */
   async import(data, asLocalWrites) {
+    return (await this.importEntries(data, asLocalWrites)).applied;
+  }
+
+  /**
+   * import, and additionally what this node refused to store: { applied,
+   * refused, refusal }, the last explaining the first refusal.
+   *
+   * One refused entry used to abandon the rest of a seed halfway through, and
+   * a merge passed over it in silence.
+   */
+  async importEntries(data, asLocalWrites) {
     const file = JSON.parse(data);
     const entries = Array.isArray(file.entries) ? file.entries : [];
     let applied = 0;
+    let refused = 0;
+    let refusal = '';
+    const refuse = (why) => {
+      refused++;
+      if (!refusal) refusal = why;
+    };
     for (const raw of entries) {
       let u;
       try {
@@ -628,26 +645,41 @@ class NodeEngine extends EventEmitter {
       }
       if (asLocalWrites) {
         if (u.action === KVAction.DELETE) {
-          await this.delete(u.key);
+          if (!(await this.delete(u.key))) {
+            refuse(`${preview(u.key)}: the delete was refused`);
+            continue;
+          }
         } else {
           let ttl = 0;
           if (u.expiresAt > 0) {
             ttl = u.expiresAt - Math.floor(this.now() / 1000);
             if (ttl <= 0) continue; // already expired; nothing to seed
           }
-          await this.set(u.key, u.value, ttl);
+          try {
+            await this.set(u.key, u.value, ttl);
+          } catch (e) {
+            if (!(e instanceof StoreRefusal)) throw e;
+            refuse(e.message);
+            continue;
+          }
         }
         applied++;
-      } else if (this.store.apply(u)) {
-        applied++;
-        await this.broadcast(Kind.KV, W.encodeKVUpdate(u));
+      } else {
+        const outcome = this.store.applyWithReason(u);
+        if (outcome.applied) {
+          applied++;
+          await this.broadcast(Kind.KV, W.encodeKVUpdate(u));
+        } else if (outcome.refusal !== null) {
+          refuse(`${preview(u.key)}: ${StoreRefusal.explain(outcome.refusal)}`);
+        }
       }
     }
+    if (refused > 0) this.logActivity(`import refused ${refused} ${plural(refused)}, first ${refusal}`);
     if (applied > 0) {
       this.logActivity(`imported ${applied} ${applied === 1 ? 'entry' : 'entries'}`);
       this.publishEntries();
     }
-    return applied;
+    return { applied, refused, refusal };
   }
 
   // ---- chat ------------------------------------------------------------
@@ -930,10 +962,7 @@ class NodeEngine extends EventEmitter {
       case 'set': {
         const [key, value] = split2(rest);
         if (!key) this.system('usage: /set <key> <value>');
-        else {
-          await this.set(key, value);
-          this.system(`set ${key}`);
-        }
+        else await this.setFromChat(key, value, 0, `set ${key}`);
         break;
       }
       case 'setttl': {
@@ -941,23 +970,32 @@ class NodeEngine extends EventEmitter {
         const [secs, value] = split2(remainder);
         const ttl = Number(secs);
         if (!key || !Number.isFinite(ttl) || ttl <= 0) this.system('usage: /setttl <key> <seconds> <value>');
-        else {
-          await this.set(key, value, ttl);
-          this.system(`set ${key} (expires in ${ttl}s)`);
-        }
+        else await this.setFromChat(key, value, ttl, `set ${key} (expires in ${ttl}s)`);
         break;
       }
       case 'del':
       case 'delete':
         if (!rest) this.system('usage: /del <key>');
         else {
-          await this.delete(rest);
-          this.system(`deleted ${rest}`);
+          const done = await this.delete(rest);
+          this.system(done ? `deleted ${rest}` : `${preview(rest)} was not deleted: the store refused it`);
         }
         break;
       default:
         this.system(`unknown command: /${cmd} (try /help)`);
     }
+  }
+
+  /** Performs a /set, answering on the line the command was typed at. */
+  async setFromChat(key, value, ttl, done) {
+    try {
+      await this.set(key, value, ttl);
+    } catch (e) {
+      if (!(e instanceof StoreRefusal)) throw e;
+      this.system(`${preview(key)} was not set: ${StoreRefusal.explain(e.reason)}`);
+      return;
+    }
+    this.system(done);
   }
 
   /** Records a local-only notice. System lines carry no sender; they are what makes the pane readable. */
@@ -1319,6 +1357,7 @@ class NodeEngine extends EventEmitter {
     if (!this.acceptChat(m)) return;
     // Learn about a chat sender we did not know as a peer.
     if (this.addPeer(m.sender)) {
+      this.setPeerNick(m.sender, m.nick);
       this.announceJoin(m.sender, m.nick);
       await this.send(m.sender, Kind.HELLO, this.helloMessage());
     }
@@ -1416,6 +1455,9 @@ class NodeEngine extends EventEmitter {
     if (g.id) this.setNodeId(g.id, g.from);
     this.recordView(g.from, g.peers);
     if (this.addPeer(g.from)) {
+      // Again, now that there is a peer to name: the call above did nothing,
+      // and the new peer sat on screen as a bare address until it spoke again.
+      this.setPeerNick(g.from, g.nick);
       this.announceJoin(g.from, g.nick);
       await this.send(g.from, Kind.HELLO, this.helloMessage());
     }
@@ -1438,7 +1480,10 @@ class NodeEngine extends EventEmitter {
     this.chatGaps.announce(h.id || h.from, h.from, h.chatSeq);
     const grew = this.chatGaps.outstanding() - before;
     if (grew > 0) this.metrics.chatGapsFound += grew;
-    if (this.addPeer(h.from)) this.announceJoin(h.from, h.nick);
+    if (this.addPeer(h.from)) {
+      this.setPeerNick(h.from, h.nick);
+      this.announceJoin(h.from, h.nick);
+    }
   }
 
   /** Keeps the sender's advertised peer list, which is what makes a cluster-wide graph possible. */
@@ -1788,13 +1833,15 @@ class NodeEngine extends EventEmitter {
   persist() {
     if (!this.persister) return;
     this.persistGen++;
-    const { clock, entries } = this.store.snapshotState();
-    this.persister.save(this.persistGen, {
-      node_id: this.nodeId,
-      clock,
-      entries,
-      chat: this.chatLog.map(W.encodeChatEntry),
-      chat_seq: this.chatSeq,
+    this.persister.save(this.persistGen, () => {
+      const { clock, entries } = this.store.snapshotState();
+      return {
+        node_id: this.nodeId,
+        clock,
+        entries,
+        chat: this.chatLog.map(W.encodeChatEntry),
+        chat_seq: this.chatSeq,
+      };
     });
   }
 

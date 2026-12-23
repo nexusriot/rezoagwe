@@ -15,6 +15,7 @@ import com.nexusriot.rezoagwe.R
 import com.nexusriot.rezoagwe.core.BootstrapStatus
 import com.nexusriot.rezoagwe.core.NodeStatus
 import com.nexusriot.rezoagwe.core.Runtime
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,9 +85,12 @@ class NodeService : Service() {
      * the cap is the lasting fix; this keeps the cap from being a crash.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        scope.launch(Dispatchers.IO) {
-            Runtime.stopNode(this@NodeService)
-            Runtime.stopBootstrap(this@NodeService)
+        // Not on this service's scope: stopSelf leads to onDestroy, which
+        // cancels it, and a coroutine not yet started never sends the goodbyes.
+        val context = applicationContext
+        thread(name = "rezoagwe-timeout-stop") {
+            Runtime.stopNode(context)
+            Runtime.stopBootstrap(context)
         }
         stopSelf()
     }

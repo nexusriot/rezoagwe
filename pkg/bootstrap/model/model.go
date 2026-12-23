@@ -104,9 +104,11 @@ func (bn *Model) save() {
 	if bn.DataPath == "" {
 		return
 	}
-	infos := bn.GetNodeInfos()
+	// The snapshot is taken under saveMu: taken before it, two concurrent saves
+	// could write in the opposite order and leave the older roster on disk.
 	bn.saveMu.Lock()
 	defer bn.saveMu.Unlock()
+	infos := bn.GetNodeInfos()
 	if dir := filepath.Dir(bn.DataPath); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			log.Errorf("create roster dir: %s", err)

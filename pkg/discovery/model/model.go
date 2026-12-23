@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"net"
 	"sort"
 	"strconv"
@@ -215,6 +216,21 @@ func (bn *Model) Flush() {
 		return
 	}
 	bn.writeState()
+}
+
+// FlushDurable writes the state file now and reports whether everything
+// changed before the call is synced to disk.
+//
+// Health alone cannot answer that: its Pending flag goes up again the moment
+// any other writer touches the store, so under concurrent writes a caller
+// whose own data was safely on disk was told it was not.
+func (bn *Model) FlushDurable() error {
+	if bn.persister == nil {
+		return errors.New("persistence is disabled")
+	}
+	epoch := bn.persister.Epoch()
+	bn.writeState()
+	return bn.persister.durableSince(epoch)
 }
 
 // Nick returns this node's current nickname.
@@ -581,9 +597,14 @@ func (bn *Model) EvictStalePeers(threshold time.Duration) []EvictedPeer {
 		addr := key.(string)
 		ts := value.(time.Time)
 		if now.Sub(ts) > threshold {
-			nick := bn.NickOf(addr)
+			nick, member := bn.NickOf(addr), bn.HasPeer(addr)
 			bn.RemovePeer(addr)
-			evicted = append(evicted, EvictedPeer{Addr: addr, Nick: nick})
+			// lastSeen covers every sender, member or not. A packet that lands
+			// just after its sender's goodbye re-stamps it, and evicting that
+			// stamp must not announce a second departure.
+			if member {
+				evicted = append(evicted, EvictedPeer{Addr: addr, Nick: nick})
+			}
 		}
 		return true
 	})

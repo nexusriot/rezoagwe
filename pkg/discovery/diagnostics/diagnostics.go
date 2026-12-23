@@ -658,12 +658,12 @@ func join(items []string, n int) string {
 }
 
 func loopback(addr string) bool {
-	host, _, found := strings.Cut(addr, ":")
-	if !found {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
 		return false
 	}
-	return host == "" || host == "127.0.0.1" || host == "localhost" || host == "::1" ||
-		strings.HasPrefix(host, "127.")
+	ip := net.ParseIP(host)
+	return host == "" || host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
 // secs renders a duration in seconds at a readable precision.

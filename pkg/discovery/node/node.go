@@ -516,10 +516,14 @@ func (n *Node) gossipLoop() {
 		select {
 		case <-n.stop:
 			return
-		case at := <-t.C:
-			n.Metrics.GossipLate.Observe(at.Sub(due))
-			due = at.Add(n.cfg.GossipInterval)
+		case <-t.C:
+			// The clock now, not the time the tick carries: a tick that waited
+			// in the channel behind a slow round is stamped with when it was
+			// sent, which would report the overrun as punctual.
 			started := time.Now()
+			var late time.Duration
+			late, due = tickLateness(started, due, n.cfg.GossipInterval)
+			n.Metrics.GossipLate.Observe(late)
 			peers := n.Model.GetNodes()
 			if len(peers) == 0 {
 				continue
@@ -543,6 +547,16 @@ func (n *Node) gossipLoop() {
 			n.Metrics.GossipRound.Observe(time.Since(started))
 		}
 	}
+}
+
+// tickLateness is how far behind its due time a tick was handled, and when the
+// next one is due. The next due time stays on the ticker's grid: measuring it
+// from a late arrival would forgive every overrun as soon as it happened.
+func tickLateness(now, due time.Time, interval time.Duration) (late time.Duration, next time.Time) {
+	if late = now.Sub(due); late < 0 {
+		return 0, due.Add(interval)
+	}
+	return late, due.Add(interval * (late/interval + 1))
 }
 
 // heartbeatLoop keeps bootstrap and peers aware that we are still alive.

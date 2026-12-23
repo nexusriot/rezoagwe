@@ -3,6 +3,7 @@ package transport
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -34,10 +35,26 @@ type UDPTransport struct {
 	streams chan net.Conn
 
 	resolveMu sync.Mutex
-	resolved  map[string]*net.UDPAddr
+	resolved  map[string]resolvedAddr
+	lookup    func(addr string) (*net.UDPAddr, error)
 
 	closeOnce sync.Once
 	closed    chan struct{}
+}
+
+// resolveTTL is how long a hostname's address is reused before it is looked up
+// again. A literal address never needs that.
+const resolveTTL = 30 * time.Second
+
+// retryDelay paces a loop whose socket keeps failing, so a condition that does
+// not clear by itself — out of file descriptors, say — does not spin a core
+// and flood the log.
+const retryDelay = 50 * time.Millisecond
+
+// resolvedAddr is a cached lookup. A zero expiry never lapses.
+type resolvedAddr struct {
+	addr    *net.UDPAddr
+	expires time.Time
 }
 
 // ListenUDP binds addr for datagrams and, when possible, the same address for
@@ -57,7 +74,8 @@ func ListenUDP(addr string) (*UDPTransport, error) {
 		addr:     addr,
 		packets:  make(chan Packet, 256),
 		streams:  make(chan net.Conn, 16),
-		resolved: make(map[string]*net.UDPAddr),
+		resolved: make(map[string]resolvedAddr),
+		lookup:   func(a string) (*net.UDPAddr, error) { return net.ResolveUDPAddr("udp", a) },
 		closed:   make(chan struct{}),
 	}
 	if ln, err := net.Listen("tcp", addr); err != nil {
@@ -112,18 +130,55 @@ func (t *UDPTransport) Close() error {
 
 // resolve caches address lookups: peer addresses repeat on every gossip tick,
 // and resolving each time turns a hostname peer into a DNS query per packet.
+//
+// A hostname is looked up again once its entry lapses. Cached for good, a seed
+// or peer that moved to another address was sent to at the old one until this
+// node restarted. A lookup that fails keeps the last address that worked, and
+// none of it happens under the lock: one slow name server would otherwise hold
+// up the sends to every other peer.
 func (t *UDPTransport) resolve(addr string) (*net.UDPAddr, error) {
 	t.resolveMu.Lock()
-	defer t.resolveMu.Unlock()
-	if a, ok := t.resolved[addr]; ok {
-		return a, nil
+	cached, ok := t.resolved[addr]
+	t.resolveMu.Unlock()
+	if ok && (cached.expires.IsZero() || time.Now().Before(cached.expires)) {
+		return cached.addr, nil
 	}
-	a, err := net.ResolveUDPAddr("udp", addr)
+	a, err := t.lookup(addr)
 	if err != nil {
-		return nil, err
+		if !ok {
+			return nil, err
+		}
+		a = cached.addr
 	}
-	t.resolved[addr] = a
+	entry := resolvedAddr{addr: a}
+	if !literalAddr(addr) {
+		entry.expires = time.Now().Add(resolveTTL)
+	}
+	t.resolveMu.Lock()
+	t.resolved[addr] = entry
+	t.resolveMu.Unlock()
 	return a, nil
+}
+
+// literalAddr reports whether addr names an IP or the wildcard rather than a
+// hostname.
+func literalAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	_, err = netip.ParseAddr(host)
+	return host == "" || err == nil
+}
+
+// pause waits out retryDelay, reporting false when the transport closed.
+func (t *UDPTransport) pause() bool {
+	select {
+	case <-t.closed:
+		return false
+	case <-time.After(retryDelay):
+		return true
+	}
 }
 
 func (t *UDPTransport) readLoop() {
@@ -136,6 +191,9 @@ func (t *UDPTransport) readLoop() {
 				return
 			}
 			log.Errorf("read udp: %s", err)
+			if !t.pause() {
+				return
+			}
 			continue
 		}
 		data := make([]byte, n)
@@ -158,6 +216,9 @@ func (t *UDPTransport) acceptLoop() {
 				return
 			}
 			log.Errorf("accept stream: %s", err)
+			if !t.pause() {
+				return
+			}
 			continue
 		}
 		select {

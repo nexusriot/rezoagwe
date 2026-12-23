@@ -91,7 +91,7 @@ func (c *Controller) fill() {
 			if age > timeout*2/3 {
 				secondary += " (stale soon)"
 			}
-			c.view.List.AddItem(label, secondary, 0, nil)
+			c.view.List.AddItem(tview.Escape(label), secondary, 0, nil)
 		}
 	})
 }

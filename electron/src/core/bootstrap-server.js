@@ -59,6 +59,9 @@ class BootstrapServer extends EventEmitter {
     transport.on('stream', (conn) => {
       this.serveStream(conn).catch(() => {});
     });
+    // An 'error' event nobody listens for is thrown, and this process is the
+    // whole app: one failed accept took the window and the node down with it.
+    transport.on('error', ({ what, error }) => this.emit('warning', `${what}: ${error.message}`));
     const interval = Math.max(1000, Math.floor(this.config.nodeTimeoutMs / 2));
     const t = setInterval(() => this.removeStale(), interval);
     if (t.unref) t.unref();
@@ -168,8 +171,13 @@ class BootstrapServer extends EventEmitter {
     } catch {
       // a malformed or unauthenticated stream is dropped in silence
     } finally {
-      conn.end();
-      if (conn.destroy) setTimeout(() => conn.destroy(), 100).unref?.();
+      // Wait for the flush: a fixed grace period is a throughput assumption,
+      // and a roster that outgrows it arrives truncated.
+      await new Promise((resolve) => {
+        conn.once('error', resolve);
+        conn.end(() => resolve());
+      });
+      if (conn.destroy) conn.destroy();
     }
   }
 

@@ -132,14 +132,22 @@ data class NodeStatus(
     val connected: Boolean get() = peers > 0
 }
 
-data class ImportOutcome(val applied: Int, val total: Int, val cluster: String) {
+data class ImportOutcome(
+    val applied: Int,
+    val total: Int,
+    val cluster: String,
+    /** Entries this node would not store at all, and why the first was refused. */
+    val refused: Int = 0,
+    val refusal: String = "",
+) {
     /**
      * What the Settings screen says once an import ran. It used to say nothing
      * — and leave the previous failure on screen beside it — so a merge from
      * another cluster, which can outrank every replica here, went unremarked.
      */
     fun message(currentCluster: String): String {
-        val base = "Imported $applied of $total entr${if (total == 1) "y" else "ies"} (merge by version)"
+        val base = "Imported $applied of $total entr${if (total == 1) "y" else "ies"} (merge by version)" +
+            if (refused > 0) ", refused $refused ($refusal)" else ""
         return if (cluster.isNotEmpty() && cluster != currentCluster) "$base, from cluster $cluster, not $currentCluster" else base
     }
 }
@@ -662,27 +670,46 @@ class NodeEngine(
     fun importFile(data: String, asLocalWrites: Boolean): ImportOutcome {
         val file = WireJson.decodeFromString<ExportFile>(data)
         var applied = 0
+        var refused = 0
+        var refusal = ""
+        fun refuse(key: String, why: String) {
+            refused++
+            if (refusal.isEmpty()) refusal = "${preview(key)}: $why"
+        }
         for (u in file.entries) {
             if (asLocalWrites) {
-                if (u.deleted) {
+                val written = if (u.deleted) {
                     delete(u.key)
                 } else {
                     val ttl = if (u.expiresAt > 0) u.expiresAt - System.currentTimeMillis() / 1000 else 0
                     if (u.expiresAt > 0 && ttl <= 0) continue
                     set(u.key, u.value, ttl)
                 }
-                applied++
-            } else if (store.apply(u)) {
-                applied++
-                broadcast(Kind.KV, u)
+                if (written != null) applied++ else refuse(u.key, whyRefused(u.key, u.value))
+            } else {
+                val outcome = store.applyWithReason(u)
+                if (outcome.applied) {
+                    applied++
+                    broadcast(Kind.KV, u)
+                } else if (outcome.refusal != null) {
+                    refuse(u.key, outcome.refusal.explain())
+                }
             }
         }
+        if (refused > 0) logActivity("import refused $refused entries, first $refusal")
         if (applied > 0) {
             logActivity("imported $applied entries")
             publishEntries()
         }
-        return ImportOutcome(applied = applied, total = file.entries.size, cluster = file.cluster)
+        return ImportOutcome(
+            applied = applied, total = file.entries.size, cluster = file.cluster,
+            refused = refused, refusal = refusal,
+        )
     }
+
+    /** Why an unconditional write just returned null. */
+    private fun whyRefused(key: String, value: String): String =
+        store.admit(key, value)?.explain() ?: "the version counter is exhausted"
 
     // ---- chat -----------------------------------------------------------
 
@@ -904,8 +931,8 @@ class NodeEngine(
             "set" -> {
                 val (key, value) = split2(rest)
                 if (key.isEmpty()) system("usage: /set <key> <value>") else {
-                    set(key, value)
-                    system("set $key")
+                    if (set(key, value) != null) system("set $key")
+                    else system("${preview(key)} was not set: ${whyRefused(key, value)}")
                 }
             }
             "setttl" -> {
@@ -913,14 +940,14 @@ class NodeEngine(
                 val (secs, value) = split2(remainder)
                 val ttl = secs.toLongOrNull() ?: 0
                 if (key.isEmpty() || ttl <= 0) system("usage: /setttl <key> <seconds> <value>") else {
-                    set(key, value, ttl)
-                    system("set $key (expires in ${ttl}s)")
+                    if (set(key, value, ttl) != null) system("set $key (expires in ${ttl}s)")
+                    else system("${preview(key)} was not set: ${whyRefused(key, value)}")
                 }
             }
             "del", "delete" -> {
                 if (rest.isEmpty()) system("usage: /del <key>") else {
-                    delete(rest)
-                    system("deleted $rest")
+                    if (delete(rest) != null) system("deleted $rest")
+                    else system("${preview(rest)} was not deleted: ${whyRefused(rest, "")}")
                 }
             }
             else -> system("unknown command: /$cmd (try /help)")
@@ -1085,6 +1112,7 @@ class NodeEngine(
         if (m.nick.isNotEmpty()) setNick(m.sender, m.nick)
         if (!acceptChat(m)) return
         if (addPeer(m.sender)) {
+            setNick(m.sender, m.nick)
             announceJoin(m.sender, m.nick)
             send(m.sender, Kind.HELLO, helloMessage())
         }
@@ -1168,6 +1196,10 @@ class NodeEngine(
         if (g.id.isNotEmpty()) setNodeId(g.id, g.from)
         recordView(g.from, g.peers)
         if (addPeer(g.from)) {
+            // Again, now that there is a peer to name: the call above did
+            // nothing, and the new peer showed as a bare address until it
+            // spoke again.
+            setNick(g.from, g.nick)
             announceJoin(g.from, g.nick)
             send(g.from, Kind.HELLO, helloMessage())
         }
@@ -1190,7 +1222,10 @@ class NodeEngine(
         chatGaps.announce(h.id.ifEmpty { h.from }, h.from, h.chatSeq)
         val grew = chatGaps.outstanding() - before
         if (grew > 0) metrics.chatGapsFound.addAndGet(grew.toLong())
-        if (addPeer(h.from)) announceJoin(h.from, h.nick)
+        if (addPeer(h.from)) {
+            setNick(h.from, h.nick)
+            announceJoin(h.from, h.nick)
+        }
     }
 
     /** Keeps the sender's advertised peer list, which is what makes a cluster-wide graph possible. */

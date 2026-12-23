@@ -145,8 +145,12 @@ async function importStore(asLocalWrites) {
   if (canceled || !filePaths.length) return;
   try {
     const text = fs.readFileSync(filePaths[0], 'utf8');
-    const applied = await runtime.engine.import(text, asLocalWrites);
-    send('toast', { kind: 'ok', text: importMessage(applied, JSON.parse(text).cluster, runtime.settings.cluster) });
+    // Under withProfile, so a cluster switch cannot retire the engine halfway.
+    const result = await runtime.withProfile((engine) => engine.importEntries(text, asLocalWrites));
+    send('toast', {
+      kind: result.refused > 0 ? 'warn' : 'ok',
+      text: importMessage(result.applied, JSON.parse(text).cluster, runtime.settings.cluster, result),
+    });
   } catch (e) {
     send('toast', { kind: 'error', text: `Import failed: ${e.message}` });
   }
