@@ -31,6 +31,10 @@ const Kind = Object.freeze({
   FINGERPRINT_REPLY: 12,
   CHAT_PULL: 13,
   CHAT_BACKLOG: 14,
+  // A KVBatch of typed values. A kind of its own, so that a peer too old to
+  // merge them drops the packet instead of storing states as ordinary values.
+  TYPED: 15,
+  TREE: 16,
   BOOTSTRAP_REGISTER: 20,
   BOOTSTRAP_DISCOVER: 21,
   BOOTSTRAP_ROSTER: 22,
@@ -50,6 +54,10 @@ const KIND_NAMES = {
   10: 'direct_message',
   11: 'fingerprint',
   12: 'fingerprint_reply',
+  13: 'chat_pull',
+  14: 'chat_backlog',
+  15: 'typed',
+  16: 'tree',
   20: 'bootstrap_register',
   21: 'bootstrap_discover',
   22: 'bootstrap_roster',
@@ -113,6 +121,32 @@ function withOmitEmpty(obj, omitEmptyFields) {
   return out;
 }
 
+/** Advertised in hello by a node that understands Kind.TREE. */
+const CAP_TREE = 'tree';
+
+/** How many hex digits of a key's hash the comparison tree distinguishes. */
+const TREE_DEPTH = 3;
+
+/** How many keys two replicas may hold between them under a node before it is cheaper to descend than to list them. */
+const TREE_LEAF_KEYS = 64;
+
+/**
+ * The type and base of a typed value (see typed.js), present only when there is
+ * one: an ordinary entry must encode exactly as it always has.
+ */
+function encodeTyped(e) {
+  if (!e.type) return {};
+  return {
+    type: e.type,
+    ...(e.baseCounter ? { base_counter: e.baseCounter } : {}),
+    ...(e.baseNode ? { base_node: e.baseNode } : {}),
+  };
+}
+
+function decodeTyped(o) {
+  return o.type ? { type: str(o.type), baseCounter: num(o.base_counter), baseNode: str(o.base_node) } : {};
+}
+
 // ---- message bodies ----------------------------------------------------------
 
 function encodeKVUpdate(u) {
@@ -123,6 +157,7 @@ function encodeKVUpdate(u) {
     version: { counter: u.version.counter, node: u.version.node },
     expires_at: u.expiresAt || 0,
     deleted_at: u.deletedAt || 0,
+    ...encodeTyped(u),
   }, ['value', 'expires_at', 'deleted_at']);
 }
 
@@ -136,6 +171,7 @@ function decodeKVUpdate(o) {
     version: decodeVersion(o.version),
     expiresAt: num(o.expires_at),
     deletedAt: num(o.deleted_at),
+    ...decodeTyped(o),
   };
 }
 
@@ -262,13 +298,15 @@ function encodeStateResponse(r) {
   return withOmitEmpty({
     kv: r.kv.map(encodeKVUpdate),
     chat: (r.chat || []).length ? r.chat.map(encodeChatEntry) : null,
-  }, ['chat']);
+    typed: (r.typed || []).length ? r.typed.map(encodeKVUpdate) : null,
+  }, ['chat', 'typed']);
 }
 
 function decodeStateResponse(o) {
   return {
     kv: list(o && o.kv).map(decodeKVUpdate),
     chat: list(o && o.chat).map(decodeChatEntry),
+    typed: list(o && o.typed).map(decodeKVUpdate),
   };
 }
 
@@ -291,8 +329,8 @@ function decodePeerGossip(o) {
 }
 
 function encodeHello(h) {
-  return withOmitEmpty({ from: h.from, nick: h.nick || '', id: h.id || '', chat_seq: h.chatSeq || 0, ...(h.limits ? {limits:h.limits} : {}) },
-    ['nick', 'id', 'chat_seq']);
+  return withOmitEmpty({ from: h.from, nick: h.nick || '', id: h.id || '', chat_seq: h.chatSeq || 0, ...(h.limits ? {limits:h.limits} : {}), caps: (h.caps || []).length ? h.caps : null },
+    ['nick', 'id', 'chat_seq', 'caps']);
 }
 
 // A port that omits zero-valued fields (the Kotlin encoder does) sends
@@ -303,7 +341,7 @@ function decodeStoreLimits(l) {
 }
 
 function decodeHello(o) {
-  return { from: str(o && o.from), nick: str(o && o.nick), id: str(o && o.id), chatSeq: num(o && o.chat_seq), ...(o && o.limits && typeof o.limits === 'object' ? { limits: decodeStoreLimits(o.limits) } : {}) };
+  return { from: str(o && o.from), nick: str(o && o.nick), id: str(o && o.id), chatSeq: num(o && o.chat_seq), caps: list(o && o.caps).filter((c) => typeof c === 'string'), ...(o && o.limits && typeof o.limits === 'object' ? { limits: decodeStoreLimits(o.limits) } : {}) };
 }
 
 function encodeGoodbye(g) {
@@ -326,6 +364,7 @@ function encodeKeyVersion(kv) {
     deleted: !!kv.deleted,
     vhash: kv.vhash || '',
     expires_at: kv.expiresAt || 0,
+    ...encodeTyped(kv),
   }, ['deleted', 'vhash', 'expires_at']);
 }
 
@@ -337,6 +376,31 @@ function decodeKeyVersion(o) {
     deleted: o.deleted === true,
     vhash: typeof o.vhash === 'string' ? o.vhash : '',
     ...(o.expires_at ? { expiresAt: num(o.expires_at) } : {}),
+    ...decodeTyped(o),
+  };
+}
+
+/**
+ * One step of comparing two stores: nodes of the sender's key tree, and
+ * complete listings ("leaves") of what it holds under some of them.
+ */
+function encodeTreeDigest(d) {
+  const nodes = (d.nodes || []).map((n) => withOmitEmpty(
+    { prefix: n.prefix, hash: n.hash, keys: n.keys }, ['prefix', 'keys'],
+  ));
+  const leaves = (d.leaves || []).map((l) => withOmitEmpty(
+    { prefix: l.prefix, entries: l.entries.length ? l.entries.map(encodeKeyVersion) : null }, ['prefix', 'entries'],
+  ));
+  return withOmitEmpty({
+    from: d.from, nodes: nodes.length ? nodes : null, leaves: leaves.length ? leaves : null,
+  }, ['nodes', 'leaves']);
+}
+
+function decodeTreeDigest(o) {
+  return {
+    from: str(o && o.from),
+    nodes: list(o && o.nodes).map((n) => ({ prefix: str(n.prefix), hash: str(n.hash), keys: num(n.keys) })),
+    leaves: list(o && o.leaves).map((l) => ({ prefix: str(l.prefix), entries: list(l.entries).map(decodeKeyVersion) })),
   };
 }
 
@@ -537,6 +601,11 @@ function decodeBootstrapRoster(o) {
 }
 
 module.exports = {
+  CAP_TREE,
+  TREE_DEPTH,
+  TREE_LEAF_KEYS,
+  encodeTreeDigest,
+  decodeTreeDigest,
   compareWireStrings,
   Kind,
   kindName,

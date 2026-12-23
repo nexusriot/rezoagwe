@@ -28,7 +28,7 @@ func main() {
 	nick := flag.String("nick", "anon", "chat nickname")
 	data := flag.String("data", "", "state file (default: <config dir>/rezoagwe/profiles/<cluster hash>/<node>.json; \"-\" disables)")
 	psk := flag.String("psk", "", "pre-shared key authenticating every packet")
-	durability := flag.String("durability", "snapshot", "persistence mode: snapshot, journal, journal-sync")
+	durability := flag.String("durability", "snapshot", "persistence mode: snapshot, journal, journal-sync, disk, disk-sync")
 	cluster := flag.String("cluster", "rezoagwe", "cluster name; nodes only talk to their own cluster")
 	httpAddr := flag.String("http", "", "serve the HTTP gateway on this address, e.g. :8080")
 	httpToken := flag.String("http-token", "", "require this bearer token on every gateway request")

@@ -33,6 +33,13 @@ object Kind {
     const val CHAT_PULL: Byte = 13
     const val CHAT_BACKLOG: Byte = 14
 
+    /**
+     * A [KVBatch] of typed values. A kind of its own, so that a peer too old to
+     * merge them drops the packet instead of storing states as ordinary values.
+     */
+    const val TYPED: Byte = 15
+    const val TREE: Byte = 16
+
     const val BOOTSTRAP_REGISTER: Byte = 20
     const val BOOTSTRAP_DISCOVER: Byte = 21
     const val BOOTSTRAP_ROSTER: Byte = 22
@@ -53,6 +60,8 @@ object Kind {
         FINGERPRINT_REPLY -> "fingerprint_reply"
         CHAT_PULL -> "chat_pull"
         CHAT_BACKLOG -> "chat_backlog"
+        TYPED -> "typed"
+        TREE -> "tree"
         BOOTSTRAP_REGISTER -> "bootstrap_register"
         BOOTSTRAP_DISCOVER -> "bootstrap_discover"
         BOOTSTRAP_ROSTER -> "bootstrap_roster"
@@ -208,6 +217,10 @@ data class KVUpdate(
     val version: Version,
     @SerialName("expires_at") val expiresAt: Long = 0,
     @SerialName("deleted_at") val deletedAt: Long = 0,
+    /** Set for a counter or a set, whose value is then its replicated state; see [Typed]. */
+    val type: String = "",
+    @SerialName("base_counter") val baseCounter: Long = 0,
+    @SerialName("base_node") val baseNode: String = "",
 ) {
     val deleted: Boolean get() = action == KVAction.DELETE
 }
@@ -294,6 +307,8 @@ data class StateRequest(val from: String = "")
 data class StateResponse(
     val kv: List<KVUpdate> = emptyList(),
     val chat: List<ChatEntry> = emptyList(),
+    /** Typed values, apart from [kv] so that an older joiner does not store them as ordinary ones. */
+    val typed: List<KVUpdate> = emptyList(),
 )
 
 @Serializable
@@ -322,6 +337,8 @@ data class Hello(
      * we first happen to speak.
      */
     @SerialName("chat_seq") val chatSeq: Long = 0,
+    /** What this node understands beyond the protocol's first release; see [CAP_TREE]. */
+    val caps: List<String> = emptyList(),
 )
 
 @Serializable
@@ -344,6 +361,39 @@ data class KeyVersion(
      */
     @SerialName("vhash") val valueHash: String = "",
     @SerialName("expires_at") val expiresAt: Long = 0,
+    /** Set for a counter or a set, whose value is then its replicated state; see [Typed]. */
+    val type: String = "",
+    @SerialName("base_counter") val baseCounter: Long = 0,
+    @SerialName("base_node") val baseNode: String = "",
+)
+
+/** Advertised in [Hello.caps] by a node that understands [Kind.TREE]. */
+const val CAP_TREE = "tree"
+
+/** How many hex digits of a key's hash the comparison tree distinguishes. */
+const val TREE_DEPTH = 3
+
+/** How many keys two replicas may hold between them under a node before it is cheaper to descend than to list them. */
+const val TREE_LEAF_KEYS = 64
+
+/** Summarises every key whose name hashes under [prefix]. */
+@Serializable
+data class TreeNode(val prefix: String = "", val hash: String = "", val keys: Int = 0)
+
+/** Everything the sender holds under [prefix]. An empty list is meaningful: it holds nothing there. */
+@Serializable
+data class TreeLeaf(val prefix: String = "", val entries: List<KeyVersion> = emptyList())
+
+/**
+ * One step of comparing two stores. A round starts with the root node alone;
+ * whoever receives nodes answers, for each that differs from its own, with the
+ * sixteen beneath it or with the entries themselves.
+ */
+@Serializable
+data class TreeDigest(
+    val from: String = "",
+    val nodes: List<TreeNode> = emptyList(),
+    val leaves: List<TreeLeaf> = emptyList(),
 )
 
 /**

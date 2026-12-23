@@ -32,6 +32,9 @@ import com.nexusriot.rezoagwe.proto.PeerGossip
 import com.nexusriot.rezoagwe.proto.PullRequest
 import com.nexusriot.rezoagwe.proto.StateRequest
 import com.nexusriot.rezoagwe.proto.StateResponse
+import com.nexusriot.rezoagwe.proto.CAP_TREE
+import com.nexusriot.rezoagwe.proto.TreeDigest
+import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.Version
 import com.nexusriot.rezoagwe.proto.WireJson
 import java.io.File
@@ -59,6 +62,17 @@ private const val CHAT_RING = 500
 /** How long a change waits for others to share its state-file write; Go's 250 ms flush. */
 internal const val PERSIST_DEBOUNCE_MS = 250L
 private const val ACTIVITY_RING = 300
+/** How many peers a joining node pulls state from. Go's stateSyncPeers. */
+private const val STATE_SYNC_PEERS = 3
+
+/** One answer in a tree exchange carries at most this many nodes, and lists at most this many entries beyond its first leaf. */
+private const val TREE_MAX_NODES = 512
+private const val TREE_MAX_ENTRIES = 1024
+
+/** A failed save is retried after this long, doubling up to the limit. */
+private const val PERSIST_RETRY_FIRST_MS = 1_000L
+private const val PERSIST_RETRY_LIMIT_MS = 60_000L
+
 private const val STATE_SYNC_CHAT_LINES = 200
 
 /** Entries in a state response that has to fit one datagram. The stream path has no such limit. */
@@ -160,6 +174,39 @@ data class ExportFile(
     val entries: List<KVUpdate> = emptyList(),
 )
 
+/** What new storage limits would mean for what this node and its peers hold. */
+data class LimitsPreview(
+    val limits: Limits,
+    val exceeding: KvStore.Exceeding,
+    /** Peers advertising other limits, by name. */
+    val differing: List<Pair<String, Limits>>,
+    val unknown: List<String>,
+) {
+    /** What to tell someone before the limits take effect, or "" when there is nothing they need to weigh. */
+    fun describe(): String {
+        fun limit(n: Int, unit: String = "") = if (n > 0) "$n$unit" else "no limit"
+        val lines = ArrayList<String>()
+        val over = exceeding.oversized
+        if (over.isNotEmpty()) {
+            val names = over.take(5).joinToString(", ") { (k, n) -> "${NodeEngine.preview(k)} ($n bytes)" }
+            lines += "${over.size} stored value(s) are larger than ${limit(limits.maxValueBytes, " bytes")}: $names" +
+                (if (over.size > 5) ", …" else "") +
+                ". They stay, but updates to them will be refused unless they fit."
+        }
+        if (limits.maxKeys > 0 && exceeding.liveKeys >= limits.maxKeys) {
+            lines += "This node holds ${exceeding.liveKeys} keys, so a limit of ${limits.maxKeys} refuses every " +
+                "new key. Nothing is deleted."
+        }
+        if (differing.isNotEmpty()) {
+            lines += "Peers with other limits: " + differing.joinToString(", ") { (name, l) ->
+                "$name (value ${limit(l.maxValueBytes, " bytes")}, keys ${limit(l.maxKeys)})"
+            } + ". What one node refuses and another holds never converges."
+        }
+        if (unknown.isNotEmpty() && limits != Limits()) lines += "Limits not known for: ${unknown.joinToString(", ")}."
+        return lines.joinToString("\n\n")
+    }
+}
+
 /**
  * A rezoagwe peer: membership, replication, chat and anti-entropy.
  *
@@ -178,7 +225,11 @@ class NodeEngine(
     private val persister = dataFile?.let { Persister(it, config.durability) }
     private val persistDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val flushLock = Any()
+    private val retryScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var retryMs = PERSIST_RETRY_FIRST_MS
     private val repairSlots = java.util.concurrent.Semaphore(2)
+    /** Peers that said they understand [Kind.TREE]. */
+    private val peerTrees = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val peerLimits = java.util.concurrent.ConcurrentHashMap<String, com.nexusriot.rezoagwe.proto.StoreLimits>()
     val nodeId: String
     val store: KvStore
@@ -469,7 +520,29 @@ class NodeEngine(
         peers.keys.filter { (heardAtMs[it] ?: 0L) > cutoff }
     }
 
-    private fun helloMessage() = Hello(from = addr, nick = nick, id = nodeId, chatSeq = chatSeq, limits = com.nexusriot.rezoagwe.proto.StoreLimits(config.limits.maxValueBytes, config.limits.maxKeys))
+    private fun helloMessage() = Hello(from = addr, nick = nick, id = nodeId, chatSeq = chatSeq, limits = com.nexusriot.rezoagwe.proto.StoreLimits(config.limits.maxValueBytes, config.limits.maxKeys), caps = listOf(CAP_TREE))
+
+    /** Changes the storage limits of a running node, and tells the peers, who warn when limits differ. */
+    fun setLimits(limits: Limits) {
+        config = config.copy(limits = limits)
+        store.setLimits(limits)
+        helloAllPeers()
+    }
+
+    /**
+     * What applying these limits would mean, before it is done: entries already
+     * here that they would refuse, and peers that advertise other limits.
+     */
+    fun previewLimits(limits: Limits): LimitsPreview {
+        val differ = ArrayList<Pair<String, Limits>>()
+        val unknown = ArrayList<String>()
+        for (p in peerAddrs().sorted()) {
+            val name = nickOf(p).ifEmpty { p }
+            val theirs = peerLimits[p]?.let { Limits(it.maxValueBytes, it.maxKeys) }
+            if (theirs == null) unknown += name else if (theirs != limits) differ += name to theirs
+        }
+        return LimitsPreview(limits, store.exceeding(limits), differ, unknown)
+    }
 
     private fun helloAllPeers() = broadcast(Kind.HELLO, helloMessage())
 
@@ -516,6 +589,7 @@ class NodeEngine(
             // returns resumes a walk from before it left.
             aeCursors.remove(peerAddr)
             peerLimits.remove(peerAddr)
+            peerTrees.remove(peerAddr)
             heardAtMs.remove(peerAddr)
         }
         publishPeers()
@@ -619,7 +693,8 @@ class NodeEngine(
      * only that nothing landed, and the caller owes the user the difference
      * between "someone got there first" and "no peer could ever receive this".
      */
-    fun admit(key: String, value: String): Refusal? = store.admit(key, value)
+    fun admit(key: String, value: String): Refusal? =
+        store.admit(key, value) ?: if (store.wrongType(key)) Refusal.WRONG_TYPE else null
 
     private fun write(key: String, value: String, ttlSeconds: Long, expect: Version?): KVUpdate? {
         val expiresAt = if (ttlSeconds > 0) System.currentTimeMillis() / 1000 + ttlSeconds else 0
@@ -628,10 +703,38 @@ class NodeEngine(
             metrics.kvCasFailures.incrementAndGet()
             return null
         }
+        return published(update)
+    }
+
+    /** Counts, replicates and shows a local write that has landed. */
+    private fun published(update: KVUpdate): KVUpdate {
         metrics.kvLocalWrites.incrementAndGet()
-        broadcast(Kind.KV, update)
+        replicate(update)
         publishEntries()
         return update
+    }
+
+    /** Sends one update to every peer, a typed one under a kind of its own. */
+    private fun replicate(u: KVUpdate) {
+        if (u.type.isEmpty()) broadcast(Kind.KV, u) else broadcast(Kind.TYPED, KVBatch(listOf(u)))
+    }
+
+    /** What an operation on a counter or a set left behind: the entry as it now reads, or why it was refused. */
+    data class Operated(val entry: Entry?, val refusal: Refusal?)
+
+    /** Adds [delta] to a counter, creating it at zero. Concurrent increments on other nodes all count. */
+    fun increment(key: String, delta: Long = 1): Operated = operated(key, store.increment(key, delta))
+
+    /** Adds an element to a set, creating it empty. */
+    fun addElement(key: String, element: String): Operated = operated(key, store.addElement(key, element))
+
+    /** Removes an element from a set; an add on another node that this one has not seen survives. */
+    fun removeElement(key: String, element: String): Operated = operated(key, store.removeElement(key, element))
+
+    private fun operated(key: String, op: KvStore.Operation): Operated {
+        val entry = store.entry(key)
+        op.update?.let { published(it) }
+        return Operated(entry, op.refusal)
     }
 
     fun delete(key: String): KVUpdate? = remove(key, null)
@@ -644,10 +747,7 @@ class NodeEngine(
             metrics.kvCasFailures.incrementAndGet()
             return null
         }
-        metrics.kvLocalWrites.incrementAndGet()
-        broadcast(Kind.KV, update)
-        publishEntries()
-        return update
+        return published(update)
     }
 
     fun export(): String = WireJson.encodeToString(exportFile())
@@ -683,14 +783,16 @@ class NodeEngine(
                 } else {
                     val ttl = if (u.expiresAt > 0) u.expiresAt - System.currentTimeMillis() / 1000 else 0
                     if (u.expiresAt > 0 && ttl <= 0) continue
-                    set(u.key, u.value, ttl)
+                    // Seeding means the file wins, over a counter or a set as well.
+                    store.write(u.key, u.value, WriteOptions(expiresAt = u.expiresAt, type = u.type, replace = true))
+                        ?.let { published(it) }
                 }
                 if (written != null) applied++ else refuse(u.key, whyRefused(u.key, u.value))
             } else {
                 val outcome = store.applyWithReason(u)
                 if (outcome.applied) {
                     applied++
-                    broadcast(Kind.KV, u)
+                    replicate(u)
                 } else if (outcome.refusal != null) {
                     refuse(u.key, outcome.refusal.explain())
                 }
@@ -709,7 +811,7 @@ class NodeEngine(
 
     /** Why an unconditional write just returned null. */
     private fun whyRefused(key: String, value: String): String =
-        store.admit(key, value)?.explain() ?: "the version counter is exhausted"
+        admit(key, value)?.explain() ?: "the version counter is exhausted"
 
     // ---- chat -----------------------------------------------------------
 
@@ -904,7 +1006,8 @@ class NodeEngine(
         when (cmd.lowercase()) {
             "help", "?" -> system(
                 "commands: /nick <name>  /me <text>  /msg <peer> <text>  /peers  " +
-                    "/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>"
+                    "/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>  " +
+                    "/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>"
             )
             "nick" -> if (rest.isEmpty()) system("usage: /nick <name>") else renameSelf(rest)
             "me" -> if (rest.isEmpty()) system("usage: /me <text>") else sendAction(rest)
@@ -944,6 +1047,22 @@ class NodeEngine(
                     else system("${preview(key)} was not set: ${whyRefused(key, value)}")
                 }
             }
+            "incr" -> {
+                val (key, by) = split2(rest)
+                val delta = if (by.isEmpty()) 1L else by.toLongOrNull()
+                if (key.isEmpty() || delta == null) system("usage: /incr <key> [amount]")
+                else reportOperated(key, increment(key, delta))
+            }
+            "sadd" -> {
+                val (key, element) = split2(rest)
+                if (key.isEmpty() || element.isEmpty()) system("usage: /sadd <key> <element>")
+                else reportOperated(key, addElement(key, element))
+            }
+            "srem" -> {
+                val (key, element) = split2(rest)
+                if (key.isEmpty() || element.isEmpty()) system("usage: /srem <key> <element>")
+                else reportOperated(key, removeElement(key, element))
+            }
             "del", "delete" -> {
                 if (rest.isEmpty()) system("usage: /del <key>") else {
                     if (delete(rest) != null) system("deleted $rest")
@@ -953,6 +1072,15 @@ class NodeEngine(
             else -> system("unknown command: /$cmd (try /help)")
         }
     }
+
+    /** Answers a command that operated on a counter or a set. */
+    private fun reportOperated(key: String, result: Operated) = system(
+        when {
+            result.refusal != null -> "${preview(key)} was not changed: ${result.refusal.explain()}"
+            result.entry == null -> "$key is not set"
+            else -> "$key = ${result.entry.value}"
+        },
+    )
 
     fun system(text: String) =
         appendChat(ChatEntry(ts = System.currentTimeMillis() / 1000, text = text, kind = ChatKind.SYSTEM))
@@ -1040,7 +1168,7 @@ class NodeEngine(
         try {
             when (kind) {
                 Kind.KV -> handleKv(WireJson.decodeFromString<KVUpdate>(body))
-                Kind.KV_BATCH -> {
+                Kind.KV_BATCH, Kind.TYPED -> {
                     val batch = WireJson.decodeFromString<KVBatch>(body)
                     var changed = false
                     for (u in batch.updates) if (applyRemote(u)) changed = true
@@ -1054,6 +1182,7 @@ class NodeEngine(
                 Kind.HELLO -> handleHello(WireJson.decodeFromString<Hello>(body))
                 Kind.GOODBYE -> handleGoodbye(WireJson.decodeFromString<Goodbye>(body))
                 Kind.DIGEST -> handleDigest(WireJson.decodeFromString<Digest>(body))
+                Kind.TREE -> handleTree(WireJson.decodeFromString<TreeDigest>(body))
                 Kind.PULL_REQUEST -> handlePull(WireJson.decodeFromString<PullRequest>(body))
                 Kind.FINGERPRINT -> handleFingerprint(WireJson.decodeFromString<Fingerprint>(body))
                 // The checker reads its answers off the stream it asked over, so a
@@ -1081,7 +1210,7 @@ class NodeEngine(
             metrics.kvApplied.incrementAndGet()
             val who = writerName(u.version.node)
             if (u.deleted) logActivity("$who deleted ${preview(u.key)} (v${u.version.counter})")
-            else logActivity("$who set ${preview(u.key)} = ${preview(u.value)} (v${u.version.counter})")
+            else logActivity("$who set ${preview(u.key)} = ${preview(Typed.render(u.type, u.value))} (v${u.version.counter})")
             return true
         }
         // "Stale" and "refused" are not the same event and must not share a
@@ -1135,7 +1264,7 @@ class NodeEngine(
     private fun mergeState(resp: StateResponse) {
         metrics.stateSyncIn.incrementAndGet()
         var changed = false
-        for (u in resp.kv) {
+        for (u in resp.kv + resp.typed) {
             val outcome = store.applyWithReason(u)
             when {
                 outcome.applied -> {
@@ -1213,6 +1342,7 @@ class NodeEngine(
 
     private fun handleHello(h: Hello) {
         if(h.limits != null) peerLimits[h.from] = h.limits else peerLimits.remove(h.from)
+        if (CAP_TREE in h.caps) peerTrees.add(h.from) else peerTrees.remove(h.from)
         touchPeer(h.from)
         if (h.nick.isNotEmpty()) setNick(h.from, h.nick)
         if (h.id.isNotEmpty()) setNodeId(h.id, h.from)
@@ -1262,6 +1392,12 @@ class NodeEngine(
      */
     fun antiEntropyRound(target: String) {
         if (target.isEmpty()) return
+        if (target in peerTrees) {
+            metrics.aeRounds.incrementAndGet()
+            send(target, Kind.TREE, TreeDigest(from = addr, nodes = listOfNotNull(store.treeNode(""))))
+            return
+        }
+        // A peer that has not said it understands the tree gets the flat digest.
         val d = synchronized(lock) {
             val digest = store.digest(aeCursors[target] ?: "", config.effectiveDigestBatch)
             when {
@@ -1277,15 +1413,36 @@ class NodeEngine(
     private fun handleDigest(d: Digest) {
         touchPeer(d.from)
         val (push, pull) = store.reconcile(d, config.maxPush, config.maxPull)
+        exchange(d.from, push, pull)
+    }
+
+    /**
+     * Takes one step of a tree comparison: go one level down wherever the peer's
+     * nodes differ from this store's, and repair whatever leaves it listed. Only
+     * the receiver of a leaf acts on it, so nothing is repaired twice.
+     */
+    private fun handleTree(d: TreeDigest) {
+        if (d.from.isEmpty()) return
+        touchPeer(d.from)
+        val (below, leaves) = store.compareTree(d.nodes.shuffled(), TREE_MAX_NODES, TREE_MAX_ENTRIES)
+        if (below.isNotEmpty() || leaves.isNotEmpty()) {
+            send(d.from, Kind.TREE, TreeDigest(from = addr, nodes = below, leaves = leaves))
+        }
+        val found = d.leaves.map { store.reconcileLeaf(it) }
+        exchange(d.from, found.flatMap { it.push }, found.flatMap { it.pull })
+    }
+
+    /** Sends a peer what it lacks and asks for what this node does. */
+    private fun exchange(peer: String, push: List<KVUpdate>, pull: List<String>) {
         if (push.isNotEmpty()) {
             metrics.aePushed.addAndGet(push.size.toLong())
-            logActivity("anti-entropy: pushing ${push.size} entries to ${nickOf(d.from).ifEmpty { d.from }}")
-            sendUpdates(d.from, push)
+            logActivity("anti-entropy: pushing ${push.size} entries to ${nickOf(peer).ifEmpty { peer }}")
+            sendUpdates(peer, push)
         }
         if (pull.isNotEmpty()) {
             metrics.aePulled.addAndGet(pull.size.toLong())
-            logActivity("anti-entropy: pulling ${pull.size} entries from ${nickOf(d.from).ifEmpty { d.from }}")
-            send(d.from, Kind.PULL_REQUEST, PullRequest(from = addr, keys = pull))
+            logActivity("anti-entropy: pulling ${pull.size} entries from ${nickOf(peer).ifEmpty { peer }}")
+            send(peer, Kind.PULL_REQUEST, PullRequest(from = addr, keys = pull))
         }
     }
 
@@ -1300,13 +1457,21 @@ class NodeEngine(
         if (!repairSlots.tryAcquire()) { logActivity("Repair capacity busy; retry on next anti-entropy round"); return }
         scope.launch(kotlinx.coroutines.Dispatchers.IO) { try { sendRepair(target, updates) } finally { repairSlots.release() } }
     }
+
+    /** Typed values travel under a kind of their own; see [Kind.TYPED]. */
     private fun sendRepair(target: String, updates: List<KVUpdate>) {
+        val (plain, typed) = updates.partition { it.type.isEmpty() }
+        sendBatches(target, Kind.KV_BATCH, plain)
+        sendBatches(target, Kind.TYPED, typed)
+    }
+
+    private fun sendBatches(target: String, kind: Byte, updates: List<KVUpdate>) {
         val remote = peerLimits[target]
         var batch = mutableListOf<KVUpdate>()
         var size = 0
         fun flush() {
             if (batch.isEmpty()) return
-            send(target, Kind.KV_BATCH, KVBatch(batch))
+            send(target, kind, KVBatch(batch))
             batch = mutableListOf()
             size = 0
         }
@@ -1329,7 +1494,8 @@ class NodeEngine(
         val history = synchronized(lock) {
             chatLog.filter { it.kind != ChatKind.DIRECT }.takeLast(STATE_SYNC_CHAT_LINES)
         }
-        return StateResponse(kv = updates, chat = history)
+        val (plain, typed) = updates.partition { it.type.isEmpty() }
+        return StateResponse(kv = plain, chat = history, typed = typed)
     }
 
     private fun serveStream(conn: Socket) {
@@ -1513,10 +1679,13 @@ class NodeEngine(
             // agreement: neither side is newer, so replication will never
             // resolve it. A peer too old to send a hash sends an empty one,
             // which cannot be compared and so is not treated as a difference.
-            val sameVersion = agreed && r != null &&
+            // Two states of one typed value merge, so for those it is only a
+            // repair that has not happened yet.
+            val merges = r != null && l.type.isNotEmpty() && l.type == r.type
+            val sameVersion = agreed && r != null && !merges &&
                 reply.digestVersion == 2 &&
                 (r.valueHash != l.valueHash || r.expiresAt != l.expiresAt)
-            if (agreed && !sameVersion) continue
+            if (agreed && !sameVersion && !(merges && r!!.valueHash != l.valueHash)) continue
             diffs.add(
                 KeyDifference(
                     key = l.key,
@@ -1635,11 +1804,21 @@ class NodeEngine(
         if (!exchangeStream(peer, Kind.STATE_REQUEST, req)) send(peer, Kind.STATE_REQUEST, req)
     }
 
+    /**
+     * Pulls the snapshots of a few random peers and merges them. One peer's
+     * snapshot carries that peer's gaps; what several hold between them carries
+     * far fewer, and merging is safe in any order. The pulls run at once, so a
+     * peer that does not answer costs only its own timeout.
+     */
+    internal fun requestStateFromPeers() = kotlinx.coroutines.runBlocking {
+        for (peer in peerAddrs().shuffled().take(STATE_SYNC_PEERS)) launch(Dispatchers.IO) { requestStateFrom(peer) }
+    }
+
     private fun join() {
         registerWithBootstrap()
         discoverFromBootstrap()
         helloAllPeers()
-        peerAddrs().randomOrNull()?.let { requestStateFrom(it) }
+        requestStateFromPeers()
     }
 
     private fun registerWithBootstrap() {
@@ -1682,7 +1861,7 @@ class NodeEngine(
         }
         if (!learned) return
         helloAllPeers()
-        peerAddrs().randomOrNull()?.let { requestStateFrom(it) }
+        requestStateFromPeers()
     }
 
     // ---- loops ----------------------------------------------------------
@@ -1810,8 +1989,23 @@ class NodeEngine(
             // Cleared before the snapshot is taken: a change that lands while
             // this write is in progress marks the state dirty again and
             // schedules its own write rather than being lost.
-            if (!persistDirty.getAndSet(false)) return
+            // A save that failed is still owed, whether or not anything changed since.
+            val owed = persister?.retryable == true
+            if (!persistDirty.getAndSet(false) && !owed) return
             writeState()
+            if (persister?.retryable == true) retryLater() else retryMs = PERSIST_RETRY_FIRST_MS
+        }
+    }
+
+    /** A failed save is tried again, at twice the interval each time, until one lands. */
+    private fun retryLater() {
+        val wait = retryMs
+        retryMs = (retryMs * 2).coerceAtMost(PERSIST_RETRY_LIMIT_MS)
+        if (!retryScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            delay(wait)
+            retryScheduled.set(false)
+            if (persister?.retryable == true) flushPersistence()
         }
     }
 

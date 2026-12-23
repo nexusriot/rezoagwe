@@ -62,6 +62,7 @@ rezoagwe/
 ├── pkg/
 │   ├── proto/
 │   │   ├── wire.go                  message kinds and bodies (all JSON)
+│   │   ├── typed.go                 counters and sets: parse, merge, render
 │   │   └── codec.go                 framing, HMAC authentication, replay guard
 │   │
 │   ├── transport/
@@ -82,10 +83,12 @@ rezoagwe/
 │   │   └── controller/controller.go TUI over the server
 │   │
 │   └── discovery/
-│       ├── model/kvstore.go         versioned store: LWW, CAS, TTL, digest, GC
+│       ├── model/kvstore.go         versioned store: LWW, typed merge, CAS, TTL, digest, GC
+│       ├── model/tree.go            the comparison tree over hashed key names
 │       ├── model/model.go           peers, nicks, ids, chat ring, identity
 │       ├── model/persist.go         atomic, generation-guarded state file
 │       ├── model/journal.go         journal / journal-sync delta records + checkpoints
+│       ├── model/disklog.go         disk / disk-sync: values in an append-only log
 │       ├── model/profiles.go        per-cluster state/identity profile paths
 │       ├── node/node.go             engine lifecycle and loops
 │       ├── node/handlers.go         packet dispatch
@@ -114,7 +117,7 @@ rezoagwe/
 ├── electron/                        JS port: node + bootstrap + desktop UI
 ├── e2e/                             containerised cluster + the suite that drives it
 ├── scripts/                         e2e.sh, render-chart.sh, shell helpers
-├── testdata/                        cross-port fixtures: boundaries.json, journal.json
+├── testdata/                        cross-port fixtures: vectors.json, boundaries.json, journal.json
 ├── packaging/                       systemd units, /etc/default files, layout.sh
 ├── DEBIAN/                          Debian packaging metadata + maintainer scripts
 ├── .github/workflows/ci.yml         Go, cross-build, desktop, Android, e2e
@@ -195,9 +198,9 @@ vectors in all three suites.
 | 0    | `KV`                 | versioned set / delete (LWW)                     |
 | 1    | `Chat`               | chat broadcast                                   |
 | 2    | `StateRequest`       | "send me your store"                             |
-| 3    | `StateResponse`      | versioned entries + recent chat                  |
+| 3    | `StateResponse`      | versioned entries + recent chat; typed values in a field of their own |
 | 4    | `PeerGossip`         | "here are the peers I know"                      |
-| 5    | `Hello`              | "hi, I am `addr`, id `uuid`" + chat position + store limits |
+| 5    | `Hello`              | "hi, I am `addr`, id `uuid`" + chat position + store limits + `caps` |
 | 6    | `Goodbye`            | "I am shutting down" (clean leave)               |
 | 7    | `Digest`             | anti-entropy: what I hold for a key range        |
 | 8    | `PullRequest`        | anti-entropy: "(re)send me these keys"           |
@@ -207,6 +210,8 @@ vectors in all three suites.
 | 12   | `FingerprintReply`   | bucket digests, and the keys in the buckets asked for |
 | 13   | `ChatPull`           | "re-send these of your own chat lines"           |
 | 14   | `ChatBacklog`        | the lines asked for, and the ones gone for good  |
+| 15   | `Typed`              | counters and sets, in the body of a `KVBatch` (§5.10) |
+| 16   | `Tree`               | anti-entropy: nodes and leaves of the comparison tree (§5.11) |
 | 20   | `BootstrapRegister`  | "I exist at `addr`"                              |
 | 21   | `BootstrapDiscover`  | "who is in the cluster?"                         |
 | 22   | `BootstrapRoster`    | the roster, with nicknames, and where the asker was seen from |
@@ -226,7 +231,10 @@ vectors in all three suites.
    possible, falling back to datagrams whose reply arrives asynchronously.
 3. **Hello-storm**: greet every peer learned, so existing nodes learn the
    new node back without bootstrap having to push anything.
-4. **State sync**: ask one random peer for its store. Over a stream this is
+4. **State sync**: ask up to three random peers for their stores, at the same
+   time, and merge every answer. One peer's store carries that peer's gaps;
+   what three hold between them carries far fewer. A peer that does not answer
+   costs only its own timeout. Over a stream this is
    the whole store; the datagram fallback is bounded to what fits. The
    joiner *merges* by version rather than overwriting, so a local edit made
    before the reply arrives is not clobbered. Recent chat history rides
@@ -243,7 +251,9 @@ stall startup.
   persistent id) and broadcast a `KVUpdate`. Peers apply it only if the
   version is newer, so concurrent writes converge everywhere; a delete is a
   versioned tombstone, so a stale set cannot resurrect the key.
-* **Anti-entropy** rides the gossip tick. The node advertises a `Digest` of
+* **Anti-entropy** rides the gossip tick: the node compares its store with one
+  random peer's. Peers that both understand the comparison tree use it (§5.11).
+  With an older peer the node falls back to advertising a `Digest` of
   a contiguous slice of its sorted keyspace to one random peer: versions,
   not values, so a round is cheap. The receiver answers with a `KVBatch`
   of anything it holds newer (or that the sender is missing entirely) and a
@@ -318,7 +328,8 @@ slow, out-of-order write can never regress the on-disk copy.
 
 The default `snapshot` mode behaves as described below. Optional `journal` and
 `journal-sync` modes append checksummed deltas and periodically checkpoint; the
-latter fsyncs records and checkpoint files/directories. See
+latter fsyncs records and checkpoint files/directories. The Go node also has
+`disk` and `disk-sync`, which keep values out of memory (below). See
 [operating manual](MANUAL.md#14-persistence-watches-and-restore) for recovery and acknowledgement semantics.
 
 Writes are **coalesced**: a mutation marks the state dirty and a flush loop
@@ -332,6 +343,33 @@ flush saves pending work; disk errors are surfaced in persistence health.
 Anti-entropy can recover lost writes only when another peer received them.
 The file is compact rather than indented for the same reason: it is read by
 the node, not by a person.
+
+**A failed save is retried**, after one second and then at twice the interval
+each time up to a minute, until one lands. It used to wait for the next
+mutation, so a node whose disk filled up and was then cleared stayed unsaved for
+as long as nobody wrote to it. All three implementations retry. Saves blocked to
+protect a damaged journal or log are not: writing is what would destroy the
+evidence.
+
+**Disk-backed storage** (`-durability disk` or `disk-sync`, Go only) replaces the
+state file with an append-only log in `<state file without .json>.db/`:
+
+* Keys, versions and value hashes stay in memory, and so do values up to 64
+  bytes. A longer value is read from the log when somebody asks for it, against
+  a checksum. Memory follows the number of keys, not the size of the data.
+* A flush appends what changed instead of rewriting everything. For one changed
+  key in a large store, on one machine: 290 ms in `snapshot`, 28 ms in
+  `journal`, 0.03 ms in `disk` (`BenchmarkFlushOneChange`).
+* Segments are 64 MB. The oldest is rewritten and removed once most of the log
+  is superseded, so the directory may hold more than twice the live data for a
+  while.
+* An unfinished record at the end of the log, which is what a crash leaves, is
+  cut off. Damage anywhere else blocks saving and keeps the files.
+* Switching modes migrates in either direction on the next start. What is
+  superseded is renamed (`.migrated-…`, `.retired-…`), never deleted.
+
+Export, state sync and the consistency check still visit every entry, and an
+export or a state sync still assembles the whole answer in memory.
 
 The ports coalesce too. Kotlin debounces the same 250 ms on a background
 coroutine and flushes synchronously in `stop()` and for a newly minted
@@ -413,6 +451,10 @@ A digest covers `(lo, hi)`, both bounds exclusive. The range is what lets
 the receiver tell "the sender has nothing for this key" from "that key was
 outside this batch" — without it, keys the sender is missing entirely
 would never be repaired.
+
+This is the exchange for peers that do not understand the tree (§5.11). Those
+are also the peers that would store a typed value as an ordinary one, so typed
+keys are left out of it on both sides.
 
 ### 5.5 Tombstone GC
 
@@ -685,6 +727,101 @@ The fix that would carry bytes rather than refuse them is an encoding tag on
 `KVUpdate` (`"enc":"b64"`). That is a wire v3 bump across three
 implementations and belongs with the AEAD work, not ahead of it.
 
+### 5.10 Typed values
+
+Last-write-wins discards one of two concurrent writes by design. For a count or
+a collection that is the wrong answer, so an entry may carry a `type`, and its
+replicas are then **merged** instead of compared:
+
+* `counter` — each node keeps its own running totals of what it added and
+  subtracted; the value is the sum. Concurrent increments all count.
+* `set` — each add carries a mark unique to it, and a remove removes the marks
+  it has seen. An add another node made at the same time survives the remove.
+
+The state travels in `value` as JSON, in one canonical form, because replicas
+compare hashes of it:
+
+```
+counter   [["node", added, removed], …]
+set       [[["node", seen], …], [["element", [["node", mark], …]], …]]
+```
+
+Lists are sorted by code point and numbers are plain digits up to 2^53−1. A
+receiver puts a state into that form itself, and refuses one that breaks the
+rules before it can move the clock. An unknown type is refused the same way.
+
+An entry also carries the **base** it was created over (`base_counter`,
+`base_node`): the version of the tombstone it replaced, or zero. Two entries for
+one key are ordered by, in turn:
+
+1. epoch — a typed value's base, or an ordinary entry's version; newer wins;
+2. type — ordinary, then counter, then set;
+3. and if both are the same typed value, neither wins: they are joined, under
+   the newer of the two versions.
+
+Two total orders followed by a join, so replicas agree whatever order the
+entries arrive in. The base is what makes a delete work: it outranks every state
+created before it, and an increment that has seen the delete starts again from
+zero, on top of it.
+
+The rules that follow from this:
+
+* A typed value never expires.
+* A plain write over a live counter or set is refused (`409`), since it would
+  discard what every other replica has added. Delete the key first.
+* A restore, a seeding import and a repair install a state **whole**: they base
+  it on a version nothing else has, so it replaces what the cluster holds
+  instead of merging with it.
+* `If-Match` compares versions. The gateway's ETag for a typed value also covers
+  its contents, so a poller sees a merge that did not raise the version.
+* Two states of one value at one version are an unfinished merge, not the
+  permanent split that §14 reports for ordinary values.
+
+**Peers older than this** cannot merge, and would store the state as an ordinary
+string. Typed values therefore travel only under `Typed` and in
+`StateResponse.typed`, which such a peer ignores: it does not have the key, and a
+consistency check against it says so until it is upgraded. An export taken from a
+newer node must not be imported into an older one: `type` is a field it
+does not know.
+
+**What it costs.** A counter grows with the number of nodes that ever changed it,
+and a set with its elements. A node that loses recent state — restarted from an
+old state file, or a crash before a save — and then increments again reuses
+numbers that other replicas have already counted, so those increments are lost.
+Tombstone GC has the hazard of §5.5 here too.
+
+### 5.11 The comparison tree
+
+A flat digest (§5.4) costs the same whether two stores differ in one key or in
+all of them, and has to walk the keyspace to find each slice. The tree finds the
+differences instead.
+
+Every key belongs to a leaf by the first three hex digits of the SHA-256 of its
+name, so there are 4096 leaves under 256, 16 and one. The hash of a node is the
+XOR of the hashes of the entries under it — key, version, deleted, value hash,
+expiry, and type and base when it has them — cut to 16 bytes. XOR makes it
+independent of order and cheap to maintain: a write updates four nodes.
+
+A round is a conversation of `Tree` messages. The first carries the root alone.
+Whoever receives nodes answers, for each that differs from its own, with the
+sixteen beneath it — or with the entries themselves, when the node is a leaf or
+the two sides hold at most 64 keys there between them. Whoever receives entries
+sends what is newer here with `KVBatch` or `Typed`, and asks for the rest with
+`PullRequest`. One answer carries at most 512 nodes and about 1024 entries. The
+nodes compared are shuffled first, so what falls past that is reached on a later
+round.
+
+On one machine, per call:
+
+| | 100 keys | 10k | 100k |
+|---|---|---|---|
+| Flat digest, one 128-key slice | 29 µs | 1.5 ms | 25 ms |
+| Tree, equal stores | 0.1 µs | 0.1 µs | 0.1 µs |
+| Tree, one difference, all steps on both sides | 10 µs | 9 µs | 20 µs |
+
+A node says it understands the tree with `"caps": ["tree"]` in its `Hello`. The
+tree is built the first time it is needed and kept up to date from then on.
+
 ---
 
 ## 6. Concurrency model
@@ -715,7 +852,8 @@ implementations and belongs with the AEAD work, not ahead of it.
 * `make e2e` is the other half of that: the in-process tests cannot see anything
   that goes wrong *between* processes, so a rendezvous, three peers, a late
   joiner, a leaver, a restarting node, a node configured tighter than its peers,
-  a node alone in its own cluster, and two strangers run as containers on a
+  a node alone in its own cluster, a disk-backed node that is killed every few
+  seconds, and two strangers run as containers on a
   private network while a Go suite drives them through the HTTP gateway. It
   asserts what only exists between nodes — a write reaching a node it was never
   sent to, a stale compare-and-swap refused everywhere rather than locally, a
@@ -753,6 +891,13 @@ implementations and belongs with the AEAD work, not ahead of it.
   re-exporting it meant opening a GUI. The count check came later and found the
   next one the same day it was written: the picture said "four implementations"
   twice while drawing three, and its own footer said "all three".
+* `testdata/vectors.json` is one set of cases that all three implementations run:
+  operations on counters and sets, and whole scenarios — writes, remote updates,
+  deletes, expiry, limits — with the clock, the entries as they travel, the
+  fingerprint and the tree expected at the end. Go writes it
+  (`go test ./pkg/discovery/model -run TestVectors -update`), so a change to a
+  rule shows up as a diff in the fixture and as failures in the two ports that
+  have not followed.
 * `.github/workflows/ci.yml` runs five jobs on every push: the Go suite under
   the race detector with `gofmt` and `go vet`, every cross-build target and
   every `.deb`, the desktop suite, the Android unit tests and APK, and the
@@ -804,6 +949,8 @@ value it holds.
 | `GET`    | `/kv/{key}`      | value as text; `ETag` carries the version          |
 | `PUT`    | `/kv/{key}`      | body is the value; `If-Match` makes it a CAS (`*` or an empty value mean "must be absent"), `X-Rezoagwe-TTL` sets an expiry |
 | `DELETE` | `/kv/{key}`      | `If-Match` supported                               |
+| `POST`   | `/counter/{key}` | add `?by=` (default 1, may be negative) to a counter, creating it; answers the new total (§5.10) |
+| `POST`   | `/set/{key}`     | `?op=add` or `?op=remove` the element in the body; answers the elements as a JSON array |
 | `GET`    | `/history/{key}` | recorded versions with their writers               |
 | `GET`    | `/peers`         | known peers                                        |
 | `GET`    | `/chat`          | chat log; `POST` sends (slash commands included)   |
@@ -830,7 +977,12 @@ otherwise. The three cases need different answers, and now get them —
 `413` for a value too large (for this node's limit, or for any node: see
 below), `507` when the store is at its key limit, `412` for a
 compare-and-swap that lost its race, and `422` for a key or value that cannot
-cross the wire unchanged (§5.9).
+cross the wire unchanged (§5.9). An operation on a key that holds another type,
+a plain `PUT` over a counter or a set included, answers `409`; a counter at the
+largest value the protocol carries answers `422`.
+
+`GET /kv/{key}` answers a counter's total or a set's elements, and names the type
+in `X-Rezoagwe-Type`; listings carry it as `type`.
 
 A `DELETE` is held to the same standard, for the same reason: a delete the
 store will not take is a delete that did not happen, and `204` says otherwise.
@@ -867,10 +1019,11 @@ implementation — only the protocol — so the wire rules in §3 and §5 are
 duplicated deliberately and pinned by parity tests (§7).
 
 * `proto/` — the frame codec and message bodies, field-for-field with the
-  Go structs.
+  Go structs, and `Typed.kt`, the counters and sets of §5.10.
 * `core/KvStore.kt` — the same versioned store: LWW, CAS, TTL, digests,
   reconciliation, history, tombstone GC, store limits, and the store
   fingerprint (§14), whose digests are pinned to Go's byte for byte.
+* `core/KeyTree.kt` — the comparison tree of §5.11.
 * `core/NodeEngine.kt` — membership, replication, chat, anti-entropy,
   stream state sync, exposed to Compose as `StateFlow`s.
 * `core/BootstrapServer.kt` — the rendezvous role.
@@ -929,10 +1082,11 @@ replication rules in §5 are duplicated deliberately and pinned by parity tests
 * `src/proto/` — the frame codec and message bodies, field-for-field with the Go
   structs. Go's `omitempty` and its habit of marshalling a nil slice as `null`
   are both handled in one place each, since either one silently drops a packet
-  that has already authenticated.
+  that has already authenticated. `typed.js` holds the counters and sets of §5.10.
 * `src/core/kvstore.js` — the same versioned store: LWW, CAS, TTL, digests,
   reconciliation, history, tombstone GC, and the store fingerprint (§14), whose
   digests are pinned to Go's byte for byte.
+* `src/core/keytree.js` — the comparison tree of §5.11.
 * `src/core/node-engine.js` — membership, replication, chat, anti-entropy and
   stream state sync, exposed to the UI as events rather than polling.
 * `src/core/bootstrap-server.js` — the rendezvous role.
@@ -951,6 +1105,8 @@ replication rules in §5 are duplicated deliberately and pinned by parity tests
   one process and assert convergence rather than hope for it.
 * `src/main.js` and `src/preload.js` — the window, the menu and the IPC, and
   the one explicit bridge that is the whole renderer-visible API.
+* `src/tray.js` — the tray icon and close-to-tray, off by default. Where the
+  desktop refuses a tray icon, closing the window keeps its usual meaning.
 * `renderer/` — the UI: no build step, no framework, a strict CSP, and a
   sandboxed renderer that reaches the engine only through that bridge.
 
@@ -981,14 +1137,14 @@ replicates through them in both directions.
 |------------------|-------------------------------------------------------------------|-----------------------------------------------|
 | Consistency      | Last-write-wins by wall-order, not consensus; CAS is checked locally | Raft/Paxos for a real linearizable store    |
 | Repair           | `POST /repair` (§14.2) cures a same-version divergence by making one node's copy win, but *which* node is a judgement about the data that nothing in the protocol can make. Run against the wrong replica it spreads the wrong value | Nothing automatic; the decision is the operator's |
-| Data model       | Every value is an LWW string, so concurrent writes lose data by design | Typed values: PN-counters, OR-sets       |
+| Data model       | An ordinary value is an LWW string, so concurrent writes to it lose data by design. Counters and sets merge (§5.10), but they cannot expire, there is no typed map or text, and a node restored from an old state file can lose its own later increments | More types; a fresh node id after a restore |
 | Binary values    | A value that is not valid UTF-8 cannot cross a JSON wire intact, so all three implementations refuse it rather than mangle it (§5.9). Callers with bytes to store must encode them. A node that already holds one — from a state file written before the refusal — keeps it, and reports it honestly rather than silently | An encoding tag on `KVUpdate`, with the wire v3 bump |
 | Liveness         | Heartbeat is best-effort; no quorum membership view                | Acked ping with a suspicion phase             |
 | Security         | The frame is authenticated but the body is plaintext, and one psk means any member can impersonate any other | AEAD payloads; per-node keys |
 | Bootstrap        | Seeds are static, and `-mdns` only covers one LAN: multicast does not cross subnets and is commonly blocked on guest Wi-Fi | A rendezvous reachable from every subnet, which is what bootstrap already is |
-| State sync       | Pulls from one random peer, so a joiner inherits that peer's gaps  | Pull from several and merge                   |
-| Anti-entropy     | Digest is per-key, so a huge store still costs many rounds even now that each one repairs everything it covers | Merkle tree over key ranges |
-| Persistence | Default snapshot mode coalesces writes and does not fsync. Optional journal-sync provides local durability after successful flush; full state still resides in memory | Disk-backed storage and measured load/power-loss validation; see [operating manual](MANUAL.md#14-persistence-watches-and-restore) |
+| State sync       | Pulls the whole store from up to three peers, so a joiner receives it up to three times | Compare trees first and pull only differences |
+| Anti-entropy     | The tree has a fixed 4096 leaves, so past a few hundred thousand keys each differing leaf lists hundreds of entries. Peers without it still get the flat digest | A deeper tree, negotiated like this one |
+| Persistence | Default snapshot mode coalesces writes and does not fsync. Optional journal-sync provides local durability after successful flush. Only the Go node's disk modes keep values out of memory, and keys stay in memory there too; the desktop and Android hold everything | Disk-backed storage in the ports, and measured load/power-loss validation; see [operating manual](MANUAL.md#14-persistence-watches-and-restore) |
 | Store limits | Limits are advertised in Hello; mismatches are diagnosed and repair skips values known to exceed the receiver limit. Key-count limits can still prevent convergence | Default sizing policy and admission feedback for ordinary writes |
 | Very large values | The protocol ceiling (§8.1) is what a frame can carry, not what a node can comfortably hold. Measured on a tablet: a store of ~100 MB delayed the gossip loop past the 15 s eviction window, so the phone flapped in and out of the cluster until the large keys were deleted. The diagnostics now name this — gossip lateness is timed and compared against the eviction threshold (§13) — but it is still a report after the fact, and `-max-value-bytes` is the lever and is off by default | A default value limit, and shedding gossip work when the loop is already behind |
 | Desktop renderer | Keys use bounded previews, pagination and virtual rows; full values load on demand. Sorting still scans the in-memory keyspace | Indexed browsing and measured million-key performance |
@@ -996,8 +1152,7 @@ replicates through them in both directions.
 | Chat             | A dropped line is named and asked for (§5.7), but only the **author** can answer it, and only while the line is still in that node's ring — so a line lost while its author is away for longer than the ring is gone for good, and reported as such. Relaying (§5.8) closes the window where the author never knew a node existed, but only where gossip has already shown the asymmetry. No history beyond that ring, and no attachments | Persist chat beyond the ring; paged history |
 | Watch | Cursors replay bounded process-local history; an expired cursor or node restart requires resnapshot (§16) | Persisted event history and automatic client reconnect policies |
 | Android          | Runs on hardware; the battery cost of the 10 s gossip tick is still unmeasured. The foreground service is `dataSync`, which Android 15 caps at 6 h per 24 h: the service now stops cleanly (goodbyes sent) when the cap is reached instead of crashing, and has to be restarted from the app | Measure the battery cost over a night; move to a foreground-service type without the cap |
-| Store limits UI  | `maxValueBytes` / `maxKeys` are constructor options in the Kotlin and JavaScript engines, but neither Settings screen exposes them; only the Go node has flags | Add the two fields to both settings screens |
-| Desktop          | Closing the window stops the node on Linux and Windows: no tray icon | Tray icon + close-to-tray                     |
+| Desktop          | Close-to-tray needs a desktop that shows tray icons; some Linux ones need an extension for it. Without one, closing the window stops the node | A headless background service |
 
 For a prioritized version of this list — with effort estimates and what has
 already shipped — see [ROADMAP.md](ROADMAP.md).
@@ -1214,7 +1369,9 @@ cannot find and which are the ones that mean a write never arrived. A key
 both sides hold at the *identical* version but with different values is
 reported too, flagged `same_version`: it is the only difference in the
 report that replication will never repair on its own, and it always means
-two nodes are writing under one id. A peer too old to send a value hash
+two nodes are writing under one id. (Two states of one counter or set are the
+exception: they merge, so they are listed as a difference but not flagged.) A
+peer too old to send a value hash
 sends an empty one, which reads as "cannot compare" rather than as a
 difference.
 
@@ -1326,7 +1483,8 @@ records or a missing checkpoint block saving. Profile replacement refuses to
 abandon unsaved state after a persistence failure.
 
 `testdata/boundaries.json` pins cross-language UTF-8 ordering, version counters,
-expiry-aware digests and encoder byte lengths. `testdata/journal.json` checks
+expiry-aware digests and encoder byte lengths. `testdata/vectors.json` pins the
+store's behaviour (§7). `testdata/journal.json` checks
 recovery of Go/Electron journal records in all three ports. These fixtures do
 not establish physical power-loss guarantees.
 
@@ -1361,7 +1519,7 @@ in any document, and a test now fails if that happens again (§7).
 | `-http-readonly`    | `false`              | refuse every mutating gateway request                   |
 | `-max-value-bytes`  | `0` (unbounded)      | refuse values longer than this, from a peer or a writer |
 | `-max-keys`         | `0` (unbounded)      | refuse writes that would exceed this many live keys     |
-| `-durability` | `snapshot` | persistence mode: snapshot, journal, or journal-sync |
+| `-durability` | `snapshot` | persistence mode: snapshot, journal, journal-sync, disk, or disk-sync (§4.4) |
 | `-tombstone-ttl`    | `0` (GC off)         | reclaim tombstones older than this (§5.5)               |
 | `-mdns`             | `false`              | find peers on the LAN with no seeds configured (§17)    |
 | `-snapshot-dir`     | off                  | write periodic store exports here (§18)                 |
@@ -1432,7 +1590,9 @@ the first positional argument.
 
 Exit codes carry the result so a script need not parse the output: `0` ok,
 `1` error, `2` no such key, `3` version mismatch (a refused compare-and-swap),
-`4` replicas disagree (from `check`). A cron job can branch on `rezoagwectl
+`4` replicas disagree (from `check`). `incr <key> [amount]`, `sadd <key>
+<element>` and `srem <key> <element>` change counters and sets and print what they
+left. A cron job can branch on `rezoagwectl
 check` without reading the report.
 
 ---

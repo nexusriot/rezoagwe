@@ -196,6 +196,7 @@ Chat accepts commands:
 ```
 /nick <name>   /me <text>   /msg <peer> <text>   /peers   /keys
 /get <key>     /set <key> <value>   /setttl <key> <seconds> <value>   /del <key>
+/incr <key> [amount]   /sadd <key> <element>   /srem <key> <element>
 ```
 
 `/msg` is a direct message: it goes to one peer only, and deliberately does not
@@ -220,6 +221,8 @@ A node with no terminal, driven over HTTP:
 | `/activity` | GET | the activity feed |
 | `/kv` | GET | list keys; `prefix`, `limit`, `offset`, `preview`; `watch=1` opens SSE |
 | `/kv/{key}` | GET PUT DELETE | read, write, delete one key |
+| `/counter/{key}` | POST | add `?by=` to a counter (default 1), creating it |
+| `/set/{key}` | POST | `?op=add` or `?op=remove` the element in the body |
 | `/history/{key}` | GET | the recorded versions of a key |
 | `/chat` | GET POST | read the conversation, say a line (the POST body is the line itself, as plain text) |
 | `/export` `/import` | GET POST | the whole store out and back |
@@ -238,6 +241,34 @@ curl -X PUT  localhost:8137/kv/greeting -d 'hello'
 curl         localhost:8137/kv/greeting
 curl -X DELETE localhost:8137/kv/greeting
 ```
+
+### Counters and sets
+
+An ordinary value is replaced by the newest write, so two nodes adding one to it
+at the same time lose one of the additions. A counter and a set keep both:
+
+```bash
+curl -X POST 'localhost:8137/counter/visits'                    # 1
+curl -X POST 'localhost:8137/counter/visits?by=5'               # 6
+curl -X POST 'localhost:8137/set/tags?op=add' -d 'urgent'       # ["urgent"]
+curl -X POST 'localhost:8137/set/tags?op=remove' -d 'urgent'    # []
+curl         'localhost:8137/kv/visits'                         # 6
+```
+
+The first operation creates the key. After that:
+
+- `PUT` over a counter or a set is refused with `409`: it would throw away what
+  other nodes have added. Delete the key first.
+- They cannot have a TTL.
+- Removing an element removes the adds this node has seen. One made elsewhere at
+  the same moment survives.
+- Upgrade every node before using them. An older node does not receive these
+  keys, and a consistency check against it reports them as missing. Do not
+  import an export that contains them into an older node.
+
+The same operations are chat commands (`/incr`, `/sadd`, `/srem`) everywhere, and
+`rezoagwectl incr`, `sadd` and `srem`. In the desktop and Android apps, opening
+such a key offers *Add* and *Remove* instead of a value to edit.
 
 ### Expiry and conditional writes
 
@@ -321,6 +352,9 @@ rezoagwectl ls app/
 rezoagwectl watch app/
 rezoagwectl history config/mode
 rezoagwectl del config/mode
+rezoagwectl incr visits           # a counter; `incr visits -- -2` subtracts
+rezoagwectl sadd tags urgent      # a set
+rezoagwectl srem tags urgent
 
 rezoagwectl peers | health | topology | doctor | check
 rezoagwectl export backup.json
@@ -365,6 +399,14 @@ the socket and the codec.
   are trimmed silently and on purpose: a pasted key that brings a newline along
   would otherwise cut the node off from every peer with nothing on screen to
   show why.
+
+- **Largest value accepted** and **Most keys accepted** limit what this node stores (0 = no limit).
+  They apply without a restart. If something would be affected — values already
+  over the limit, a store already at it, peers with other limits — *Apply* lists
+  it and asks first. Nothing stored is ever deleted by a limit.
+- **Keep running in the system tray** makes closing the window hide it instead of
+  stopping the node. Click the tray icon to bring it back; its menu quits. It is
+  off by default, and needs a desktop that shows tray icons.
 
 The screens: **Keys**, **Chat**, **Peers**, **Graph**, **Activity**, **Diag**,
 **Bootstrap**, **Settings**. The desktop can run the rendezvous service itself —
@@ -417,6 +459,9 @@ What to know:
 - Rotating the device keeps what you have typed — an open key dialog, a chat
   draft, unsaved settings. Navigating *away* from Settings before pressing Apply
   still discards the edit.
+- **Largest value accepted** and **Most keys accepted**, in Settings, limit what
+  this node stores (0 = no limit). They work as on the desktop: no restart, a
+  list of what would be affected before they apply, and nothing deleted.
 - **Diag** is the screen to open when something is wrong. With Wi-Fi off it says
   so first and explains that the send errors and missing peers below follow from
   that, rather than sending you to check the bootstrap and the key.
@@ -565,13 +610,18 @@ with a new id: a new chat author, and writes that sort differently against its
 own older ones. `-data -` disables persistence entirely, which is right for a
 throwaway node and wrong for anything else.
 
+**A node restored from an old state file can lose its own increments.** Each node
+numbers its changes to a counter or a set. Started from an older copy, it uses
+the same numbers again, and peers that have already seen them ignore the new
+changes. Start from a deleted state file instead and let peers fill the store.
+
 **Two nodes must never start from copies of one state file.** They share an
 identity, so their writes land at identical versions, neither is newer, and
 neither replica ever accepts the other. They diverge permanently. Both report it
 under Diag, and the fix is to stop one and delete its state file.
 
 **A node whose store limits are too small never converges.** `-max-keys` and
-`-max-value-bytes` refuse a peer's update, which is a deliberate divergence, not
+`-max-value-bytes`, and the same limits in the apps' Settings, refuse a peer's update, which is a deliberate divergence, not
 a transient one. The node counts it apart from staleness and raises an error
 saying waiting will not help.
 
@@ -609,7 +659,7 @@ Anyone with the key can impersonate any node. See DESIGN.md §11.
 | `-psk` | — | pre-shared key authenticating every packet |
 | `-nick` | `anon` | chat nickname |
 | `-data` | config dir | state file; `-` disables persistence |
-| `-durability` | `snapshot` | `snapshot`, `journal`, or `journal-sync`; see [durability usage](#journal-durability) |
+| `-durability` | `snapshot` | `snapshot`, `journal`, `journal-sync`, `disk`, or `disk-sync`; see [durability usage](#journal-durability) |
 | `-http` | — | serve the HTTP gateway here, e.g. `:8080` |
 | `-http-token` | — | require this bearer token on every request |
 | `-http-readonly` | `false` | refuse every mutating request |
@@ -744,13 +794,15 @@ across replicas. No consensus-backed locking mode is implemented.
 
 ### Journal durability
 
-Go, Electron and Android accept three persistence modes:
+Go, Electron and Android accept three persistence modes, and Go two more:
 
 | Mode | Save behavior | Power-loss acknowledgement |
 |---|---|---|
 | `snapshot` (default) | Atomic replacement of the JSON state file | No |
 | `journal` | Append checksummed changed-key records to `<state>.wal` | No |
 | `journal-sync` | Journal plus file and directory fsync | Yes, after a successful flush |
+| `disk` (Go only) | Append changed entries to a log in `<state>.db/`; values over 64 bytes stay on disk | No |
+| `disk-sync` (Go only) | The same, plus file and directory fsync | Yes, after a successful flush |
 
 Go: `-durability journal-sync` with persistence enabled. Electron and Android:
 Settings → Persistence/Durability. Changing modes restarts the node while keeping
@@ -758,6 +810,16 @@ its profile. Legacy profile migration retains both the checkpoint and WAL; a
 destination with a journal reports its count after opening. Diagnostics report the mode, pending state, errors and whether the
 last save confirmed durability. The journal reuses the state format's keys,
 versions, tombstones, expiry, identity and chat metadata.
+
+A save that fails is tried again after one second, then at growing intervals up to
+a minute, until it succeeds. Diagnostics show the error for as long as it is owed.
+
+Use a `disk` mode when the values are too large to keep in memory or rewriting
+the state file takes too long. Keys and versions still have to fit in memory.
+The first start in a disk mode converts the state file, and starting in another
+mode converts back; the old files are renamed (`.migrated-…`, `.retired-…`) and
+can be deleted once you are satisfied. To copy the data, use Export or Snapshot,
+or stop the node and copy the whole `.db` directory.
 
 A checkpoint is written after 64 records or when the journal exceeds 16 MiB.
 Recovery replays complete checksummed records and truncates an unterminated final
@@ -780,15 +842,16 @@ curl -i -X PUT -H 'X-Rezoagwe-Durability: durable' --data-binary blue \
 ```
 
 Success has `X-Rezoagwe-Accepted: durable`; an ordinary PUT has `memory`.
-The gateway rejects a durable request before mutation if journal-sync persistence
-is unavailable. If the write enters memory but flushing fails, it returns 503 and
+The gateway rejects a durable request before mutation if neither journal-sync nor
+disk-sync persistence is in use. If the write enters memory but flushing fails, it returns 503 and
 explicitly reports that the memory write happened. This is local durability, not
 replication acknowledgement or a distributed transaction. Desktop and Android
 writes use memory acceptance; their persistence health reports later saves.
 Storage hardware must honor fsync for its usual guarantees. Copying a live state
 JSON file alone is not a backup in journal mode: use Export or Snapshot, or stop
-the node and retain both state and WAL. Checkpoints still construct full in-memory
-state and retain full chat metadata per record; this is not a disk-backed database.
+the node and retain both state and WAL. Journal checkpoints still construct full
+in-memory state and retain full chat metadata per record; only the disk modes keep
+values out of memory.
 
 ### Resumable Go watches
 

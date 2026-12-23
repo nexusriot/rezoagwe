@@ -46,8 +46,11 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   every write carries a version (Lamport counter + node id), so concurrent
   writes to the same key converge to the same value on every node, and
   deletes are versioned tombstones that a stale write can't resurrect
-- **Anti-entropy**: every gossip tick exchanges a digest of a slice of the
-  keyspace with one peer and repairs whatever is missing or stale in either
+- **Counters and sets**: values that merge instead of replacing each other, so
+  increments and additions made on several nodes at once are all kept
+  (`POST /counter/{key}`, `POST /set/{key}`, `/incr`, `/sadd`, `/srem`)
+- **Anti-entropy**: every gossip tick compares a hash tree of the store with one
+  peer's, which costs what differs rather than what is stored, and repairs whatever is missing or stale in either
   direction — so a write whose packet was dropped is re-sent instead of
   leaving two stores divergent forever
 - **Compare-and-swap**: a write or delete can be guarded by the version it
@@ -59,13 +62,14 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   carries an HMAC over a cluster-derived key, with a nonce and timestamp
   that make replays and cross-cluster crosstalk fail closed
 - **State sync over TCP**: a joining node pulls the whole store and recent
-  chat over a stream, so a store larger than a datagram syncs correctly;
+  chat from up to three peers and merges them, over a stream, so a store larger than a datagram syncs correctly;
   the datagram path remains as a fallback
 - Local persistence: identity, values, versions, Lamport clock, tombstones
   and chat are written atomically and reloaded on startup (`-data`, default
   `<config dir>/rezoagwe/profiles/<cluster hash>/<node>.json`; `-data -` disables). Writes are
   coalesced — a burst costs one rewrite, not one per entry — and a clean
-  shutdown flushes. Node identity survives a restart, so a node keeps its
+  shutdown flushes. A save that fails is retried until it lands. The Go node can
+  keep values on disk instead of in memory (`-durability disk`). Node identity survives a restart, so a node keeps its
   place in the version ordering even if it moves to another port
 - **HTTP gateway** (`-http`): `GET/PUT/DELETE /kv/{key}` with `If-Match`
   compare-and-swap, `If-None-Match` conditional reads and TTL headers, plus
@@ -96,7 +100,9 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   `:3137`, which each of them resolves to its own loopback
 - **Store limits**: `-max-value-bytes` and `-max-keys` bound what a node
   will hold, from a local writer or a peer — and a peer's update that is
-  refused says so, by name and by reason, instead of being filed as stale
+  refused says so, by name and by reason, instead of being filed as stale.
+  The desktop and Android apps have both in Settings, and list what a new limit
+  would affect before applying it
 - **Replication metrics and an activity feed**: remote applies, stale
   rejections, writes refused by this node's limits, refused guarded writes
   and repair traffic are visible rather than silent — as counters, per-peer
@@ -175,7 +181,7 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   screen, and a foreground service
 - **Desktop app** (`electron/`): the same two roles on a workstation, with the
   cluster drawn as a graph, a diagnostics screen that turns counters into
-  causes, and a split view — a full peer, not a viewer onto someone else's node
+  causes, a split view, and an option to keep running in the tray — a full peer, not a viewer onto someone else's node
 - Cross-build to Linux (amd64/i386/arm64/armv7/riscv64), FreeBSD, macOS,
   Windows; Debian packages with systemd units for both roles
 - CI on every push: the Go suite under the race detector, every cross-build
@@ -208,7 +214,8 @@ containers on a private network — a rendezvous, three peers, a node that
 arrives after the store already has content, one that shuts down mid-run, one
 that restarts with its state file intact, one configured tighter than the rest
 so the cluster has something to disagree about, one alone in its own cluster
-with limits small enough to trip in a single request, and two strangers that
+with limits small enough to trip in a single request, one that keeps its values
+on disk and is killed every few seconds, and two strangers that
 share the network but differ in the key or the cluster name. A Go suite in a
 further container drives all of it through the HTTP gateway, including a watch
 stream held open against one node while another is written to — which is the
@@ -358,6 +365,7 @@ rezoagwectl get colour
 printf 'a\nb\n' | rezoagwectl put notes       # a value from stdin
 rezoagwectl -ttl 60s put session/abc token
 rezoagwectl -if-match '*' put lock mine        # claim; exit 3 if someone has it
+rezoagwectl incr visits 5 ; rezoagwectl sadd tags urgent   # a counter, a set
 rezoagwectl ls app/
 rezoagwectl watch app/                         # stream changes until Ctrl+C
 rezoagwectl peers ; rezoagwectl doctor ; rezoagwectl check
@@ -449,7 +457,8 @@ is refused instead of overwriting it.
 
 `/nick <name>` · `/me <text>` · `/msg <peer> <text>` · `/peers` · `/keys` ·
 `/get <key>` · `/set <key> <value>` · `/setttl <key> <seconds> <value>` ·
-`/del <key>` · `/help`
+`/del <key>` · `/incr <key> [amount]` · `/sadd <key> <element>` ·
+`/srem <key> <element>` · `/help`
 
 ### HTTP gateway
 
@@ -462,6 +471,8 @@ curl -X PUT --data-binary 'blue' localhost:8080/kv/colour     # write
 curl localhost:8080/kv/colour                                  # read
 curl -X PUT --data-binary 'v' -H 'If-Match: *' localhost:8080/kv/lock   # claim
 curl -X PUT --data-binary 'v' -H 'X-Rezoagwe-TTL: 60' localhost:8080/kv/session
+curl -X POST 'localhost:8080/counter/visits?by=5'              # a counter, created on first use
+curl -X POST --data-binary 'urgent' 'localhost:8080/set/tags?op=add'
 curl localhost:8080/peers ; curl localhost:8080/health ; curl localhost:8080/metrics
 curl localhost:8080/export > backup.json
 curl -X POST --data-binary @backup.json 'localhost:8080/import?mode=seed'
@@ -546,8 +557,8 @@ that verified and the one bug it found.
 
 Replication converges concurrent writes via per-key last-write-wins, repairs
 dropped packets via anti-entropy, authenticates every packet, and syncs
-large state over TCP. It is still not a consensus system: writes are
-last-write-wins by version order, compare-and-swap is evaluated against local
+large state over TCP. Counters and sets merge. It is still not a consensus
+system: ordinary writes are last-write-wins by version order, compare-and-swap is evaluated against local
 state, and there is no quorum. See the *Known limitations* table in
 [DESIGN.md](DESIGN.md) for what would have to change before this is useful in
 production, and [ROADMAP.md](ROADMAP.md) for the prioritized plan.

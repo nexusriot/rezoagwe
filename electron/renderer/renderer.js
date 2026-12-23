@@ -164,6 +164,30 @@ function keyDialog({ title, entry, keyEditable, guardHint, onSave }) {
   });
 }
 
+/** A counter or a set is changed by an operation, which merges with everyone else's, not by a new value. */
+function operateDialog(entry, onDone) {
+  openModal((modal, close) => {
+    const counter = entry.type === 'counter';
+    const input = h('input', { type: counter ? 'number' : 'text', value: counter ? '1' : '' });
+    const run = (op) => async () => {
+      if (!input.value) return;
+      close();
+      await onDone(await api.kv.operate({ key: entry.key, op, arg: counter ? Number(input.value) : input.value }));
+    };
+    modal.append(
+      h('h2', { text: `Change ${entry.key}` }),
+      h('div', { class: 'kv-value', text: S.displayValue(entry.value) }),
+      h('label', { class: 'field' },
+        h('span', { text: counter ? 'Add this amount (negative to subtract)' : 'Element' }), input),
+      h('div', { class: 'hint', text: 'Changes made on other nodes at the same time are kept too.' }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', onclick: close, text: 'Cancel' }),
+        counter ? null : h('button', { class: 'btn', type: 'button', onclick: run('remove'), text: 'Remove' }),
+        h('button', { class: 'btn primary', type: 'button', onclick: run(counter ? 'incr' : 'add'), text: 'Add' })),
+    );
+  });
+}
+
 function historyDialog(key) {
   openModal(async (modal, close) => {
     modal.append(h('h2', { text: `History of ${key}` }));
@@ -247,11 +271,12 @@ screens.keys = () => {
       rows.append(h('div',{class:'kv-row virtual-key-row'},
         h('div',{class:'kv-main'},h('div',{class:'kv-key',text:S.displayKey(entry.key)}),
           h('div',{class:'kv-value',text:S.displayValue(entry.value)+(entry.truncated?' …':'')}),
-          h('div',{class:'kv-meta',text:`v${entry.version.counter} · ${entry.valueLength} characters${ttl===null?'':` · expires in ${S.formatUptime(ttl)}`}`})),
+          h('div',{class:'kv-meta',text:`v${entry.version.counter} · ${entry.valueLength} characters${ttl===null?'':` · expires in ${S.formatUptime(ttl)}`}${entry.type?` · ${entry.type}`:''}`})),
         h('div',{class:'kv-actions'},
           h('button',{class:'btn tiny',text:'Edit',onclick:async()=>{
             const full=await api.kv.get(entry.key);
             if(!full){ui.notice='This key was deleted; refresh the list.';await load();return;}
+            if(full.type){operateDialog(full,async(result)=>{if(result.rejected)ui.notice=`${full.key} was not changed: ${result.reason}`;await load();});return;}
             keyDialog({title:`Edit ${full.key}`,entry:full,keyEditable:false,guardHint:'Guard: refuse if a peer changed it meanwhile',onSave:req=>save(req,full)});
           }}),
           h('button',{class:'btn tiny',text:'History',onclick:()=>historyDialog(entry.key)}),
@@ -996,11 +1021,22 @@ screens.settings = () => {
     field('durability', 'Persistence: snapshot, journal, journal-sync'),
     field('psk', 'Pre-shared key', { type: 'password' }),
     field('tombstoneTtlSec', 'Tombstone GC after (seconds, 0 = never)', { type: 'number' }),
+    h('h3', { class: 'h3-gap', text: 'Storage limits' }),
+    field('maxValueBytes', 'Largest value accepted, in bytes (0 = no limit)', { type: 'number' }),
+    field('maxKeys', 'Most keys accepted (0 = no limit)', { type: 'number' }),
+    h('div', { class: 'kv-meta my8', text:
+      'Applied to local writes and to what peers send. Nothing already stored is deleted. Use the same limits on '
+      + 'every node: a key one node refuses and another holds never converges.' }),
     h('h3', { class: 'h3-gap', text: 'Rendezvous' }),
     field('bootstrapPort', 'Bootstrap port', { type: 'number' }),
     h('h3', { class: 'h3-gap', text: 'On launch' }),
     check('autoStartNode', 'Start the node automatically'),
     check('autoStartBootstrap', 'Start the rendezvous service automatically'),
+    h('h3', { class: 'h3-gap', text: 'On closing the window' }),
+    check('closeToTray', 'Keep running in the system tray'),
+    h('div', { class: 'kv-meta my8', text:
+      'Quit from the tray icon or the Node menu. If your desktop shows no tray icon (GNOME needs an extension), '
+      + 'start the app again to get the window back.' }),
     h('div', { class: 'kv-meta my8', text:
       'Every packet is authenticated. Without a pre-shared key the framing key comes from the cluster name '
       + 'alone, which keeps two clusters on one network apart but provides no secrecy. Nodes only talk to '
@@ -1022,13 +1058,20 @@ screens.settings = () => {
             psk: fields.psk.value,
             tombstoneTtlSec: Number(fields.tombstoneTtlSec.value),
             bootstrapPort: Number(fields.bootstrapPort.value),
+            maxValueBytes: fields.maxValueBytes.value.trim() === '' ? 0 : Number(fields.maxValueBytes.value),
+            maxKeys: fields.maxKeys.value.trim() === '' ? 0 : Number(fields.maxKeys.value),
             autoStartNode: fields.autoStartNode.checked,
             autoStartBootstrap: fields.autoStartBootstrap.checked,
+            closeToTray: fields.closeToTray.checked,
           };
           try {
           if (partial.cluster.trim() && partial.cluster.trim() !== state.settings.cluster) {
             const preview = await api.app.previewCluster(partial.cluster);
             if (!window.confirm(`Switch from ${preview.from} to ${preview.destination}?\nCurrent profile: ${preview.currentEntries} entries retained.\nDestination: ${preview.destinationEntries === null ? "entry count available after journal replay" : `${preview.destinationEntries} entries`}.\n${preview.policy}`)) return;
+          }
+          if (partial.maxValueBytes !== state.settings.maxValueBytes || partial.maxKeys !== state.settings.maxKeys) {
+            const warning = S.describeLimits(await api.app.previewLimits(partial));
+            if (warning && !window.confirm(`Apply these storage limits?\n\n${warning}`)) return;
           }
           state.settings = await api.app.applySettings(partial);
           // What the store refused is put back the way it is in effect; the

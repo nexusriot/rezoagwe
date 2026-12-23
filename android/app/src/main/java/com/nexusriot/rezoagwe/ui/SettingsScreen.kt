@@ -32,6 +32,23 @@ import com.nexusriot.rezoagwe.core.Runtime
 import com.nexusriot.rezoagwe.proto.WireJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Keeps settings that wait for a confirmation across a rotation. */
+private val SettingsSaver = androidx.compose.runtime.saveable.listSaver<com.nexusriot.rezoagwe.core.Settings?, Any>(
+    save = { s ->
+        if (s == null) emptyList() else listOf(
+            s.nick, s.port, s.advertiseHost, s.seeds, s.psk, s.cluster, s.bootstrapPort, s.tombstoneTtlSec, s.durability,
+            s.maxValueBytes, s.maxKeys,
+        )
+    },
+    restore = { v ->
+        if (v.isEmpty()) null else com.nexusriot.rezoagwe.core.Settings(
+            v[0] as String, v[1] as Int, v[2] as String, v[3] as String, v[4] as String, v[5] as String,
+            v[6] as Int, v[7] as Long, v[8] as String, v[9] as Int, v[10] as Int,
+        )
+    },
+)
 
 @Composable
 fun SettingsScreen() {
@@ -51,14 +68,35 @@ fun SettingsScreen() {
     var cluster by rememberSaveable(saved) { mutableStateOf(saved.cluster) }
     var bootstrapPort by rememberSaveable(saved) { mutableStateOf(saved.bootstrapPort.toString()) }
     var tombstoneTtl by rememberSaveable(saved) { mutableStateOf(saved.tombstoneTtlSec.toString()) }
+    var maxValueBytes by rememberSaveable(saved) { mutableStateOf(saved.maxValueBytes.toString()) }
+    var maxKeys by rememberSaveable(saved) { mutableStateOf(saved.maxKeys.toString()) }
     // What the last Apply would not keep. Without this a refused value stays in
     // the field with nothing in effect behind it.
     var refusals by rememberSaveable { mutableStateOf(listOf<String>()) }
     var notice by rememberSaveable { mutableStateOf("") }
-    var pendingSwitch by rememberSaveable(stateSaver = androidx.compose.runtime.saveable.listSaver<com.nexusriot.rezoagwe.core.Settings?, Any>(
-        save = { s -> if (s == null) emptyList() else listOf(s.nick, s.port, s.advertiseHost, s.seeds, s.psk, s.cluster, s.bootstrapPort, s.tombstoneTtlSec, s.durability) },
-        restore = { v -> if (v.isEmpty()) null else com.nexusriot.rezoagwe.core.Settings(v[0] as String, v[1] as Int, v[2] as String, v[3] as String, v[4] as String, v[5] as String, v[6] as Int, v[7] as Long, v[8] as String) },
-    )) { mutableStateOf<com.nexusriot.rezoagwe.core.Settings?>(null) }
+    var pendingSwitch by rememberSaveable(stateSaver = SettingsSaver) { mutableStateOf<com.nexusriot.rezoagwe.core.Settings?>(null) }
+    var pendingLimits by rememberSaveable(stateSaver = SettingsSaver) { mutableStateOf<com.nexusriot.rezoagwe.core.Settings?>(null) }
+    var limitsWarning by rememberSaveable { mutableStateOf("") }
+
+    fun proceed(updated: com.nexusriot.rezoagwe.core.Settings) {
+        // Applying restarts a role, which closes and rebinds sockets: not work
+        // for the frame the button was pressed on.
+        if (updated.cluster != saved.cluster) pendingSwitch = updated
+        else scope.launch(Dispatchers.IO) { Runtime.applySettings(context, updated) }
+    }
+
+    pendingLimits?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingLimits = null },
+            title = { Text("Apply these storage limits?") },
+            text = { Text(limitsWarning, modifier = Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { Button(onClick = {
+                pendingLimits = null
+                proceed(target)
+            }) { Text("Apply") } },
+            dismissButton = { Button(onClick = { pendingLimits = null }) { Text("Cancel") } },
+        )
+    }
     pendingSwitch?.let { target ->
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { pendingSwitch = null },
@@ -118,6 +156,15 @@ fun SettingsScreen() {
             label = "Tombstone GC after (seconds, 0 = never)",
             numeric = true,
         )
+        Field(maxValueBytes, { maxValueBytes = it.filter(Char::isDigit) }, "Largest value accepted, bytes (0 = no limit)", numeric = true)
+        Field(maxKeys, { maxKeys = it.filter(Char::isDigit) }, "Most keys accepted (0 = no limit)", numeric = true)
+        Text(
+            text = "Limits apply to writes made here and to what peers send. Nothing already stored is " +
+                "deleted. Use the same limits on every node: a key one node refuses and another holds " +
+                "never converges.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         Text(
             text = "Every packet is authenticated. Without a pre-shared key the framing key comes " +
@@ -143,6 +190,9 @@ fun SettingsScreen() {
                     cluster = cluster,
                     bootstrapPort = bootstrapPort.toIntOrNull() ?: saved.bootstrapPort,
                     tombstoneTtlSec = tombstoneTtl.toLongOrNull() ?: 0,
+                    // Too many digits is refused with a reason, not read as something else.
+                    maxValueBytes = if (maxValueBytes.isEmpty()) 0 else maxValueBytes.toIntOrNull() ?: -1,
+                    maxKeys = if (maxKeys.isEmpty()) 0 else maxKeys.toIntOrNull() ?: -1,
                 )
                 val updated = typed.sanitized(saved)
                 refusals = typed.refusals(saved)
@@ -158,10 +208,14 @@ fun SettingsScreen() {
                 cluster = updated.cluster
                 bootstrapPort = updated.bootstrapPort.toString()
                 tombstoneTtl = updated.tombstoneTtlSec.toString()
-                // Applying restarts a role, which closes and rebinds sockets: not
-                // work for the frame the button was pressed on.
-                if (updated.cluster != saved.cluster) pendingSwitch = updated
-                else scope.launch(Dispatchers.IO) { Runtime.applySettings(context, updated) }
+                maxValueBytes = updated.maxValueBytes.toString()
+                maxKeys = updated.maxKeys.toString()
+                if (updated.limits() == saved.limits()) proceed(updated) else scope.launch {
+                    limitsWarning = withContext(Dispatchers.IO) {
+                        Runtime.engine(context).previewLimits(updated.limits()).describe()
+                    }
+                    if (limitsWarning.isEmpty()) proceed(updated) else pendingLimits = updated
+                }
             },
         ) { Text("Apply") }
 

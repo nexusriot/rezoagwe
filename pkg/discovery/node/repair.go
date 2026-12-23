@@ -216,7 +216,7 @@ func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
 			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairRefused, Error: "preview key mismatch"})
 			continue
 		}
-		opt := model.WriteOptions{ExpiresAt: desired.ExpiresAt, ExpectUpdate: item.Current, ExpectMissing: item.Current == nil, AfterCounter: floor}
+		opt := model.WriteOptions{ExpiresAt: desired.ExpiresAt, ExpectUpdate: item.Current, ExpectMissing: item.Current == nil, AfterCounter: floor, Type: desired.Type, Replace: true}
 		var u pb.KVUpdate
 		var err error
 		if desired.Action == pb.KVDelete {
@@ -235,9 +235,7 @@ func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
 			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: status, Error: err.Error()})
 			continue
 		}
-		n.Metrics.KVLocalWrites.Add(1)
-		n.broadcast(pb.KindKV, u)
-		n.ev.KVChanged()
+		n.published(u)
 		report.Rewritten++
 		report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairRewritten, Version: formatVersion(u.Version)})
 	}

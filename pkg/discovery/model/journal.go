@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // Journal records contain only changed keys plus node/chat metadata. Each line
@@ -27,9 +29,15 @@ type journalRecord struct {
 	SHA256 string `json:"sha256"`
 }
 
+// DurabilityModes are the ways a node can persist itself.
+var DurabilityModes = []string{"snapshot", "journal", "journal-sync", "disk", "disk-sync"}
+
+// ValidDurability reports whether mode names one of them.
+func ValidDurability(mode string) bool { return slices.Contains(DurabilityModes, mode) }
+
 func (p *Persister) SetDurability(mode string) error {
-	if mode != "snapshot" && mode != "journal" && mode != "journal-sync" {
-		return fmt.Errorf("durability must be snapshot, journal, or journal-sync")
+	if !ValidDurability(mode) {
+		return fmt.Errorf("durability must be one of %s", strings.Join(DurabilityModes, ", "))
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -73,7 +81,7 @@ func (p *Persister) writeState(state PersistState) error {
 	delta := journalDelta{NodeID: state.NodeID, Clock: state.Clock, ChatSeq: state.ChatSeq, Set: map[string]kvEntry{}, Remove: []string{}}
 	delta.Chat, _ = json.Marshal(state.Chat)
 	for k, e := range state.Entries {
-		if old, ok := p.previous.Entries[k]; !ok || old != e {
+		if old, ok := p.previous.Entries[k]; !ok || old.persisted() != e.persisted() {
 			delta.Set[k] = e
 		}
 	}

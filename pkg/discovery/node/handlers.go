@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,8 +101,10 @@ func (n *Node) dispatch(kind pb.MessageKind, body []byte) {
 	switch kind {
 	case pb.KindKV:
 		n.handleKV(body)
-	case pb.KindKVBatch:
+	case pb.KindKVBatch, pb.KindTyped:
 		n.handleKVBatch(body)
+	case pb.KindTree:
+		n.handleTree(body)
 	case pb.KindChat:
 		n.handleChat(body)
 	case pb.KindDirectMessage:
@@ -157,7 +160,7 @@ func (n *Node) applyRemote(u pb.KVUpdate) bool {
 		if u.Action == pb.KVDelete {
 			n.logActivity("%s deleted %s (v%d)", who, preview(u.Key), u.Version.Counter)
 		} else {
-			n.logActivity("%s set %s = %s (v%d)", who, preview(u.Key), preview(u.Value), u.Version.Counter)
+			n.logActivity("%s set %s = %s (v%d)", who, preview(u.Key), preview(pb.RenderTyped(u.Type, u.Value)), u.Version.Counter)
 		}
 		return true
 	}
@@ -394,7 +397,7 @@ func (n *Node) handleStateResponse(body []byte) {
 func (n *Node) mergeState(resp pb.StateResponse) {
 	n.Metrics.StateSyncIn.Add(1)
 	changed := false
-	for _, u := range resp.KV {
+	for _, u := range append(resp.KV, resp.Typed...) {
 		applied, refused := n.Model.Store.ApplyWithReason(u)
 		switch {
 		case applied:
@@ -415,7 +418,7 @@ func (n *Node) mergeState(resp pb.StateResponse) {
 		n.ev.ChatChanged()
 	}
 	if changed {
-		n.logActivity("state sync merged %d entries", len(resp.KV))
+		n.logActivity("state sync merged %d entries", len(resp.KV)+len(resp.Typed))
 		n.ev.KVChanged()
 	}
 }
@@ -462,6 +465,7 @@ func (n *Node) handleHello(body []byte) {
 	} else {
 		delete(n.peerLimits, h.From)
 	}
+	n.peerTrees[h.From] = slices.Contains(h.Caps, pb.CapTree)
 	n.limitsMu.Unlock()
 	n.Model.TouchPeer(h.From)
 	if h.Nick != "" {

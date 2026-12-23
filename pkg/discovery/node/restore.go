@@ -36,6 +36,13 @@ func (n *Node) PreviewRestore(data []byte, keys []string, deleteMissing, allowCr
 			u.Value = ""
 			u.ExpiresAt = 0
 		}
+		if u.Type != "" && u.Action == pb.KVSet {
+			canonical, err := pb.NormalizeTyped(u.Type, u.Value)
+			if err != nil {
+				return RepairPlan{}, fmt.Errorf("invalid backup entry %q: %w", u.Key, err)
+			}
+			u.Value = canonical
+		}
 		desired[u.Key] = u
 	}
 	current := map[string]pb.KVUpdate{}
@@ -64,7 +71,7 @@ func (n *Node) PreviewRestore(data []byte, keys []string, deleteMissing, allowCr
 	for _, k := range names {
 		d := desired[k]
 		c, exists := current[k]
-		if exists && c.Action == d.Action && (d.Action == pb.KVDelete || (c.Value == d.Value && c.ExpiresAt == d.ExpiresAt)) {
+		if exists && c.Action == d.Action && (d.Action == pb.KVDelete || (c.Type == d.Type && c.Value == d.Value && c.ExpiresAt == d.ExpiresAt)) {
 			continue
 		}
 		item := RepairCandidate{Key: k, Desired: &d, Change: "add"}

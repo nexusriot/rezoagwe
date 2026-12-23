@@ -29,6 +29,20 @@ type Persister struct {
 	durableEpoch   uint64 // the newest epoch known to be synced to disk
 	health         PersistenceHealth
 	blocked        bool
+	disk           *diskLog // nil unless mode is a disk one
+}
+
+// syncs reports whether a completed save has been fsynced.
+func (p *Persister) syncs() bool { return p.mode == "journal-sync" || p.mode == "disk-sync" }
+
+// retryable reports whether the last save failed in a way that trying again
+// can cure.
+func (p *Persister) retryable() bool {
+	p.mu.Lock()
+	blocked := p.blocked
+	p.mu.Unlock()
+	h := p.Health()
+	return !blocked && h.Pending && h.Error != ""
 }
 
 func NewPersister(path string) *Persister {
@@ -42,6 +56,26 @@ func (p *Persister) Save(gen uint64, state PersistState) {
 	p.SaveAt(gen, state, p.Epoch())
 }
 func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
+	p.saveWith(gen, epoch, func() error {
+		if p.write != nil {
+			return p.write(state)
+		}
+		return p.writeState(state)
+	})
+}
+
+// SaveDisk records what changed in store since the last save. s carries the
+// identity and chat; the entries are the store's own.
+func (p *Persister) SaveDisk(gen uint64, store *KVStore, s PersistState, epoch uint64) {
+	p.saveWith(gen, epoch, func() error {
+		if p.write != nil {
+			return p.write(s)
+		}
+		return store.flushDisk(s, p.syncs())
+	})
+}
+
+func (p *Persister) saveWith(gen, epoch uint64, write func() error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if gen != 0 && gen <= p.lastGen {
@@ -50,7 +84,7 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 	p.healthMu.Lock()
 	// The background flush rewrites state an explicit one has just synced.
 	// Rewriting it does not make it any less durable meanwhile.
-	if p.mode != "journal-sync" || p.durableEpoch == 0 || p.durableEpoch < p.epoch {
+	if !p.syncs() || p.durableEpoch == 0 || p.durableEpoch < p.epoch {
 		p.health.Pending = true
 		p.health.Durable = false
 	}
@@ -58,11 +92,7 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 	if p.blocked {
 		return
 	}
-	write := p.write
-	if write == nil {
-		write = p.writeState
-	}
-	if err := write(state); err != nil {
+	if err := write(); err != nil {
 		p.healthMu.Lock()
 		p.health.Pending = true
 		p.health.Durable = false
@@ -75,15 +105,20 @@ func (p *Persister) SaveAt(gen uint64, state PersistState, epoch uint64) {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
 	p.health.LastSuccess = time.Now().UnixMilli()
-	p.health.Durable = p.mode == "journal-sync" && p.epoch == epoch
+	p.health.Durable = p.syncs() && p.epoch == epoch
 	if p.health.Durable {
 		p.health.LastDurable = p.health.LastSuccess
 	}
-	if p.mode == "journal-sync" && epoch > p.durableEpoch {
+	if p.syncs() && epoch > p.durableEpoch {
 		p.durableEpoch = epoch
 	}
 	p.health.Error = ""
 	p.health.Pending = p.epoch != epoch
+	if p.disk != nil {
+		if err := p.disk.readError(); err != nil {
+			p.health.Error = err.Error()
+		}
+	}
 }
 
 func (p *Persister) writeAtomic(state PersistState) error {
@@ -130,6 +165,39 @@ func (p *Persister) writeAtomic(state PersistState) error {
 func (p *Persister) Load() (PersistState, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if isDisk(p.mode) {
+		state, found, err := p.loadDisk()
+		if err != nil && p.disk == nil {
+			p.block(err)
+		}
+		return state, found, err
+	}
+	if err := p.leaveDisk(); err != nil {
+		p.block(err)
+		return PersistState{}, false, err
+	}
+	return p.loadFile()
+}
+
+// block stops every later save, so that a state this node could not read is
+// still there for somebody who can.
+func (p *Persister) block(cause error) {
+	p.blocked = true
+	p.healthMu.Lock()
+	p.health.Error = cause.Error()
+	p.healthMu.Unlock()
+}
+
+func (p *Persister) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.disk != nil {
+		p.blocked = true
+		p.disk.close()
+	}
+}
+
+func (p *Persister) loadFile() (PersistState, bool, error) {
 	data, err := os.ReadFile(p.path)
 	if errors.Is(err, os.ErrNotExist) {
 		state, found, err := p.replay(PersistState{})
@@ -205,7 +273,7 @@ func (p *Persister) Health() PersistenceHealth {
 func (p *Persister) durableSince(epoch uint64) error {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
-	if p.mode == "journal-sync" && p.durableEpoch >= epoch {
+	if p.syncs() && p.durableEpoch >= epoch {
 		return nil
 	}
 	if p.health.Error != "" {

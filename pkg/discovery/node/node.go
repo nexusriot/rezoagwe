@@ -171,6 +171,8 @@ type Node struct {
 	bulk       chan repairJob
 	limitsMu   sync.Mutex
 	peerLimits map[string]pb.StoreLimits
+	// peerTrees names the peers that said they understand KindTree.
+	peerTrees map[string]bool
 
 	repairMu    sync.Mutex
 	repairPlans map[string]RepairPlan
@@ -253,7 +255,7 @@ func New(cfg Config, ev Events) (*Node, error) {
 	if cfg.TombstoneTTL < 0 {
 		return nil, fmt.Errorf("tombstone TTL must not be negative, got %s", cfg.TombstoneTTL)
 	}
-	if cfg.Durability != "" && cfg.Durability != "snapshot" && cfg.Durability != "journal" && cfg.Durability != "journal-sync" {
+	if cfg.Durability != "" && !model.ValidDurability(cfg.Durability) {
 		return nil, fmt.Errorf("invalid durability mode %q", cfg.Durability)
 	}
 	if ev == nil {
@@ -278,6 +280,7 @@ func New(cfg Config, ev Events) (*Node, error) {
 	m.Store.SetLimits(cfg.Limits)
 	n := &Node{
 		bulk: make(chan repairJob, 16), peerLimits: make(map[string]pb.StoreLimits),
+		peerTrees:  make(map[string]bool),
 		cfg:        cfg,
 		Model:      m,
 		Metrics:    metrics.New(),
@@ -383,7 +386,7 @@ func (n *Node) join() {
 	n.registerWithBootstrap()
 	n.discoverFromBootstrap()
 	n.helloAllPeers()
-	n.requestStateFromRandomPeer()
+	n.requestStateFromPeers()
 }
 
 func (n *Node) send(addr string, kind pb.MessageKind, v interface{}) {
@@ -495,6 +498,7 @@ func (n *Node) helloMessage() pb.Hello {
 		From: n.cfg.AdvertiseAddr, Nick: n.Model.Nick(), ID: n.Model.NodeID,
 		ChatSeq: n.Model.ChatSeq(),
 		Limits:  &pb.StoreLimits{MaxValueBytes: n.cfg.Limits.MaxValueBytes, MaxKeys: n.cfg.Limits.MaxKeys},
+		Caps:    []string{pb.CapTree},
 	}
 }
 

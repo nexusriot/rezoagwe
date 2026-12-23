@@ -39,6 +39,13 @@ const (
 	KindFingerprintReply MessageKind = 12
 	KindChatPull         MessageKind = 13
 	KindChatBacklog      MessageKind = 14
+	// KindTyped carries a KVBatch of typed values (typed.go). They travel under
+	// their own kind because a peer older than them would store a counter's
+	// state as an ordinary string and replicate that back over the counter; an
+	// unknown kind it drops.
+	KindTyped MessageKind = 15
+	// KindTree carries one step of a tree comparison (TreeDigest).
+	KindTree MessageKind = 16
 
 	KindBootstrapRegister MessageKind = 20
 	KindBootstrapDiscover MessageKind = 21
@@ -78,6 +85,10 @@ func (k MessageKind) String() string {
 		return "chat_pull"
 	case KindChatBacklog:
 		return "chat_backlog"
+	case KindTyped:
+		return "typed"
+	case KindTree:
+		return "tree"
 	case KindBootstrapRegister:
 		return "bootstrap_register"
 	case KindBootstrapDiscover:
@@ -139,6 +150,16 @@ type KVUpdate struct {
 	// DeletedAt records when a tombstone was created, so tombstone GC can age
 	// them out consistently instead of guessing from the Lamport counter.
 	DeletedAt int64 `json:"deleted_at,omitempty"`
+	// Type is empty for an ordinary last-write-wins value. Otherwise it names a
+	// mergeable type and Value holds that type's canonical state (typed.go).
+	Type string `json:"type,omitempty"`
+	// BaseCounter and BaseNode are the version of the entry a typed value was
+	// created over, both unset when there was none. Two typed states merge only
+	// when they grew from the same base; otherwise the newer base wins, which is
+	// what makes a delete reset a counter instead of being undone by a late
+	// increment. Flat fields so that an ordinary update's bytes do not change.
+	BaseCounter uint64 `json:"base_counter,omitempty"`
+	BaseNode    string `json:"base_node,omitempty"`
 }
 
 // KVBatch carries several updates in one packet — used by anti-entropy, which
@@ -228,6 +249,9 @@ type StateResponse struct {
 	// tombstones), which the joiner merges under last-write-wins rather than
 	// overwriting blindly.
 	KV []KVUpdate `json:"kv"`
+	// Typed carries the typed entries, apart from KV for the reason KindTyped
+	// is apart from KindKV: a joiner that predates them has to ignore them.
+	Typed []KVUpdate `json:"typed,omitempty"`
 	// Chat carries the responder's recent chat history so a joining node has
 	// context instead of an empty pane.
 	Chat ChatLog `json:"chat,omitempty"`
@@ -334,7 +358,13 @@ type Hello struct {
 	// said before that — including while this node was listening but
 	// unreachable — is neither delivered nor reported.
 	ChatSeq uint64 `json:"chat_seq,omitempty"`
+	// Caps names optional protocol features this node understands. A peer that
+	// sends none gets the older exchange in each case.
+	Caps []string `json:"caps,omitempty"`
 }
+
+// CapTree means the node answers KindTree, and with it holds typed values.
+const CapTree = "tree"
 
 // Goodbye is sent to every known peer when a node shuts down cleanly, so
 // peers drop it immediately instead of waiting for the stale-eviction timeout.
@@ -357,6 +387,43 @@ type KeyVersion struct {
 	// Absent from a peer too old to send it, which reads as "cannot compare"
 	// rather than as a difference.
 	ValueHash string `json:"vhash,omitempty"`
+	// Type and the base are set for a typed value; see KVUpdate.
+	Type        string `json:"type,omitempty"`
+	BaseCounter uint64 `json:"base_counter,omitempty"`
+	BaseNode    string `json:"base_node,omitempty"`
+}
+
+// TreeDepth is how many hex digits of a key's hash the comparison tree
+// distinguishes: 1 + 16 + 256 + 4096 nodes.
+const TreeDepth = 3
+
+// TreeLeafKeys is how many keys two replicas may hold between them under a node
+// before it is cheaper to descend than to list them.
+const TreeLeafKeys = 64
+
+// TreeNode summarises every key whose name hashes under Prefix.
+type TreeNode struct {
+	Prefix string `json:"prefix,omitempty"`
+	Hash   string `json:"hash"`
+	Keys   int    `json:"keys,omitempty"`
+}
+
+// TreeLeaf lists everything the sender holds under Prefix. An empty list is
+// meaningful: the sender holds nothing there.
+type TreeLeaf struct {
+	Prefix  string       `json:"prefix,omitempty"`
+	Entries []KeyVersion `json:"entries,omitempty"`
+}
+
+// TreeDigest is one step of comparing two stores. A round starts with the root
+// node alone. Whoever receives nodes answers, for each that differs from its
+// own, with the sixteen beneath it or with the entries themselves; whoever
+// receives leaves pushes and pulls exactly as for a Digest. The exchange holds
+// no state on either side, and identical stores cost one small packet.
+type TreeDigest struct {
+	From   string     `json:"from"`
+	Nodes  []TreeNode `json:"nodes,omitempty"`
+	Leaves []TreeLeaf `json:"leaves,omitempty"`
 }
 
 // Digest advertises what the sender holds for a *contiguous slice* of the

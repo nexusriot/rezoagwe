@@ -19,6 +19,8 @@ KEEP="${KEEP_STACK:-0}"
 export E2E_LATE_JOIN_SEC="${E2E_LATE_JOIN_SEC:-25}"
 export E2E_LEAVE_SEC="${E2E_LEAVE_SEC:-45}"
 export E2E_RESTART_SEC="${E2E_RESTART_SEC:-30}"
+# How long node-disk lives between kills.
+export E2E_CRASH_SEC="${E2E_CRASH_SEC:-8}"
 
 cleanup() {
     local status=$?
@@ -51,7 +53,7 @@ step "starting the cluster (late joiner at ${E2E_LATE_JOIN_SEC}s, leaver until $
 
 # The timed ones are not waited on: when they should have arrived, and whether
 # they came back, is what the suite is there to decide.
-"${COMPOSE[@]}" up -d --force-recreate node-late node-leaver node-restart stranger-key stranger-cluster
+"${COMPOSE[@]}" up -d --force-recreate node-late node-leaver node-restart node-disk stranger-key stranger-cluster
 
 step "running the end-to-end suite"
 set +e
@@ -62,6 +64,7 @@ set -e
 if [ $status -ne 0 ]; then
     warn "the suite failed — cluster logs follow"
     for svc in bootstrap node-a node-b node-c node-late node-leaver node-restart node-limited \
+               node-disk \
                node-solo node-twin-a node-twin-b; do
         warn "--- $svc"
         "${COMPOSE[@]}" logs --no-color --tail 40 "$svc" >&2 || true

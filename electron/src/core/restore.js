@@ -2,6 +2,7 @@
 const {randomUUID}=require('node:crypto');
 const W=require('../proto/wire');
 const {representable}=require('./kvstore');
+const {normalizeTyped}=require('../proto/typed');
 class RestorePlans {
   constructor(){this.plans=new Map();}
   preview(engine,backup,{deleteMissing=false,allowCrossCluster=false}={}){
@@ -12,6 +13,7 @@ class RestorePlans {
       if(!raw||!['set','delete'].includes(raw.action)||typeof raw.key!=='string'||!representable(raw.key)||(raw.value!==undefined&&typeof raw.value!=='string')||!representable(raw.value||'')||(raw.expires_at!==undefined&&(!Number.isSafeInteger(raw.expires_at)||raw.expires_at<0)))throw new Error('Invalid backup entry');
       if(desired.has(raw.key))throw new Error(`Duplicate key: ${raw.key}`);
       const u=W.decodeKVUpdate(raw);
+      if(u.type&&u.action==='set'){try{u.value=normalizeTyped(u.type,u.value);}catch{throw new Error('Invalid backup entry');}}
       if(u.action==='set'&&u.expiresAt&&u.expiresAt<=Math.floor(engine.now()/1000)){u.action='delete';u.value='';u.expiresAt=0;}
       desired.set(u.key,u);
     }
@@ -20,7 +22,7 @@ class RestorePlans {
     const items=[];
     for(const [key,to] of desired){
       const from=current.get(key)||null;
-      if(from&&from.action===to.action&&(to.action==='delete'||(from.value===to.value&&from.expiresAt===to.expiresAt)))continue;
+      if(from&&from.action===to.action&&(to.action==='delete'||((from.type||'')===(to.type||'')&&from.value===to.value&&from.expiresAt===to.expiresAt)))continue;
       items.push({key,current:from,desired:to,change:to.action==='delete'?'delete':from?'overwrite':'add'});
     }
     items.sort((a,b)=>W.compareWireStrings(a.key,b.key));
@@ -47,9 +49,9 @@ class RestorePlans {
       const now=engine.store.updatesFor([i.key])[0]||null;
       if(JSON.stringify(now)!==JSON.stringify(i.current)){report.changed++;report.items.push({key:i.key,status:'changed'});continue;}
       engine.store.clock=Math.max(engine.store.clock,floor);
-      const u=i.desired.action==='delete'?engine.store.remove(i.key):engine.store.write(i.key,i.desired.value,{expiresAt:i.desired.expiresAt});
+      const u=i.desired.action==='delete'?engine.store.remove(i.key):engine.store.write(i.key,i.desired.value,{expiresAt:i.desired.expiresAt,type:i.desired.type,replace:true});
       if(!u){report.refused++;report.items.push({key:i.key,status:'refused'});continue;}
-      engine.metrics.kvLocalWrites++;await engine.broadcast(W.Kind.KV,W.encodeKVUpdate(u));report.restored++;report.items.push({key:i.key,status:'restored'});
+      engine.metrics.kvLocalWrites++;await engine.replicate(u);report.restored++;report.items.push({key:i.key,status:'restored'});
     }
     engine.publishEntries();report.after=await engine.checkConsistency();return report;
   }

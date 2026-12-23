@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +44,9 @@ store
   get <key>                 print a value
   put <key> [value]         write a value (reads stdin when omitted)
   del <key>                 delete a key
+  incr <key> [amount]       add to a counter, creating it (default 1; to subtract: incr k -- -1)
+  sadd <key> <element>      add an element to a set, creating it
+  srem <key> <element>      remove an element from a set
   ls [prefix]               list keys
   watch [prefix]            stream changes as they happen
   history <key>             the recorded versions of a key
@@ -74,7 +78,7 @@ chat
 flags (before or after the command):
   -server URL    gateway address (default http://127.0.0.1:8080, $REZOAGWE_SERVER)
   -token TOKEN   bearer token                                  ($REZOAGWE_TOKEN)
-  -durable       require journal-sync fsync acknowledgement for put
+  -durable       require journal-sync or disk-sync fsync acknowledgement for put
   -delete-missing include local-only keys as deletes in restore preview
   -cross-cluster allow a restore preview from another cluster
   -ttl DURATION  expiry for put, e.g. 60s
@@ -243,6 +247,12 @@ func (c *command) dispatch(name string) (int, error) {
 		return c.put()
 	case "del", "delete", "rm":
 		return c.del()
+	case "incr":
+		return c.incr()
+	case "sadd":
+		return c.element(c.client.AddElement)
+	case "srem":
+		return c.element(c.client.RemoveElement)
 	case "ls", "list", "keys":
 		return c.list()
 	case "watch":
@@ -329,6 +339,36 @@ func (c *command) put() (int, error) {
 		return codeFor(err), err
 	}
 	fmt.Println(version)
+	return exitOK, nil
+}
+
+func (c *command) incr() (int, error) {
+	key := c.arg(0)
+	if key == "" {
+		return exitError, fmt.Errorf("incr needs a key")
+	}
+	by := int64(1)
+	if len(c.args) > 1 {
+		var err error
+		if by, err = strconv.ParseInt(c.args[1], 10, 64); err != nil {
+			return exitError, fmt.Errorf("malformed amount %q", c.args[1])
+		}
+	}
+	return c.typed(c.client.Increment(key, by))
+}
+
+func (c *command) element(op func(key, elem string) (string, error)) (int, error) {
+	if len(c.args) < 2 {
+		return exitError, fmt.Errorf("a set operation needs a key and an element")
+	}
+	return c.typed(op(c.args[0], c.args[1]))
+}
+
+func (c *command) typed(value string, err error) (int, error) {
+	if err != nil {
+		return codeFor(err), err
+	}
+	fmt.Println(value)
 	return exitOK, nil
 }
 

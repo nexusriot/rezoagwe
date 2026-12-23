@@ -29,6 +29,13 @@ const chatRing = 500
 // from a peer anyway.
 const flushInterval = 250 * time.Millisecond
 
+// A save that failed is tried again after retryFirst, then at twice the
+// interval each time up to retryLimit.
+var (
+	retryFirst = time.Second
+	retryLimit = time.Minute
+)
+
 // Config is everything a node needs to know about itself before it talks to
 // anyone.
 type Config struct {
@@ -151,6 +158,9 @@ func NewModel(cfg Config) *Model {
 		log.Debugf("loaded %d entries (clock=%d) and %d chat lines from %s",
 			len(state.Entries), state.Clock, len(state.Chat), cfg.DataPath)
 	}
+	if m.persister != nil && m.persister.disk != nil {
+		m.Store.attachDisk(m.persister.disk)
+	}
 	if m.persister != nil {
 		m.dirty = make(chan struct{}, 1)
 		m.stopFlush = make(chan struct{})
@@ -176,6 +186,7 @@ func (bn *Model) flushLoop() {
 		<-timer.C
 	}
 	pending := false
+	retry := retryFirst
 	for {
 		select {
 		case <-bn.stopFlush:
@@ -189,6 +200,15 @@ func (bn *Model) flushLoop() {
 		case <-timer.C:
 			pending = false
 			bn.writeState()
+			// A failed save used to wait for the next mutation, so a disk that
+			// filled up and was then cleared left a quiet node unsaved until
+			// somebody happened to write to it.
+			if bn.persister.retryable() {
+				timer.Reset(retry)
+				retry = min(retry*2, retryLimit)
+			} else {
+				retry = retryFirst
+			}
 		}
 	}
 }
@@ -206,6 +226,7 @@ func (bn *Model) Close() {
 		// the loop's select, so "was anything pending?" is not answerable here.
 		// One write on shutdown is cheaper than reasoning about that race.
 		bn.writeState()
+		bn.persister.close()
 	})
 }
 
@@ -273,11 +294,19 @@ func (bn *Model) writeState() {
 	bn.persistGen++
 	gen := bn.persistGen
 	epoch := bn.persister.Epoch()
-	state := bn.Store.State()
+	var state PersistState
+	onDisk := bn.persister.disk != nil
+	if !onDisk {
+		state = bn.Store.State()
+	}
 	state.NodeID = bn.NodeID
 	state.Chat = bn.ChatLog()
 	state.ChatSeq = bn.ChatSeq()
 	bn.persistMu.Unlock()
+	if onDisk {
+		bn.persister.SaveDisk(gen, bn.Store, state, epoch)
+		return
+	}
 	bn.persister.SaveAt(gen, state, epoch)
 }
 
@@ -768,6 +797,9 @@ func (bn *Model) PrependChat(history []pb.ChatEntry) {
 	bn.chatMu.Unlock()
 	bn.Persist()
 }
+
+// SyncsToDisk reports whether a completed save has reached the disk itself.
+func (bn *Model) SyncsToDisk() bool { return bn.persister != nil && bn.persister.syncs() }
 
 func (bn *Model) PersistenceHealth() PersistenceHealth {
 	if bn.persister == nil {

@@ -8,8 +8,7 @@ const { BootstrapServer } = require('./bootstrap-server');
 const { initializeProfiles, previewProfile } = require('./profiles');
 const {
   SettingsStore, toNodeConfig, toBootstrapConfig, nodeNeedsRestart,
-  refusals, bootstrapNeedsRestart,
-} = require('./settings');
+  refusals, bootstrapNeedsRestart, limitsOf, sanitize } = require('./settings');
 
 /**
  * Owns both roles for the whole process.
@@ -96,6 +95,25 @@ class Runtime extends EventEmitter {
     return previewProfile(this.dataDir, this.settings.cluster, destination, this.engine.store.updates().length);
   }
 
+  /**
+   * What applying these limits would mean, before it is done: entries already
+   * here that they would refuse, and peers that advertise other limits — which
+   * is a cluster that cannot fully converge.
+   */
+  previewLimits(partial) {
+    const limits = limitsOf(sanitize({ ...this.settings, ...partial }, this.settings));
+    const peers = [];
+    const unknown = [];
+    for (const { addr, nick } of this.engine.peerList()) {
+      const theirs = this.engine.peerLimits.get(addr);
+      if (!theirs) unknown.push(nick || addr);
+      else if (theirs.max_value_bytes !== limits.maxValueBytes || theirs.max_keys !== limits.maxKeys) {
+        peers.push({ name: nick || addr, maxValueBytes: theirs.max_value_bytes, maxKeys: theirs.max_keys });
+      }
+    }
+    return { ...limits, ...this.engine.store.exceeding(limits), peers, unknown };
+  }
+
   // A multi-key operation must finish before a profile's engine is retired.
   // Otherwise a delayed continuation can save through the old persister after
   // the new engine has opened the same file.
@@ -134,8 +152,11 @@ class Runtime extends EventEmitter {
       this.engine.publishChat();
       this.engine.publishMetrics();
       if (wasRunning) await this.startNode();
-    } else if (previous.nick !== updated.nick) {
-      await this.guard(() => this.engine.renameSelf(updated.nick));
+    } else {
+      if (previous.nick !== updated.nick) await this.guard(() => this.engine.renameSelf(updated.nick));
+      if (previous.maxValueBytes !== updated.maxValueBytes || previous.maxKeys !== updated.maxKeys) {
+        await this.guard(() => this.engine.setLimits(limitsOf(updated)));
+      }
     }
 
     if (bootstrapNeedsRestart(previous, updated)) {

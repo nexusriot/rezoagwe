@@ -1,6 +1,8 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, Menu, shell, clipboard, dialog } = require('electron');
+const {
+  app, BrowserWindow, ipcMain, Menu, shell, clipboard, dialog, Tray, nativeImage,
+} = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -10,10 +12,38 @@ const { healthChecks, asReport } = require('./core/diagnostics');
 const { StoreRefusal } = require('./core/refusal');
 const { importMessage } = require('./core/settings');
 const { version, versionZero } = require('./proto/wire');
+const { TrayMode } = require('./tray');
 
 let runtime;
 let win;
 let quitting = false;
+
+const trayMode = new TrayMode({ Tray, Menu, nativeImage }, {
+  show: () => showWindow(),
+  startNode: () => runtime.startNode(),
+  stopNode: () => runtime.stopNode(),
+  quit: () => app.quit(),
+});
+
+function applyTrayMode() {
+  try {
+    trayMode.setEnabled(runtime.settings.closeToTray);
+    trayMode.update(runtime.engine.status());
+  } catch (e) {
+    send('toast', { kind: 'warn', text: `This desktop has no tray (${e.message}); closing the window will quit` });
+  }
+}
+
+/** Brings the window back, whether it was hidden, minimised or closed. */
+function showWindow() {
+  if (!win || win.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -61,13 +91,17 @@ function createWindow() {
 
   // getNormalBounds reports the pre-maximise size, so restoring an un-maximised
   // window does not snap to full screen.
-  win.on('close', () => {
+  win.on('close', (event) => {
     const bounds = win.getNormalBounds ? win.getNormalBounds() : win.getBounds();
     runtime.settingsStore.save({
       windowState: {
         width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, maximized: win.isMaximized(),
       },
     });
+    if (trayMode.hidesOnClose(quitting)) {
+      event.preventDefault();
+      win.hide();
+    }
   });
 }
 
@@ -167,7 +201,12 @@ function registerIpc() {
   handle('app:snapshot', () => ({ ...runtime.snapshot(), version: app.getVersion() }));
   handle('app:settings', () => runtime.settings);
   handle('app:previewCluster', (cluster) => runtime.previewCluster(cluster));
-  handle('app:applySettings', (partial) => runtime.applySettings(partial));
+  handle('app:previewLimits', (partial) => runtime.previewLimits(partial));
+  handle('app:applySettings', async (partial) => {
+    const applied = await runtime.applySettings(partial);
+    applyTrayMode();
+    return applied;
+  });
 
   handle('node:start', () => runtime.startNode());
   handle('node:stop', () => runtime.stopNode());
@@ -197,6 +236,19 @@ function registerIpc() {
       return written ? { ok: true } : { ok: false, refused: true };
     } catch (e) {
       if (e instanceof StoreRefusal) return { ok: false, rejected: true, reason: e.message };
+      throw e;
+    }
+  });
+
+  handle('kv:operate', async ({ key, op, arg }) => {
+    const { engine } = runtime;
+    try {
+      if (op === 'add') await engine.addElement(key, arg);
+      else if (op === 'remove') await engine.removeElement(key, arg);
+      else await engine.increment(key, arg);
+      return { ok: true };
+    } catch (e) {
+      if (e instanceof StoreRefusal || e instanceof RangeError) return { ok: false, rejected: true, reason: e.message };
       throw e;
     }
   });
@@ -263,9 +315,7 @@ if (!primaryInstance) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.focus();
+    if (runtime) showWindow();
   });
 }
 
@@ -276,6 +326,8 @@ app.whenReady().then(async () => {
   forwardEvents();
   buildMenu();
   createWindow();
+  applyTrayMode();
+  runtime.on('status', (status) => trayMode.update(status));
 
   const s = runtime.settings;
   if (s.autoStartBootstrap) await runtime.startBootstrap();
@@ -293,7 +345,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  if (runtime) showWindow();
 });
 
 // Ctrl+C and a normal quit both have to reach stop(), or peers wait out the

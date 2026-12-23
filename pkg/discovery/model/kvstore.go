@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -31,6 +32,102 @@ type kvEntry struct {
 	ExpiresAt int64 `json:"expires_at,omitempty"`
 	// DeletedAt is when the tombstone appeared, used only by tombstone GC.
 	DeletedAt int64 `json:"deleted_at,omitempty"`
+	// Type and the base are those of pb.KVUpdate: set for a mergeable value,
+	// whose Value is then its state rather than what a reader is shown.
+	Type        string `json:"type,omitempty"`
+	BaseCounter uint64 `json:"base_counter,omitempty"`
+	BaseNode    string `json:"base_node,omitempty"`
+
+	// sum is sha256 of Value, kept so that a hash of the entry never needs the
+	// value itself; zero for an empty one.
+	sum [sha256.Size]byte
+	// ref is where the disk log last recorded this key. While stale is set that
+	// record is out of date and Value is the only copy of the current one.
+	ref   valueRef
+	stale bool
+}
+
+// persisted is the entry without what is derived from it or says where it is.
+func (e kvEntry) persisted() kvEntry {
+	e.sum, e.ref, e.stale = [sha256.Size]byte{}, valueRef{}, false
+	return e
+}
+
+// epoch is what entries are first ordered by: the version for an ordinary
+// value or a tombstone, and the version it was created over for a typed one.
+func (e kvEntry) epoch() pb.Version {
+	if e.Type != "" {
+		return pb.Version{Counter: e.BaseCounter, Node: e.BaseNode}
+	}
+	return e.Version
+}
+
+// size is the length of the value, wherever it is held.
+func (e kvEntry) size() int {
+	if e.Value == "" && !e.stale {
+		return int(e.ref.n)
+	}
+	return len(e.Value)
+}
+
+// order compares two entries for one key: positive when e supersedes o,
+// negative when o supersedes e, zero when neither does — they are the same
+// ordinary write, or two states of one typed value that have to be merged.
+//
+// Epoch first, then type, then the merge. That is a lexicographic product of
+// two total orders and a join, so the result does not depend on the order in
+// which replicas learn of the entries.
+func (e kvEntry) order(o kvEntry) int {
+	a, b := e.epoch(), o.epoch()
+	switch {
+	case a.Newer(b):
+		return 1
+	case b.Newer(a):
+		return -1
+	}
+	return pb.TypeRank(e.Type) - pb.TypeRank(o.Type)
+}
+
+// compare decides what a repair has to do about one advertised entry.
+func (e kvEntry) compare(adv pb.KeyVersion) (push, pull bool) {
+	o := kvEntry{Version: adv.Version, Type: adv.Type, BaseCounter: adv.BaseCounter, BaseNode: adv.BaseNode}
+	switch c := e.order(o); {
+	case c > 0:
+		return true, false
+	case c < 0:
+		return false, true
+	}
+	if e.Type != "" && (!e.Version.Equal(adv.Version) || e.valueHash() != adv.ValueHash) {
+		return true, true // each side may hold what the other lacks
+	}
+	return false, false
+}
+
+func (e kvEntry) keyVersion(key string) pb.KeyVersion {
+	return pb.KeyVersion{
+		Key: key, Version: e.Version, Deleted: e.Deleted, ValueHash: e.valueHash(), ExpiresAt: e.ExpiresAt,
+		Type: e.Type, BaseCounter: e.BaseCounter, BaseNode: e.BaseNode,
+	}
+}
+
+// hashInto writes what two replicas must agree on for a key. Version 2 adds the
+// expiry; a typed value adds its type and base to either.
+func (e kvEntry) hashInto(h io.Writer, key string, version int) {
+	io.WriteString(h, key)
+	fmt.Fprintf(h, "\x00%d/%s/%t\x00%s", e.Version.Counter, e.Version.Node, e.Deleted, e.valueHash())
+	if version == 2 {
+		fmt.Fprintf(h, "\x00%d", e.ExpiresAt)
+	}
+	if e.Type != "" {
+		fmt.Fprintf(h, "\x00%s\x00%d/%s", e.Type, e.BaseCounter, e.BaseNode)
+	}
+}
+
+func (e kvEntry) treeHash(key string) (out treeHash) {
+	h := sha256.New()
+	e.hashInto(h, key, 2)
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 func (e kvEntry) expired(now int64) bool {
@@ -50,11 +147,10 @@ func (e kvEntry) visible(now int64) bool {
 // cleared, so folding it in would let a harmless difference in an unused field
 // read as divergence. What a tombstone means is carried by Deleted.
 func (e kvEntry) valueHash() string {
-	if e.Deleted || e.Value == "" {
+	if e.Deleted || e.sum == ([sha256.Size]byte{}) {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(e.Value))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(e.sum[:])
 }
 
 // PersistState is the on-disk form of a node: its identity, the Lamport clock,
@@ -78,6 +174,12 @@ type Entry struct {
 	Version   pb.Version
 	Deleted   bool
 	ExpiresAt int64
+	// Type is empty for an ordinary value, or "counter" or "set", in which case
+	// Value is the total or the elements rather than the replicated state.
+	Type string
+	// Rev tells states of a typed value apart. Merging a peer's state can change
+	// the value and leave the version, which is only the newer of the two.
+	Rev string
 }
 
 // HistoryEntry is one observed version of a key.
@@ -85,6 +187,7 @@ type HistoryEntry struct {
 	Version pb.Version
 	Value   string
 	Deleted bool
+	Type    string
 	// Local distinguishes a write made on this node from one merged in from a
 	// peer, which is the first thing you want to know when a value surprises
 	// you.
@@ -116,6 +219,13 @@ var (
 	ErrTooManyKeys     = errors.New("store is at its configured key limit")
 	ErrVersionMismatch = errors.New("key does not hold the expected version")
 	ErrClockExhausted  = errors.New("version counter exhausted")
+	// ErrWrongType refuses an operation on a key that holds another type of
+	// value. A plain write over a live counter or set is refused too: it would
+	// discard what every other replica has added, which is what the type is
+	// there to prevent. Deleting the key first says that is meant.
+	ErrWrongType = errors.New("key holds a value of another type; delete it first")
+	// ErrTypedTTL refuses an expiry on a counter or a set.
+	ErrTypedTTL = errors.New("a counter or a set cannot expire")
 	// ErrImplausibleVersion refuses a remote update whose counter is past
 	// MaxVersionCounter. See that constant.
 	ErrImplausibleVersion = errors.New("version counter beyond the protocol maximum")
@@ -182,6 +292,11 @@ type WriteOptions struct {
 	// current version matches. A zero Version requires the key to be absent
 	// (or tombstoned/expired) on this replica. It does not coordinate peers.
 	Expect *pb.Version
+	// Type makes the value a typed state (pb.KVUpdate), installed whole: it
+	// replaces what is there instead of merging with it. Restores use it.
+	Type string
+	// Replace permits a write over a live value of another type.
+	Replace bool
 }
 
 // KVEventSource says what caused a mutation, which is the first thing a
@@ -205,6 +320,8 @@ type KVEvent struct {
 	ID     string        `json:"id,omitempty"`
 	Source KVEventSource `json:"source"`
 	Update pb.KVUpdate   `json:"update"`
+	// View is what a reader of a typed key sees; Update.Value is its state.
+	View string `json:"view,omitempty"`
 }
 
 // KVStore is a version-aware KV store with last-write-wins merge. Every local
@@ -216,6 +333,7 @@ type KVStore struct {
 	node     string // this node's stable id, used as the version tiebreaker
 	clock    uint64 // Lamport counter
 	store    map[string]kvEntry
+	tree     *keyTree
 	history  map[string][]HistoryEntry
 	onChange func()
 	onMutate func([]KVEvent)
@@ -226,6 +344,12 @@ type KVStore struct {
 	// emitMu serialises delivery. It is taken before mu, never while holding it.
 	emitMu sync.Mutex
 
+	// disk holds values that are not in memory, or is nil when all of them are.
+	// dirty names the keys whose latest state it has not recorded.
+	disk         *diskLog
+	dirty        map[string]struct{}
+	historyBytes int
+
 	// now is overridable so expiry and GC can be tested without sleeping.
 	now func() time.Time
 }
@@ -234,6 +358,7 @@ func NewKVStore(node string) *KVStore {
 	return &KVStore{
 		node:    node,
 		store:   make(map[string]kvEntry),
+		tree:    &keyTree{},
 		history: make(map[string][]HistoryEntry),
 		now:     time.Now,
 	}
@@ -331,6 +456,9 @@ func (kv *KVStore) SetOnMutate(f func([]KVEvent)) {
 // caller holds kv.mu and calls deliver once it has released it.
 func (kv *KVStore) queueLocked(ev KVEvent) {
 	if kv.onMutate != nil {
+		if ev.Update.Type != "" {
+			ev.View = pb.RenderTyped(ev.Update.Type, ev.Update.Value)
+		}
 		kv.pending = append(kv.pending, ev)
 	}
 }
@@ -371,9 +499,80 @@ func (kv *KVStore) LoadState(state PersistState) {
 	defer kv.mu.Unlock()
 	kv.clock = state.Clock
 	kv.store = make(map[string]kvEntry, len(state.Entries))
+	kv.tree = &keyTree{}
 	for k, e := range state.Entries {
+		if e.sum == ([sha256.Size]byte{}) {
+			e.sum = sumOf(e.Value)
+		}
 		kv.store[k] = e
+		kv.tree.add(k, e.treeHash(k))
 	}
+}
+
+func sumOf(value string) (sum [sha256.Size]byte) {
+	if value != "" {
+		sum = sha256.Sum256([]byte(value))
+	}
+	return sum
+}
+
+// putLocked installs an entry. Every change to the map goes through here or
+// dropLocked, so the tree and the disk log cannot miss one.
+func (kv *KVStore) putLocked(key string, e kvEntry) kvEntry {
+	e.sum = sumOf(e.Value)
+	old, had := kv.store[key]
+	if had {
+		kv.tree.remove(key, old.treeHash(key))
+	}
+	if kv.disk != nil {
+		e.ref, e.stale = old.ref, true
+		kv.dirty[key] = struct{}{}
+	}
+	kv.store[key] = e
+	kv.tree.add(key, e.treeHash(key))
+	return e
+}
+
+func (kv *KVStore) dropLocked(key string) {
+	e, ok := kv.store[key]
+	if !ok {
+		return
+	}
+	kv.tree.remove(key, e.treeHash(key))
+	delete(kv.store, key)
+	kv.forgetHistoryLocked(key)
+	if kv.disk != nil {
+		kv.disk.discard(e.ref)
+		kv.dirty[key] = struct{}{}
+	}
+}
+
+// valueOf is an entry's value, read from disk if that is where it is. False
+// means the disk could not produce it, which must never be passed on as an
+// empty value: at this version, that is a different one.
+func (kv *KVStore) valueOf(e kvEntry) (string, bool) {
+	if e.stale || e.Value != "" || e.ref.n == 0 {
+		return e.Value, true
+	}
+	v, err := kv.disk.read(e.ref)
+	return v, err == nil
+}
+
+// updateOf is entryUpdate for an entry whose value may be on disk.
+func (kv *KVStore) updateOf(key string, e kvEntry) (pb.KVUpdate, bool) {
+	v, ok := kv.valueOf(e)
+	e.Value = v
+	return entryUpdate(key, e), ok
+}
+
+// entryOf is the reader's view of an entry.
+func (kv *KVStore) entryOf(key string, e kvEntry) (Entry, bool) {
+	v, ok := kv.valueOf(e)
+	out := Entry{Key: key, Value: pb.RenderTyped(e.Type, v), Version: e.Version, ExpiresAt: e.ExpiresAt, Type: e.Type}
+	if e.Type != "" {
+		out.Rev = hex.EncodeToString(e.sum[:8])
+	}
+	return out, ok
 }
 
 // State returns the persistable snapshot of the store.
@@ -386,6 +585,9 @@ func (kv *KVStore) State() PersistState {
 func (kv *KVStore) stateLocked() PersistState {
 	entries := make(map[string]kvEntry, len(kv.store))
 	for k, e := range kv.store {
+		v, _ := kv.valueOf(e)
+		e = e.persisted()
+		e.Value = v
 		entries[k] = e
 	}
 	return PersistState{Clock: kv.clock, Entries: entries}
@@ -402,13 +604,35 @@ func (kv *KVStore) recordLocked(key string, e kvEntry, local bool) {
 		Version: e.Version,
 		Value:   e.Value,
 		Deleted: e.Deleted,
+		Type:    e.Type,
 		Local:   local,
 		At:      kv.now(),
 	})
-	if len(h) > historyPerKey {
-		h = h[len(h)-historyPerKey:]
+	kv.historyBytes += len(e.Value)
+	for len(h) > historyPerKey {
+		kv.historyBytes -= len(h[0].Value)
+		h = h[1:]
 	}
 	kv.history[key] = h
+	// With values on disk, their history would otherwise keep twenty of each in
+	// memory. It is a debugging aid, so other keys' is what gives way.
+	if kv.disk != nil && kv.historyBytes > diskHistoryBytes {
+		for k := range kv.history {
+			if k != key {
+				kv.forgetHistoryLocked(k)
+			}
+			if kv.historyBytes <= diskHistoryBytes/2 {
+				break
+			}
+		}
+	}
+}
+
+func (kv *KVStore) forgetHistoryLocked(key string) {
+	for _, h := range kv.history[key] {
+		kv.historyBytes -= len(h.Value)
+	}
+	delete(kv.history, key)
 }
 
 // Write records a local set and returns the versioned update to replicate.
@@ -442,6 +666,16 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 	if err := representable(key, value, !remove); err != nil {
 		return pb.KVUpdate{}, err
 	}
+	if opt.Type != "" && !remove {
+		if opt.ExpiresAt != 0 {
+			return pb.KVUpdate{}, ErrTypedTTL
+		}
+		canonical, err := pb.NormalizeTyped(opt.Type, value)
+		if err != nil {
+			return pb.KVUpdate{}, err
+		}
+		value = canonical
+	}
 	kv.mu.Lock()
 	now := kv.now().Unix()
 	if opt.ExpectMissing {
@@ -453,7 +687,7 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 	if opt.ExpectUpdate != nil {
 		cur, ok := kv.store[key]
 		expected := opt.ExpectUpdate
-		if !ok || !cur.Version.Equal(expected.Version) || cur.Deleted != (expected.Action == pb.KVDelete) || cur.Value != expected.Value || cur.ExpiresAt != expected.ExpiresAt {
+		if !ok || !cur.Version.Equal(expected.Version) || cur.Deleted != (expected.Action == pb.KVDelete) || cur.sum != sumOf(expected.Value) || cur.ExpiresAt != expected.ExpiresAt || cur.Type != expected.Type {
 			kv.mu.Unlock()
 			return pb.KVUpdate{}, ErrVersionMismatch
 		}
@@ -478,36 +712,44 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 			return pb.KVUpdate{}, ErrVersionMismatch
 		}
 	}
-	nextClock := kv.clock
-	if opt.AfterCounter > nextClock {
-		nextClock = opt.AfterCounter
-	}
-	if nextClock >= MaxVersionCounter {
+	if cur, ok := kv.store[key]; ok && !remove && !opt.Replace && cur.Type != opt.Type && cur.Type != "" && cur.visible(now) {
 		kv.mu.Unlock()
-		return pb.KVUpdate{}, ErrClockExhausted
+		return pb.KVUpdate{}, ErrWrongType
 	}
-	kv.clock = nextClock + 1
-	ver := pb.Version{Counter: kv.clock, Node: kv.node}
+	ver, err := kv.tickLocked(opt.AfterCounter)
+	if err != nil {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, err
+	}
 	e := kvEntry{Value: value, Version: ver, Deleted: remove, ExpiresAt: opt.ExpiresAt}
 	if remove {
 		e.Value = ""
 		e.ExpiresAt = 0
 		e.DeletedAt = now
+	} else if opt.Type != "" {
+		// Based on this very version, which nothing else has: it outranks every
+		// state that exists, and later operations merge with it.
+		e.Type, e.BaseCounter, e.BaseNode = opt.Type, ver.Counter, ver.Node
 	}
-	kv.store[key] = e
+	return kv.commitLocal(key, e), nil
+}
+
+// tickLocked issues the next local version, after floor if that is higher.
+func (kv *KVStore) tickLocked(floor uint64) (pb.Version, error) {
+	next := max(kv.clock, floor)
+	if next >= MaxVersionCounter {
+		return pb.Version{}, ErrClockExhausted
+	}
+	kv.clock = next + 1
+	return pb.Version{Counter: kv.clock, Node: kv.node}, nil
+}
+
+// commitLocal installs a local write and publishes it. It is entered holding
+// kv.mu and releases it.
+func (kv *KVStore) commitLocal(key string, e kvEntry) pb.KVUpdate {
+	e = kv.putLocked(key, e)
 	kv.recordLocked(key, e, true)
-	action := pb.KVSet
-	if remove {
-		action = pb.KVDelete
-	}
-	u := pb.KVUpdate{
-		Action:    action,
-		Key:       key,
-		Value:     e.Value,
-		Version:   ver,
-		ExpiresAt: e.ExpiresAt,
-		DeletedAt: e.DeletedAt,
-	}
+	u := entryUpdate(key, e)
 	kv.queueLocked(KVEvent{Source: KVSourceLocal, Update: u})
 	cb := kv.changed()
 	kv.mu.Unlock()
@@ -515,7 +757,77 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 		cb()
 	}
 	kv.deliver()
-	return u, nil
+	return u
+}
+
+// Increment adds delta to a counter, creating it at zero.
+func (kv *KVStore) Increment(key string, delta int64) (pb.KVUpdate, error) {
+	return kv.operate(key, pb.TypeCounter, func(state string) (string, bool, error) {
+		next, err := pb.IncrementCounter(state, kv.node, delta)
+		return next, true, err
+	})
+}
+
+// AddElement adds an element to a set, creating it empty.
+func (kv *KVStore) AddElement(key, elem string) (pb.KVUpdate, error) {
+	if !pb.ValidElement(elem) {
+		return pb.KVUpdate{}, fmt.Errorf("element is %w", ErrNotRepresentable)
+	}
+	return kv.operate(key, pb.TypeSet, func(state string) (string, bool, error) {
+		next, err := pb.AddToSet(state, kv.node, elem)
+		return next, true, err
+	})
+}
+
+// RemoveElement removes an element from a set. An update with no key means it
+// was not there, and nothing changed.
+func (kv *KVStore) RemoveElement(key, elem string) (pb.KVUpdate, error) {
+	return kv.operate(key, pb.TypeSet, func(state string) (string, bool, error) {
+		return pb.RemoveFromSet(state, elem)
+	})
+}
+
+// operate applies one operation to a typed value. The operation reports whether
+// it changed anything.
+func (kv *KVStore) operate(key, typ string, op func(state string) (string, bool, error)) (pb.KVUpdate, error) {
+	if err := representable(key, "", false); err != nil {
+		return pb.KVUpdate{}, err
+	}
+	kv.mu.Lock()
+	now := kv.now().Unix()
+	cur, ok := kv.store[key]
+	e := kvEntry{Type: typ}
+	state := ""
+	switch {
+	case ok && cur.visible(now) && cur.Type != typ:
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, ErrWrongType
+	case ok && cur.visible(now):
+		e.BaseCounter, e.BaseNode = cur.BaseCounter, cur.BaseNode
+		if state, ok = kv.valueOf(cur); !ok {
+			kv.mu.Unlock()
+			return pb.KVUpdate{}, ErrUnreadable
+		}
+	case ok:
+		// Over a tombstone: based on it, so that replicas which have both seen
+		// the delete start the same new value.
+		base := cur.epoch()
+		e.BaseCounter, e.BaseNode = base.Counter, base.Node
+	}
+	next, changed, err := op(state)
+	if err == nil && changed {
+		err = kv.admitLocked(key, next, now)
+	}
+	if err != nil || !changed {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, err
+	}
+	if e.Version, err = kv.tickLocked(0); err != nil {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, err
+	}
+	e.Value = next
+	return kv.commitLocal(key, e), nil
 }
 
 // MaxVersionCounter is the largest Lamport counter any replica will accept or
@@ -553,8 +865,18 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	if err := representable(u.Key, u.Value, u.Action != pb.KVDelete); err != nil {
 		return false, err
 	}
-	if u.Version.Counter > MaxVersionCounter {
+	if u.Version.Counter > MaxVersionCounter || u.BaseCounter > MaxVersionCounter {
 		return false, ErrImplausibleVersion
+	}
+	if u.Type != "" && u.Action == pb.KVDelete {
+		u.Type, u.BaseCounter, u.BaseNode = "", 0, "" // a tombstone has no type
+	}
+	if u.Type != "" {
+		canonical, err := pb.NormalizeTyped(u.Type, u.Value)
+		if err != nil {
+			return false, err
+		}
+		u.Value, u.ExpiresAt, u.DeletedAt = canonical, 0, 0
 	}
 	kv.mu.Lock()
 	if u.Version.Counter > kv.clock {
@@ -563,27 +885,43 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	// Staleness first: an update that lost the race would not have been stored
 	// whatever its size, so calling it refused reports a divergence that does
 	// not exist. A refusal means "newer than what is here, and still not held".
-	if cur, ok := kv.store[u.Key]; ok && !u.Version.Newer(cur.Version) {
-		kv.mu.Unlock()
-		return false, nil
+	e := kvEntry{
+		Value:       u.Value,
+		Version:     u.Version,
+		Deleted:     u.Action == pb.KVDelete,
+		ExpiresAt:   u.ExpiresAt,
+		DeletedAt:   u.DeletedAt,
+		Type:        u.Type,
+		BaseCounter: u.BaseCounter,
+		BaseNode:    u.BaseNode,
 	}
-	if u.Action != pb.KVDelete {
-		if err := kv.admitLocked(u.Key, u.Value, kv.now().Unix()); err != nil {
+	if cur, ok := kv.store[u.Key]; ok {
+		c := e.order(cur)
+		if c == 0 && e.Type != "" {
+			var err error
+			if e, err = kv.mergeLocked(cur, e); err != nil {
+				kv.mu.Unlock()
+				return false, err
+			}
+			if !e.Version.Equal(cur.Version) || sumOf(e.Value) != cur.sum {
+				c = 1
+			}
+		}
+		if c <= 0 {
+			kv.mu.Unlock()
+			return false, nil
+		}
+	}
+	if !e.Deleted {
+		if err := kv.admitLocked(u.Key, e.Value, kv.now().Unix()); err != nil {
 			kv.mu.Unlock()
 			return false, err
 		}
 	}
-	e := kvEntry{
-		Value:     u.Value,
-		Version:   u.Version,
-		Deleted:   u.Action == pb.KVDelete,
-		ExpiresAt: u.ExpiresAt,
-		DeletedAt: u.DeletedAt,
-	}
 	if e.Deleted && e.DeletedAt == 0 {
 		e.DeletedAt = kv.now().Unix()
 	}
-	kv.store[u.Key] = e
+	e = kv.putLocked(u.Key, e)
 	kv.recordLocked(u.Key, e, false)
 	kv.queueLocked(KVEvent{Source: KVSourceRemote, Update: entryUpdate(u.Key, e)})
 	cb := kv.changed()
@@ -595,6 +933,25 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	return true, nil
 }
 
+// mergeLocked joins two states of one typed value. The result carries the newer
+// of the two versions, so replicas that have merged the same states hold the
+// same entry whichever order they did it in.
+func (kv *KVStore) mergeLocked(cur, in kvEntry) (kvEntry, error) {
+	mine, ok := kv.valueOf(cur)
+	if !ok {
+		return in, ErrUnreadable
+	}
+	merged, err := pb.MergeTyped(in.Type, mine, in.Value)
+	if err != nil {
+		return in, err
+	}
+	in.Value = merged
+	if cur.Version.Newer(in.Version) {
+		in.Version = cur.Version
+	}
+	return in, nil
+}
+
 func (kv *KVStore) Get(key string) (string, bool) {
 	kv.mu.RLock()
 	defer kv.mu.RUnlock()
@@ -602,7 +959,8 @@ func (kv *KVStore) Get(key string) (string, bool) {
 	if !ok || !e.visible(kv.now().Unix()) {
 		return "", false
 	}
-	return e.Value, true
+	view, ok := kv.entryOf(key, e)
+	return view.Value, ok
 }
 
 // GetEntry returns the full entry for a key, which callers need to build a
@@ -614,12 +972,7 @@ func (kv *KVStore) GetEntry(key string) (Entry, bool) {
 	if !ok || !e.visible(kv.now().Unix()) {
 		return Entry{}, false
 	}
-	return Entry{
-		Key:       key,
-		Value:     e.Value,
-		Version:   e.Version,
-		ExpiresAt: e.ExpiresAt,
-	}, true
+	return kv.entryOf(key, e)
 }
 
 // Snapshot returns a copy of the live (non-tombstoned, non-expired) values.
@@ -630,7 +983,9 @@ func (kv *KVStore) Snapshot() map[string]string {
 	out := make(map[string]string, len(kv.store))
 	for k, e := range kv.store {
 		if e.visible(now) {
-			out[k] = e.Value
+			if view, ok := kv.entryOf(k, e); ok {
+				out[k] = view.Value
+			}
 		}
 	}
 	return out
@@ -646,7 +1001,9 @@ func (kv *KVStore) Entries() []Entry {
 		if !e.visible(now) {
 			continue
 		}
-		out = append(out, Entry{Key: k, Value: e.Value, Version: e.Version, ExpiresAt: e.ExpiresAt})
+		if view, ok := kv.entryOf(k, e); ok {
+			out = append(out, view)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
@@ -659,7 +1016,9 @@ func (kv *KVStore) Updates() []pb.KVUpdate {
 	defer kv.mu.RUnlock()
 	out := make([]pb.KVUpdate, 0, len(kv.store))
 	for k, e := range kv.store {
-		out = append(out, entryUpdate(k, e))
+		if u, ok := kv.updateOf(k, e); ok {
+			out = append(out, u)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
@@ -673,7 +1032,9 @@ func (kv *KVStore) UpdatesFor(keys []string) []pb.KVUpdate {
 	out := make([]pb.KVUpdate, 0, len(keys))
 	for _, k := range keys {
 		if e, ok := kv.store[k]; ok {
-			out = append(out, entryUpdate(k, e))
+			if u, ok := kv.updateOf(k, e); ok {
+				out = append(out, u)
+			}
 		}
 	}
 	return out
@@ -691,10 +1052,17 @@ func entryUpdate(key string, e kvEntry) pb.KVUpdate {
 		Version:   e.Version,
 		ExpiresAt: e.ExpiresAt,
 		DeletedAt: e.DeletedAt,
+
+		Type:        e.Type,
+		BaseCounter: e.BaseCounter,
+		BaseNode:    e.BaseNode,
 	}
 }
 
-// Digest advertises what this node holds for up to limit keys starting after
+// Digest is the exchange for peers older than the tree (tree.go), which are
+// also the peers that cannot hold a typed value, so typed keys are left out.
+//
+// It advertises what this node holds for up to limit keys starting after
 // the cursor, and returns the key range (lo, hi) the digest covers — lo and hi
 // both exclusive. An empty hi means the digest reaches the end of the keyspace,
 // and the caller should restart its cursor.
@@ -707,8 +1075,8 @@ func (kv *KVStore) Digest(after string, limit int) pb.Digest {
 	kv.mu.RLock()
 	defer kv.mu.RUnlock()
 	keys := make([]string, 0, len(kv.store))
-	for k := range kv.store {
-		if k > after || after == "" {
+	for k, e := range kv.store {
+		if (k > after || after == "") && e.Type == "" {
 			keys = append(keys, k)
 		}
 	}
@@ -749,12 +1117,17 @@ func (kv *KVStore) Reconcile(d pb.Digest, maxPush, maxPull int) (push []pb.KVUpd
 	for _, adv := range d.Entries {
 		seen[adv.Key] = struct{}{}
 		local, ok := kv.store[adv.Key]
-		switch {
-		case !ok:
+		if !ok {
 			pull = append(pull, adv.Key)
-		case local.Version.Newer(adv.Version):
-			push = append(push, entryUpdate(adv.Key, local))
-		case adv.Version.Newer(local.Version):
+			continue
+		}
+		give, take := local.compare(adv)
+		if give && local.Type == "" {
+			if u, ok := kv.updateOf(adv.Key, local); ok {
+				push = append(push, u)
+			}
+		}
+		if take {
 			pull = append(pull, adv.Key)
 		}
 	}
@@ -762,8 +1135,10 @@ func (kv *KVStore) Reconcile(d pb.Digest, maxPush, maxPull int) (push []pb.KVUpd
 		if _, ok := seen[k]; ok {
 			continue
 		}
-		if inDigestRange(k, d.Lo, d.Hi) {
-			push = append(push, entryUpdate(k, e))
+		if e.Type == "" && inDigestRange(k, d.Lo, d.Hi) {
+			if u, ok := kv.updateOf(k, e); ok {
+				push = append(push, u)
+			}
 		}
 	}
 	sort.Slice(push, func(i, j int) bool { return push[i].Key < push[j].Key })
@@ -818,14 +1193,7 @@ func (kv *KVStore) FingerprintVersion(buckets, version int) pb.FingerprintReply 
 		idx := bucketOf(k, buckets)
 
 		h := sha256.New()
-		h.Write([]byte(k))
-		h.Write([]byte{0})
-		fmt.Fprintf(h, "%d/%s/%t", e.Version.Counter, e.Version.Node, e.Deleted)
-		h.Write([]byte{0})
-		h.Write([]byte(e.valueHash()))
-		if version == 2 {
-			fmt.Fprintf(h, "\x00%d", e.ExpiresAt)
-		}
+		e.hashInto(h, k, version)
 		var sum [sha256.Size]byte
 		copy(sum[:], h.Sum(nil))
 
@@ -879,14 +1247,16 @@ func (kv *KVStore) BucketEntries(buckets int, want []int) []pb.KeyVersion {
 		if !wanted[bucketOf(k, buckets)] {
 			continue
 		}
-		out = append(out, pb.KeyVersion{
-			Key: k, Version: e.Version, Deleted: e.Deleted, ValueHash: e.valueHash(), ExpiresAt: e.ExpiresAt,
-		})
+		out = append(out, e.keyVersion(k))
 	}
 	kv.mu.RUnlock()
 
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	sortKeyVersions(out)
 	return out
+}
+
+func sortKeyVersions(v []pb.KeyVersion) {
+	sort.Slice(v, func(i, j int) bool { return v[i].Key < v[j].Key })
 }
 
 // History returns the recorded versions of a key, oldest first.
@@ -896,6 +1266,9 @@ func (kv *KVStore) History(key string) []HistoryEntry {
 	h := kv.history[key]
 	out := make([]HistoryEntry, len(h))
 	copy(out, h)
+	for i := range out {
+		out[i].Value = pb.RenderTyped(out[i].Type, out[i].Value)
+	}
 	return out
 }
 
@@ -917,7 +1290,7 @@ func (kv *KVStore) SweepExpired() int {
 		e.Deleted = true
 		e.Value = ""
 		e.DeletedAt = now
-		kv.store[k] = e
+		e = kv.putLocked(k, e)
 		n++
 		kv.queueLocked(KVEvent{Source: KVSourceExpiry, Update: entryUpdate(k, e)})
 	}
@@ -948,8 +1321,7 @@ func (kv *KVStore) GCTombstones(olderThan time.Duration) int {
 	n := 0
 	for k, e := range kv.store {
 		if e.Deleted && e.DeletedAt != 0 && e.DeletedAt < cutoff {
-			delete(kv.store, k)
-			delete(kv.history, k)
+			kv.dropLocked(k)
 			n++
 		}
 	}
@@ -995,7 +1367,7 @@ func (kv *KVStore) ValueBytes() int {
 	n := 0
 	for _, e := range kv.store {
 		if e.visible(now) {
-			n += len(e.Value)
+			n += e.size()
 		}
 	}
 	return n

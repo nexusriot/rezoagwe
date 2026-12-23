@@ -38,7 +38,8 @@ rather than a window onto someone else's node.
 * **Bootstrap** — run the rendezvous service here, so this machine is the meeting
   point a LAN cluster forms around. It never sees KV data or chat.
 * **Settings** — nickname, port, advertised host, bootstrap seeds, cluster name,
-  pre-shared key, tombstone GC age, and what starts on launch.
+  pre-shared key, tombstone GC age, storage limits, what starts on launch, and
+  whether closing the window keeps the node running in the tray.
 
 The window splits in two when it is wide enough, with the pairing chosen so the
 second pane answers what the first raises: peers next to the graph, chat next to
@@ -127,8 +128,10 @@ electron/
 ├── src/
 │   ├── main.js            window, menu, IPC, --selftest and --screenshot
 │   ├── preload.js         the whole renderer-visible API, one explicit bridge
+│   ├── tray.js            the tray icon and close-to-tray
 │   ├── proto/
 │   │   ├── wire.js        message bodies, field-for-field with the Go structs
+│   │   ├── typed.js       counters and sets: parse, merge, render
 │   │   └── codec.js       framing, HMAC authentication, replay guard
 │   ├── net/
 │   │   ├── udp.js         datagrams + streams on one socket
@@ -136,7 +139,8 @@ electron/
 │   │   ├── framing.js     length-prefixed stream frames
 │   │   └── addr.js        address parsing, validation, normalisation
 │   └── core/
-│       ├── kvstore.js         versioned store: LWW, CAS, TTL, digests, GC
+│       ├── kvstore.js         versioned store: LWW, typed merge, CAS, TTL, digests, GC
+│       ├── keytree.js         the tree two stores are compared with
 │       ├── node-engine.js     membership, replication, chat, anti-entropy
 │       ├── bootstrap-server.js the rendezvous role
 │       ├── topology.js        the cluster graph, derived from gossiped peer lists
@@ -172,6 +176,8 @@ duplicated deliberately and pinned by tests:
   Go store's tests assert — including the store **fingerprint** (wire kinds 11
   and 12), whose XOR-over-buckets fold has to produce byte-identical digests to
   the Go one or a consistency check reports two converged replicas as divergent.
+* `vectors.test.js` runs `testdata/vectors.json`, the cases all three
+  implementations share.
 * `cluster.test.js` runs a whole cluster in one process over an in-memory network
   with configurable loss and partitions: convergence under 30 % packet loss, a
   dropped write repaired by a digest exchange, a delete that is not resurrected,
@@ -213,12 +219,12 @@ which has no desktop at all.
   inline scripts, no inline styles, no `innerHTML`. Values here come off the
   network — a key, a nickname, a chat line is whatever a peer sent — so they are
   only ever assigned as text.
-* There is no tray icon, so on Linux and Windows closing the window quits the
-  app and stops the node. That is deliberate rather than hidden: quitting first
-  announces a `Goodbye`, so peers drop this node at once instead of waiting out
-  the eviction timeout. On macOS the app follows the platform convention and
-  stays alive with its window closed. A tray icon and a close-to-tray setting
-  are item 6 in [the roadmap](../ROADMAP.md).
+* On Linux and Windows closing the window quits the app and stops the node,
+  unless *Keep running in the system tray* is on. Quitting first announces a `Goodbye`,
+  so peers drop this node at once instead of waiting out the eviction timeout. On
+  macOS the app follows the platform convention and stays alive with its window
+  closed. The tray icon needs a desktop that shows one; GNOME needs an extension.
+  If the icon is refused, closing the window keeps its usual meaning.
 * Settings are kept in the Electron user-data directory
   (`~/.config/rezoagwe-desktop/settings.json` on Linux), next to the node's own
   state file. Changing the port, cluster or key restarts whichever role is

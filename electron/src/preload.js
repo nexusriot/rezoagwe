@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('rezoagwe', {
     snapshot: () => invoke('app:snapshot'),
     settings: () => invoke('app:settings'),
     previewCluster: (cluster) => invoke('app:previewCluster', cluster),
+    previewLimits: (partial) => invoke('app:previewLimits', partial),
     applySettings: (partial) => invoke('app:applySettings', partial),
   },
   node: {
@@ -33,6 +34,7 @@ contextBridge.exposeInMainWorld('rezoagwe', {
     get: (key) => invoke('kv:get', key),
     set: (req) => invoke('kv:set', req),
     remove: (req) => invoke('kv:delete', req),
+    operate: (req) => invoke('kv:operate', req),
   },
   peer: {
     sync: (addr) => invoke('peer:sync', addr),

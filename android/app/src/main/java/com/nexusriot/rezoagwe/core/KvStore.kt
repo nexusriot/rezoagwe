@@ -7,6 +7,11 @@ import com.nexusriot.rezoagwe.proto.KVAction
 import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.KeyVersion
 import com.nexusriot.rezoagwe.proto.MAX_REPLICABLE_VALUE_BYTES
+import com.nexusriot.rezoagwe.proto.TREE_DEPTH
+import com.nexusriot.rezoagwe.proto.TREE_LEAF_KEYS
+import com.nexusriot.rezoagwe.proto.TreeLeaf
+import com.nexusriot.rezoagwe.proto.TreeNode
+import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.Version
 import com.nexusriot.rezoagwe.proto.escapedLen
 import java.security.MessageDigest
@@ -25,6 +30,10 @@ data class KvEntry(
     val deleted: Boolean = false,
     @SerialName("expires_at") val expiresAt: Long = 0,
     @SerialName("deleted_at") val deletedAt: Long = 0,
+    /** Set for a counter or a set, whose value is then its replicated state; see [Typed]. */
+    val type: String = "",
+    @SerialName("base_counter") val baseCounter: Long = 0,
+    @SerialName("base_node") val baseNode: String = "",
 ) {
     fun expired(nowSec: Long): Boolean = expiresAt != 0L && nowSec >= expiresAt
     fun visible(nowSec: Long): Boolean = !deleted && !expired(nowSec)
@@ -41,8 +50,46 @@ data class KvEntry(
      */
     fun valueHash(): String {
         if (deleted || value.isEmpty()) return ""
-        return MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        return MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).hex()
+    }
+
+    /** What entries are first ordered by: the version it was created over for a typed value. */
+    fun epoch(): Version = if (type.isEmpty()) version else Version(baseCounter, baseNode)
+
+    /**
+     * Compares two entries for one key: positive when this supersedes [o],
+     * negative when [o] supersedes this, zero when neither does — the same
+     * ordinary write, or two states of one typed value that have to be merged.
+     *
+     * Epoch first, then type, then the merge: a lexicographic product of two
+     * total orders and a join, so the result does not depend on the order in
+     * which replicas learn of the entries.
+     */
+    fun order(o: KvEntry): Int = when {
+        epoch().newerThan(o.epoch()) -> 1
+        o.epoch().newerThan(epoch()) -> -1
+        else -> Typed.rank(type) - Typed.rank(o.type)
+    }
+
+    /** What a reader sees: the value, a counter's total, or a set's elements. */
+    fun view(): String = Typed.render(type, value)
+
+    fun keyVersion(key: String) = KeyVersion(
+        key = key, version = version, deleted = deleted, valueHash = valueHash(), expiresAt = expiresAt,
+        type = type, baseCounter = baseCounter, baseNode = baseNode,
+    )
+
+    /**
+     * The hash of everything two replicas must agree on for a key. Digest
+     * version 2 adds the expiry; a typed value adds its type and base to either.
+     */
+    fun hash(key: String, digestVersion: Int): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(key.toByteArray())
+        digest.update("\u0000${version.counter}/${version.node}/$deleted\u0000${valueHash()}".toByteArray())
+        if (digestVersion == 2) digest.update("\u0000$expiresAt".toByteArray())
+        if (type.isNotEmpty()) digest.update("\u0000$type\u0000$baseCounter/$baseNode".toByteArray())
+        return digest.digest()
     }
 }
 
@@ -52,6 +99,8 @@ data class Entry(
     val value: String,
     val version: Version,
     val expiresAt: Long,
+    /** Empty for an ordinary value, or [Typed.COUNTER] or [Typed.SET]; [value] is then what a reader sees. */
+    val type: String = "",
 )
 
 /** One observed version of a key. [local] separates a write made here from one merged in from a peer. */
@@ -73,6 +122,10 @@ data class HistoryEntry(
 data class WriteOptions(
     val expiresAt: Long = 0,
     val expect: Version? = null,
+    /** Makes the value a typed state, installed whole: it replaces what is there instead of merging. */
+    val type: String = "",
+    /** Permits a write over a live value of another type. */
+    val replace: Boolean = false,
 )
 
 /** What reconciliation decided after comparing a peer's digest with local state. */
@@ -112,6 +165,16 @@ enum class Refusal {
     TOO_MANY_KEYS,
     VERSION_MISMATCH,
     IMPLAUSIBLE_VERSION,
+    CLOCK_EXHAUSTED,
+
+    /**
+     * An operation on a live key that holds another type. A plain write over a
+     * counter or a set is refused too: it would discard what every other
+     * replica has added. Deleting the key first says that is meant.
+     */
+    WRONG_TYPE,
+    BAD_TYPED_STATE,
+    COUNT_OVERFLOW,
     ;
 
     /** What to tell someone looking at the screen. */
@@ -125,6 +188,10 @@ enum class Refusal {
         TOO_MANY_KEYS -> "the store is at its configured key limit"
         VERSION_MISMATCH -> "the key no longer holds the expected version"
         IMPLAUSIBLE_VERSION -> "its version counter is beyond what the protocol carries"
+        CLOCK_EXHAUSTED -> "the version counter is exhausted"
+        WRONG_TYPE -> "it holds a value of another type; delete it first"
+        BAD_TYPED_STATE -> "not a valid state for its type"
+        COUNT_OVERFLOW -> "the counter is at the largest value the protocol can carry"
     }
 }
 
@@ -190,6 +257,29 @@ class KvStore(
     private val history = HashMap<String, MutableList<HistoryEntry>>()
     private var onChange: (() -> Unit)? = null
     private var limits = Limits()
+
+    /** Built the first time a peer asks for it, and kept up to date from then on. */
+    private var keyTree: KeyTree? = null
+
+    /** Every change to the map goes through put or drop, so the tree cannot miss one. */
+    private fun put(key: String, e: KvEntry) {
+        store[key] = e
+        keyTree?.put(key, treeHash(key, e))
+    }
+
+    private fun drop(key: String) {
+        store.remove(key)
+        history.remove(key)
+        keyTree?.drop(key)
+    }
+
+    private fun treeHash(key: String, e: KvEntry) = e.hash(key, 2).copyOf(TREE_HASH_BYTES)
+
+    /** Callers hold the lock. */
+    private fun tree(): KeyTree = keyTree ?: KeyTree().also { t ->
+        for ((k, e) in store) t.put(k, treeHash(k, e))
+        keyTree = t
+    }
 
     fun setOnChange(f: () -> Unit) = synchronized(lock) { onChange = f }
 
@@ -262,15 +352,7 @@ class KvStore(
         return synchronized(lock) {
             store.entries
                 .filter { wanted.contains(bucketOf(it.key, n)) }
-                .map {
-                    KeyVersion(
-                        key = it.key,
-                        version = it.value.version,
-                        deleted = it.value.deleted,
-                        valueHash = it.value.valueHash(),
-                        expiresAt = it.value.expiresAt,
-                    )
-                }
+                .map { it.value.keyVersion(it.key) }
         }.sortedWith { a, b -> compareWireStrings(a.key, b.key) }
     }
 
@@ -278,6 +360,7 @@ class KvStore(
         clock = savedClock
         store.clear()
         store.putAll(entries)
+        keyTree = null
     }
 
     fun snapshotState(): Pair<Long, Map<String, KvEntry>> = synchronized(lock) {
@@ -286,7 +369,7 @@ class KvStore(
 
     private fun record(key: String, entry: KvEntry, local: Boolean) {
         val list = history.getOrPut(key) { mutableListOf() }
-        list.add(HistoryEntry(entry.version, entry.value, entry.deleted, local, nowSec()))
+        list.add(HistoryEntry(entry.version, entry.view(), entry.deleted, local, nowSec()))
         while (list.size > HISTORY_PER_KEY) list.removeAt(0)
     }
 
@@ -306,7 +389,15 @@ class KvStore(
             // — and a key that cannot survive the wire tombstones a different
             // key on every other replica.
             if (!representable(key)) return null
-            if (!remove && !admits(key, value, now)) return null
+            val state = if (remove || opt.type.isEmpty()) value else {
+                if (opt.expiresAt != 0L) return null // a counter or a set cannot expire
+                try {
+                    Typed.normalize(opt.type, value)
+                } catch (_: Typed.BadState) {
+                    return null
+                }
+            }
+            if (!remove && (!admits(key, state, now) || (!opt.replace && holdsOtherType(key, opt.type, now)))) return null
             val expect = opt.expect
             if (expect != null) {
                 val current = store[key]
@@ -322,22 +413,76 @@ class KvStore(
             val version = Version(clock, nodeId)
             val entry = if (remove) {
                 KvEntry(value = "", version = version, deleted = true, deletedAt = now)
+            } else if (opt.type.isEmpty()) {
+                KvEntry(value = state, version = version, expiresAt = opt.expiresAt)
             } else {
-                KvEntry(value = value, version = version, expiresAt = opt.expiresAt)
+                // Based on this very version, which nothing else has: it outranks
+                // every state that exists, and later operations merge with it.
+                KvEntry(value = state, version = version, type = opt.type, baseCounter = clock, baseNode = nodeId)
             }
-            store[key] = entry
+            put(key, entry)
             record(key, entry, local = true)
-            update = KVUpdate(
-                action = if (remove) KVAction.DELETE else KVAction.SET,
-                key = key,
-                value = entry.value,
-                version = version,
-                expiresAt = entry.expiresAt,
-                deletedAt = entry.deletedAt,
-            )
+            update = entryUpdate(key, entry)
         }
         onChange?.invoke()
         return update
+    }
+
+    /** Whether a live key holds a counter or a set that a write of this type would discard. Callers hold the lock. */
+    private fun holdsOtherType(key: String, type: String, now: Long): Boolean {
+        val e = store[key] ?: return false
+        return e.type.isNotEmpty() && e.type != type && e.visible(now)
+    }
+
+    fun wrongType(key: String): Boolean = synchronized(lock) { holdsOtherType(key, "", nowSec()) }
+
+    /** The outcome of an operation on a typed value. Both null means it had nothing to change. */
+    data class Operation(val update: KVUpdate? = null, val refusal: Refusal? = null)
+
+    /** Adds [delta] to a counter, creating it at zero. */
+    fun increment(key: String, delta: Long): Operation =
+        operate(key, Typed.COUNTER) { Typed.increment(it, nodeId, delta) }
+
+    /** Adds an element to a set, creating it empty. */
+    fun addElement(key: String, element: String): Operation =
+        if (!representable(element)) Operation(refusal = Refusal.NOT_REPRESENTABLE)
+        else operate(key, Typed.SET) { Typed.add(it, nodeId, element) }
+
+    /** Removes an element from a set. */
+    fun removeElement(key: String, element: String): Operation =
+        operate(key, Typed.SET) { Typed.remove(it, element) }
+
+    private fun operate(key: String, type: String, op: (String) -> String?): Operation {
+        val update: KVUpdate
+        synchronized(lock) {
+            if (!representable(key)) return Operation(refusal = Refusal.NOT_REPRESENTABLE)
+            val now = nowSec()
+            val current = store[key]
+            val live = current != null && current.visible(now)
+            if (live && current!!.type != type) return Operation(refusal = Refusal.WRONG_TYPE)
+            val next = try {
+                op(if (live) current!!.value else "")
+            } catch (_: Typed.BadState) {
+                return Operation(refusal = Refusal.BAD_TYPED_STATE)
+            } catch (_: Typed.Overflow) {
+                return Operation(refusal = Refusal.COUNT_OVERFLOW)
+            } ?: return Operation()
+            admitLocked(key, next, now)?.let { return Operation(refusal = it) }
+            if (clock >= MAX_VERSION_COUNTER) return Operation(refusal = Refusal.CLOCK_EXHAUSTED)
+            clock++
+            // Over a tombstone: based on it, so that replicas which have both
+            // seen the delete start the same new value.
+            val base = current?.epoch() ?: Version()
+            val entry = KvEntry(
+                value = next, version = Version(clock, nodeId),
+                type = type, baseCounter = base.counter, baseNode = base.node,
+            )
+            put(key, entry)
+            record(key, entry, local = true)
+            update = entryUpdate(key, entry)
+        }
+        onChange?.invoke()
+        return Operation(update)
     }
 
     /**
@@ -367,8 +512,23 @@ class KvStore(
      */
     fun applyWithReason(u: KVUpdate): ApplyOutcome {
         // Checked before the clock moves: a refused update must not advance it.
-        if (u.version.counter < 0 || u.version.counter > MAX_VERSION_COUNTER) {
+        if (u.version.counter !in 0..MAX_VERSION_COUNTER || u.baseCounter !in 0..MAX_VERSION_COUNTER) {
             return ApplyOutcome(false, Refusal.IMPLAUSIBLE_VERSION)
+        }
+        var entry = KvEntry(
+            value = u.value,
+            version = u.version,
+            deleted = u.deleted,
+            expiresAt = u.expiresAt,
+            deletedAt = if (u.deleted && u.deletedAt == 0L) nowSec() else u.deletedAt,
+        )
+        if (u.type.isNotEmpty() && !u.deleted) { // a tombstone has no type
+            val state = try {
+                Typed.normalize(u.type, u.value)
+            } catch (_: Typed.BadState) {
+                return ApplyOutcome(false, Refusal.BAD_TYPED_STATE)
+            }
+            entry = KvEntry(state, u.version, type = u.type, baseCounter = u.baseCounter, baseNode = u.baseNode)
         }
         synchronized(lock) {
             if (u.version.counter > clock) clock = u.version.counter
@@ -376,19 +536,27 @@ class KvStore(
             // stored whatever its size, so calling it refused reports a
             // divergence that does not exist.
             val current = store[u.key]
-            if (current != null && !u.version.newerThan(current.version)) return ApplyOutcome(false)
+            if (current != null) {
+                val order = entry.order(current)
+                if (order < 0 || (order == 0 && entry.type.isEmpty())) return ApplyOutcome(false)
+                if (order == 0) {
+                    // Two states of one value: join them, under the newer of the versions.
+                    entry = entry.copy(
+                        value = try {
+                            Typed.merge(entry.type, current.value, entry.value)
+                        } catch (_: Typed.BadState) {
+                            return ApplyOutcome(false, Refusal.BAD_TYPED_STATE)
+                        },
+                        version = if (current.version.newerThan(entry.version)) current.version else entry.version,
+                    )
+                    if (entry == current) return ApplyOutcome(false)
+                }
+            }
             if (!u.deleted) {
-                val refusal = admitLocked(u.key, u.value, nowSec())
+                val refusal = admitLocked(u.key, entry.value, nowSec())
                 if (refusal != null) return ApplyOutcome(false, refusal)
             }
-            val entry = KvEntry(
-                value = u.value,
-                version = u.version,
-                deleted = u.deleted,
-                expiresAt = u.expiresAt,
-                deletedAt = if (u.deleted && u.deletedAt == 0L) nowSec() else u.deletedAt,
-            )
-            store[u.key] = entry
+            put(u.key, entry)
             record(u.key, entry, local = false)
         }
         onChange?.invoke()
@@ -400,13 +568,13 @@ class KvStore(
     fun entry(key: String): Entry? = synchronized(lock) {
         val e = store[key] ?: return null
         if (!e.visible(nowSec())) return null
-        Entry(key, e.value, e.version, e.expiresAt)
+        Entry(key, e.view(), e.version, e.expiresAt, e.type)
     }
 
     fun entries(): List<Entry> = synchronized(lock) {
         val now = nowSec()
         store.filter { it.value.visible(now) }
-            .map { (k, e) -> Entry(k, e.value, e.version, e.expiresAt) }
+            .map { (k, e) -> Entry(k, e.view(), e.version, e.expiresAt, e.type) }
             .sortedWith { a, b -> compareWireStrings(a.key, b.key) }
     }
 
@@ -483,14 +651,7 @@ class KvStore(
 
             val idx = bucketOf(k, n)
 
-            val digest = MessageDigest.getInstance("SHA-256")
-            digest.update(k.toByteArray())
-            digest.update(byteArrayOf(0))
-            digest.update("${e.version.counter}/${e.version.node}/${e.deleted}".toByteArray())
-            digest.update(byteArrayOf(0))
-            digest.update(e.valueHash().toByteArray())
-            if (digestVersion == 2) digest.update("\u0000${e.expiresAt}".toByteArray())
-            val sum = digest.digest()
+            val sum = e.hash(k, digestVersion)
 
             val fold = folds[idx]
             for (i in fold.indices) fold[i] = (fold[i].toInt() xor sum[i].toInt()).toByte()
@@ -500,12 +661,17 @@ class KvStore(
             keys = keys,
             tombstones = tombstones,
             clock = clock,
-            buckets = folds.map { f -> f.joinToString("") { "%02x".format(it) } },
+            buckets = folds.map { it.hex() },
         )
     }
 
+    /**
+     * The exchange for peers older than the tree, which are also the peers that
+     * cannot hold a typed value, so typed keys are left out of it.
+     */
     fun digest(after: String, limit: Int): Digest = synchronized(lock) {
-        val keys = store.keys.filter { after.isEmpty() || compareWireStrings(it, after) > 0 }.sortedWith(::compareWireStrings)
+        val keys = store.filter { it.value.type.isEmpty() }.keys
+            .filter { after.isEmpty() || compareWireStrings(it, after) > 0 }.sortedWith(::compareWireStrings)
         val batch = if (keys.size > limit) keys.take(limit) else keys
         // hi is exclusive and must be the last key's exact successor, so the next
         // batch starts where this one stopped. The Go side appends the same NUL.
@@ -533,21 +699,91 @@ class KvStore(
         for (adv in d.entries) {
             advertised.add(adv.key)
             val local = store[adv.key]
-            when {
-                local == null -> pull.add(adv.key)
-                local.version.newerThan(adv.version) -> push.add(entryUpdate(adv.key, local))
-                adv.version.newerThan(local.version) -> pull.add(adv.key)
-            }
+            val (give, take) = if (local == null) false to true else compare(local, adv)
+            if (give && local!!.type.isEmpty()) push.add(entryUpdate(adv.key, local))
+            if (take) pull.add(adv.key)
         }
         for ((k, e) in store) {
             if (k in advertised) continue
-            if (inDigestRange(k, d.lo, d.hi)) push.add(entryUpdate(k, e))
+            if (e.type.isEmpty() && inDigestRange(k, d.lo, d.hi)) push.add(entryUpdate(k, e))
         }
         Reconciliation(
             push = push.sortedWith { a, b -> compareWireStrings(a.key, b.key) }.take(maxPush),
             pull = pull.sortedWith(::compareWireStrings).take(maxPull),
         )
     }
+
+    /** What a repair has to do about one advertised entry: send ours, ask for theirs. */
+    private fun compare(local: KvEntry, adv: KeyVersion): Pair<Boolean, Boolean> {
+        val order = local.order(
+            KvEntry(version = adv.version, type = adv.type, baseCounter = adv.baseCounter, baseNode = adv.baseNode),
+        )
+        if (order != 0) return (order > 0) to (order < 0)
+        // Two states of one typed value: each side may hold what the other lacks.
+        val differ = local.type.isNotEmpty() && (local.version != adv.version || local.valueHash() != adv.valueHash)
+        return differ to differ
+    }
+
+    /** Summarises the keys under a hex prefix of their hash; null for no such prefix. */
+    fun treeNode(prefix: String): TreeNode? = synchronized(lock) { tree().node(prefix) }
+
+    /**
+     * Answers a peer's tree nodes: for each that differs from this store's, the
+     * nodes beneath it, or the entries themselves once there are few enough or
+     * nothing is beneath it. Both budgets bound the answer; the caller shuffles
+     * what it asks about, so what falls past them is reached on a later round.
+     */
+    fun compareTree(nodes: List<TreeNode>, maxNodes: Int, maxEntries: Int): Pair<List<TreeNode>, List<TreeLeaf>> =
+        synchronized(lock) {
+            val tree = tree()
+            val below = ArrayList<TreeNode>()
+            val leaves = ArrayList<TreeLeaf>()
+            var listed = 0
+            for (theirs in nodes) {
+                val ours = tree.node(theirs.prefix) ?: continue
+                if (ours.hash == theirs.hash) continue
+                val few = theirs.keys >= 0 && ours.keys.toLong() + theirs.keys <= TREE_LEAF_KEYS
+                if (theirs.prefix.length == TREE_DEPTH || few) {
+                    if (listed > 0 && listed + ours.keys > maxEntries) continue
+                    val entries = tree.keysUnder(theirs.prefix).sortedWith(::compareWireStrings)
+                        .map { store.getValue(it).keyVersion(it) }
+                    leaves.add(TreeLeaf(theirs.prefix, entries))
+                    listed += entries.size + 1
+                } else if (below.size + 16 <= maxNodes) {
+                    for (d in "0123456789abcdef") tree.node(theirs.prefix + d)?.let { below.add(it) }
+                }
+            }
+            below to leaves
+        }
+
+    /** Compares everything a peer holds under a prefix with what is here. */
+    fun reconcileLeaf(leaf: TreeLeaf): Reconciliation = synchronized(lock) {
+        val push = mutableListOf<KVUpdate>()
+        val pull = mutableListOf<String>()
+        val seen = HashSet<String>(leaf.entries.size)
+        for (adv in leaf.entries) {
+            seen.add(adv.key)
+            val local = store[adv.key]
+            val (give, take) = if (local == null) false to true else compare(local, adv)
+            if (give) push.add(entryUpdate(adv.key, local!!))
+            if (take) pull.add(adv.key)
+        }
+        for (k in tree().keysUnder(leaf.prefix)) if (k !in seen) push.add(entryUpdate(k, store.getValue(k)))
+        Reconciliation(push, pull)
+    }
+
+    /** What this store already holds that the given limits would refuse today. Such entries stay. */
+    fun exceeding(l: Limits): Exceeding = synchronized(lock) {
+        val live = store.filter { it.value.visible(nowSec()) }
+        val oversized = if (l.maxValueBytes <= 0) emptyList() else {
+            live.map { (k, e) -> k to e.value.toByteArray().size }.filter { it.second > l.maxValueBytes }
+                .sortedWith { a, b -> if (a.second != b.second) b.second.compareTo(a.second) else compareWireStrings(a.first, b.first) }
+        }
+        Exceeding(live.size, oversized)
+    }
+
+    /** [oversized] is (key, bytes), largest first. */
+    data class Exceeding(val liveKeys: Int, val oversized: List<Pair<String, Int>>)
 
     /**
      * Turns entries whose TTL has passed into tombstones, keeping each entry's
@@ -564,7 +800,7 @@ class KvStore(
             val now = nowSec()
             for ((k, e) in store.entries.toList()) {
                 if (e.deleted || !e.expired(now)) continue
-                store[k] = e.copy(value = "", deleted = true, deletedAt = now)
+                put(k, e.copy(value = "", deleted = true, deletedAt = now))
                 swept++
             }
         }
@@ -586,8 +822,7 @@ class KvStore(
             val cutoff = nowSec() - olderThanSec
             for ((k, e) in store.entries.toList()) {
                 if (e.deleted && e.deletedAt != 0L && e.deletedAt < cutoff) {
-                    store.remove(k)
-                    history.remove(k)
+                    drop(k)
                     removed++
                 }
             }
@@ -603,6 +838,9 @@ class KvStore(
         version = e.version,
         expiresAt = e.expiresAt,
         deletedAt = e.deletedAt,
+        type = e.type,
+        baseCounter = e.baseCounter,
+        baseNode = e.baseNode,
     )
 
     companion object {

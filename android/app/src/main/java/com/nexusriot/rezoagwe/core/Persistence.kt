@@ -43,6 +43,9 @@ class Persister(private val file: File, mode: String = "snapshot") {
         private set
     private var blocked = false
 
+    /** Whether the last save failed in a way that trying again may fix. */
+    val retryable: Boolean get() = synchronized(lock) { !blocked && health.pending && health.error.isNotEmpty() }
+
     /** Successful writes, so a test can see whether changes were coalesced. */
     @Volatile internal var saves = 0L
         private set

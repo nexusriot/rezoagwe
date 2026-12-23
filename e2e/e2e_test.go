@@ -38,6 +38,8 @@ const (
 	preJoinKey  = "pre-join/secret-of-the-mountain"
 	preJoinVal  = "written before dave arrived"
 	preJoinChat = "this was said before dave arrived"
+	// A counter, so the joiner's snapshot has a typed value in it.
+	preJoinCounter = "pre-join/visits"
 	// Said by the node that restarts, before it restarts, so there is a
 	// sequence for the second process to continue from.
 	restartChatBefore = "frank said this before going down"
@@ -91,6 +93,9 @@ func seed() error {
 	if err := post("PUT", a.url+"/kv/"+bigKey, bigBody()); err != nil {
 		return fmt.Errorf("seeding %s: %w", bigKey, err)
 	}
+	if err := post("POST", a.url+"/counter/"+preJoinCounter+"?by=3", ""); err != nil {
+		return fmt.Errorf("seeding %s: %w", preJoinCounter, err)
+	}
 	if err := post("POST", a.url+"/chat", preJoinChat); err != nil {
 		return fmt.Errorf("seeding the chat log: %w", err)
 	}
@@ -124,7 +129,7 @@ func post(method, url, body string) error {
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusNoContent {
+	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("%s %s = %s", method, url, resp.Status)
 	}
 	return nil

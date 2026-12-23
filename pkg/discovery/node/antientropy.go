@@ -31,6 +31,16 @@ func (n *Node) antiEntropyRound(target string) {
 	if target == "" {
 		return
 	}
+	n.limitsMu.Lock()
+	tree := n.peerTrees[target]
+	n.limitsMu.Unlock()
+	if tree {
+		root, _ := n.Model.Store.TreeNode("")
+		n.Metrics.AERounds.Add(1)
+		n.send(target, pb.KindTree, pb.TreeDigest{From: n.cfg.AdvertiseAddr, Nodes: []pb.TreeNode{root}})
+		return
+	}
+	// A peer that has not said it understands the tree gets the flat digest.
 	n.aeMu.Lock()
 	if n.aeCursors == nil {
 		n.aeCursors = make(map[string]string)
@@ -56,6 +66,7 @@ func (n *Node) forgetPeerCursor(addr string) {
 	delete(n.aeCursors, addr)
 	n.limitsMu.Lock()
 	delete(n.peerLimits, addr)
+	delete(n.peerTrees, addr)
 	n.limitsMu.Unlock()
 	n.aeMu.Unlock()
 }
@@ -69,19 +80,55 @@ func (n *Node) handleDigest(body []byte) {
 	}
 	n.Model.TouchPeer(d.From)
 	push, pull := n.Model.Store.Reconcile(d, n.cfg.MaxPush, n.cfg.MaxPull)
+	n.exchange(d.From, push, pull)
+}
 
+// exchange sends a peer what it lacks and asks for what this node does.
+func (n *Node) exchange(peer string, push []pb.KVUpdate, pull []string) {
 	if len(push) > 0 {
 		n.Metrics.AEPushed.Add(uint64(len(push)))
 		n.logActivity("anti-entropy: pushing %d entr%s to %s",
-			len(push), plural(len(push)), n.peerName(d.From))
-		n.sendUpdates(d.From, push)
+			len(push), plural(len(push)), n.peerName(peer))
+		n.sendUpdates(peer, push)
 	}
 	if len(pull) > 0 {
 		n.Metrics.AEPulled.Add(uint64(len(pull)))
 		n.logActivity("anti-entropy: pulling %d entr%s from %s",
-			len(pull), plural(len(pull)), n.peerName(d.From))
-		n.send(d.From, pb.KindPullRequest, pb.PullRequest{From: n.cfg.AdvertiseAddr, Keys: pull})
+			len(pull), plural(len(pull)), n.peerName(peer))
+		n.send(peer, pb.KindPullRequest, pb.PullRequest{From: n.cfg.AdvertiseAddr, Keys: pull})
 	}
+}
+
+// One answer in a tree exchange carries at most this many nodes, and lists at
+// most this many entries beyond its first leaf.
+const (
+	treeMaxNodes   = 512
+	treeMaxEntries = 1024
+)
+
+// handleTree takes one step of a tree comparison: go one level down wherever
+// the peer's nodes differ from this store's, and repair whatever leaves it
+// listed. Only the receiver of a leaf acts on it, so nothing is repaired twice.
+func (n *Node) handleTree(body []byte) {
+	var d pb.TreeDigest
+	if !n.unmarshal(body, &d) || d.From == "" {
+		return
+	}
+	n.Model.TouchPeer(d.From)
+	n.rndMu.Lock()
+	n.rnd.Shuffle(len(d.Nodes), func(i, j int) { d.Nodes[i], d.Nodes[j] = d.Nodes[j], d.Nodes[i] })
+	n.rndMu.Unlock()
+	below, leaves := n.Model.Store.CompareTree(d.Nodes, treeMaxNodes, treeMaxEntries)
+	if len(below) > 0 || len(leaves) > 0 {
+		n.send(d.From, pb.KindTree, pb.TreeDigest{From: n.cfg.AdvertiseAddr, Nodes: below, Leaves: leaves})
+	}
+	var push []pb.KVUpdate
+	var pull []string
+	for _, leaf := range d.Leaves {
+		give, take := n.Model.Store.ReconcileLeaf(leaf)
+		push, pull = append(push, give...), append(pull, take...)
+	}
+	n.exchange(d.From, push, pull)
 }
 
 func (n *Node) handlePullRequest(body []byte) {
@@ -141,13 +188,28 @@ func (n *Node) sendRepair(addr string, updates []pb.KVUpdate) {
 	n.limitsMu.Lock()
 	limits := n.peerLimits[addr]
 	n.limitsMu.Unlock()
+	// Typed values travel under a kind of their own (pb.KindTyped).
+	var typed []pb.KVUpdate
+	plain := updates[:0:0]
+	for _, u := range updates {
+		if u.Type != "" {
+			typed = append(typed, u)
+		} else {
+			plain = append(plain, u)
+		}
+	}
+	n.sendBatches(addr, pb.KindKVBatch, plain, limits)
+	n.sendBatches(addr, pb.KindTyped, typed, limits)
+}
+
+func (n *Node) sendBatches(addr string, kind pb.MessageKind, updates []pb.KVUpdate, limits pb.StoreLimits) {
 	batch := make([]pb.KVUpdate, 0, batchEntries)
 	size := 0
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		n.send(addr, pb.KindKVBatch, pb.KVBatch{Updates: batch})
+		n.send(addr, kind, pb.KVBatch{Updates: batch})
 		batch = make([]pb.KVUpdate, 0, batchEntries)
 		size = 0
 	}

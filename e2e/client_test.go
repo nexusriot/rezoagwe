@@ -36,6 +36,9 @@ var (
 	// request. Refusing a write is a gateway and store property, not a cluster
 	// one, so it is tested where it cannot disturb anything.
 	solo = node{"node-solo", env("E2E_NODE_SOLO", "http://node-solo:8080")}
+	// Alone in its own cluster, keeping its values on disk, and killed every few
+	// seconds.
+	disk = node{"node-disk", env("E2E_NODE_DISK", "http://node-disk:8080")}
 	// Two nodes started from copies of one state file, in a cluster of their
 	// own so their permanent split cannot fail the rest of the suite.
 	twinA = node{"node-twin-a", env("E2E_NODE_TWIN_A", "http://node-twin-a:8080")}

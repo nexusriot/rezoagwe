@@ -162,6 +162,8 @@ type Entry struct {
 	Value     string `json:"value"`
 	Version   string `json:"version"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
+	// Type is empty for an ordinary value, or "counter" or "set".
+	Type string `json:"type,omitempty"`
 }
 
 // Get reads a key, returning its value and version.
@@ -224,6 +226,33 @@ func (c *Client) Put(key, value string, opt PutOptions) (string, error) {
 	}
 	defer resp.Body.Close()
 	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+}
+
+// Increment adds by to a counter, creating it at zero, and returns the new
+// total as this node sees it. Concurrent increments elsewhere all count.
+func (c *Client) Increment(key string, by int64) (string, error) {
+	return c.operate(fmt.Sprintf("/counter/%s?by=%d", escapeKey(key), by), "")
+}
+
+// AddElement adds an element to a set, creating it empty, and returns the
+// elements as a JSON array.
+func (c *Client) AddElement(key, elem string) (string, error) {
+	return c.operate("/set/"+escapeKey(key), elem)
+}
+
+// RemoveElement removes an element from a set and returns the rest.
+func (c *Client) RemoveElement(key, elem string) (string, error) {
+	return c.operate("/set/"+escapeKey(key)+"?op=remove", elem)
+}
+
+func (c *Client) operate(path, body string) (string, error) {
+	resp, err := c.request(http.MethodPost, path, strings.NewReader(body), nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return string(data), err
 }
 
 // Delete removes a key. A non-empty ifMatch makes it a compare-and-delete.

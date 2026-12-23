@@ -93,6 +93,26 @@ class GoInteropTest {
         node.delete(key)
         waitFor("the Go node to apply the delete") { httpStatus("/kv/$key") == 404 }
 
+        // A counter and a set changed on both sides keep both sides' changes.
+        // The tree is what carries the ones a broadcast missed.
+        val hits = "hits-$port"
+        val tags = "tags-$port"
+        node.increment(hits, 2)
+        node.addElement(tags, "kotlin")
+        httpPost("/counter/$hits?by=5")
+        httpPost("/set/$tags?op=add", "go")
+        val both = """["go","kotlin"]"""
+        waitFor("both changes on the Go node") { httpGet("/kv/$hits") == "7" && httpGet("/kv/$tags") == both }
+        waitFor("both changes here") { node.store[hits] == "7" && node.store[tags] == both }
+
+        // Written past the engine, so that only a comparison of the two stores
+        // can carry it. The peer has announced the tree, so that is what runs.
+        node.store.increment("quiet-$port", 4)
+        val go = node.peerList.value.first().addr
+        node.antiEntropyRound(go)
+        waitFor("the tree to carry an unsent counter") { httpGet("/kv/quiet-$port") == "4" }
+        waitFor("equal stores") { node.checkConsistency().converged }
+
         assertEquals(0, node.metrics.authFailures.get())
     }
 
@@ -130,14 +150,18 @@ class GoInteropTest {
         }
     }
 
-    private fun httpPut(path: String, body: String) {
+    private fun httpPut(path: String, body: String) = httpSend("PUT", path, body)
+
+    private fun httpPost(path: String, body: String = "") = httpSend("POST", path, body)
+
+    private fun httpSend(method: String, path: String, body: String) {
         val conn = (URL("http://$goHttp$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
+            requestMethod = method
             doOutput = true
         }
         try {
             conn.outputStream.use { it.write(body.toByteArray()) }
-            check(conn.responseCode in 200..299) { "PUT $path failed: ${conn.responseCode}" }
+            check(conn.responseCode in 200..299) { "$method $path failed: ${conn.responseCode}" }
         } finally {
             conn.disconnect()
         }

@@ -220,7 +220,8 @@ test('the chat commands in the README are the ones the engines answer', () => {
   // Three implementations share this vocabulary; the README is where a user
   // reads it, so it has to be the same list.
   const engine = read('electron/src/core/node-engine.js');
-  const help = engine.slice(engine.indexOf('commands: '), engine.indexOf('/del <key>') + 20);
+  const from = engine.indexOf('commands: ');
+  const help = engine.slice(from, engine.indexOf(');', from));
   const fromEngine = new Set([...help.matchAll(/\/(\w+)/g)].map((m) => m[1]));
   assert.ok(fromEngine.size >= 9, `only ${fromEngine.size} commands read out of the help text`);
   const readme = read('README.md');

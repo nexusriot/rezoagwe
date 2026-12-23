@@ -17,16 +17,34 @@ sends shipped in **0.5.0**, together with the device round described under
 *0.5.0* below. Operating details are in the
 [manual](MANUAL.md#13-repair-previews-and-cluster-profiles).
 
+## Unreleased
+
+In the repository and not yet in a numbered release:
+
+- ✅ **Counters and sets** (item 1) in all three implementations — values that
+  merge, so concurrent changes are all kept (DESIGN §5.10).
+- ✅ **Comparison tree** (item 10) in all three — anti-entropy costs what differs,
+  not what is stored (DESIGN §5.11).
+- ✅ **Disk-backed storage** (item 22) in the Go node — `-durability disk` and
+  `disk-sync` (DESIGN §4.4).
+- ✅ **State sync from several peers** — a joiner merges up to three stores.
+- ✅ **Retry after a failed save** — in all three.
+- ✅ **Storage limits in Settings** (item 13), with a list of what they affect.
+- ✅ **Desktop tray mode** (item 6).
+- ✅ **Shared vectors** — `testdata/vectors.json`, run by all three suites.
+
+Covered by automated tests, live runs between Go and each port included. Not yet
+run on a phone, and the tray not yet on a real desktop.
+
 ## Recommended next steps
 
 | Order | ID | Feature | Benefit | Effort |
 |---|---|---|---|---|
-| 1 | 13 | Storage-limit controls and preflight checks | Explain incompatible replica limits before users hit refusals | S |
-| 2 | 15 | Automatic watch reconnect | Recover brief outages without custom client retry loops | M |
-| 3 | 14 | Android restore preview | Bring selected, guarded restore to the phone | M |
-| 4 | 16 | Inspectable restore jobs | Show progress and permit safe cancellation of large restores | M |
-| 5 | 17 | Journal inspection and recovery tool | Diagnose corrupt/missing files without hand-editing state | M |
-| 6 | 20 | Per-peer repair scheduling | Keep slow peers from monopolizing the repair budget | M |
+| 1 | 15 | Automatic watch reconnect | Recover brief outages without custom client retry loops | M |
+| 2 | 14 | Android restore preview | Bring selected, guarded restore to the phone | M |
+| 3 | 16 | Inspectable restore jobs | Show progress and permit safe cancellation of large restores | M |
+| 4 | 17 | Journal inspection and recovery tool | Diagnose corrupt/missing files without hand-editing state | M |
+| 5 | 20 | Per-peer repair scheduling | Keep slow peers from monopolizing the repair budget | M |
 
 ## Shipped
 
@@ -806,16 +824,9 @@ chat-history sync on join, local persistence, graceful leave.
 
 ## Tier 1 — Data model
 
-### 1. Typed values — **L**
-A per-key type tag on `KVUpdate`: `lww` (today, the default), `counter` (a
-PN-counter, so concurrent increments are never lost) and `set` (an OR-set, so
-concurrent adds both survive).
-**Why:** every value is an LWW string, which means concurrent writes *lose
-data* by design — the store converges by discarding one of them. This is the
-one change that alters what the thing is for, and the machinery is already
-there: the store thinks in per-key versions and carries a Lamport clock.
-**Notes:** touches `model/kvstore.go`, §3.2 and §5, and all three ports
-together. The merge rule per type belongs in DESIGN §5 before any code.
+### 1. Typed values — implemented
+`counter` and `set` ship in all three implementations (DESIGN §5.10). Maps, ordered
+lists and text are not planned until somebody needs one.
 
 ### 2. Leases and locks — product decision required
 A local CAS-plus-TTL lease can simplify single-replica workflows, but two
@@ -842,13 +853,8 @@ add replay parity only if a network/watch API is introduced for these ports.
 `/kv?prefix=` filters locally after listing everything. A prefix-scoped state
 request would make a large store usable from a small client.
 
-### 6. Desktop background mode — **S**
-Closing the window stops the node on Linux and Windows, because there is no
-tray icon to keep the app alive. **Why:** the same objection the Android
-foreground service answers — a node that only runs while its window is open is
-evicted seconds after it is minimised. **Notes:** `electron/src/main.js`
-already routes quitting through a `Goodbye`, so this is a tray icon and a
-"close to tray" setting, not a lifecycle change.
+### 6. Desktop background mode — implemented
+*Keep running in the system tray*, off by default. Starting at login remains open.
 
 ## Tier 3 — Security
 
@@ -877,39 +883,14 @@ Optional journal and journal-sync modes now exist in Go, Electron and Android,
 with checksummed deltas, checkpointing, tail recovery and persistence health.
 Explicit durable PUT acknowledgements are available in the Go gateway/client/CLI.
 See [journal operation](MANUAL.md#journal-durability). Inspection/recovery tooling
-and a disk-backed store remain open as items 17 and 22.
+remains open as item 17.
 
-### 10. Merkle-tree digests — **M**
-Replace the flat per-key digest with a tree over key ranges, so small differences
-can be located without scanning every key. Transfer cost still depends on how
-much state differs; do not assume logarithmic cost for a full-cluster rebuild.
-**Why:** a cluster with a million keys still converges slowly after a long
-partition. **Notes:** deliberately below the data-model work now that the
-budget clamp and per-peer cursors have fixed the convergence problem clusters
-of this size actually hit; `KVStore.Digest`/`Reconcile` isolate the comparison,
-so this swaps the summary type without touching the engine.
-
-`make bench` now puts a number on it rather than an intuition, which was the
-stated reason this was demoted from priority 1 in the first place. On one
-machine, per call:
-
-| | 100 keys | 10k | 100k |
-|---|---|---|---|
-| `Digest` (a 128-key window) | 28 µs | 1.3 ms | **16 ms** |
-| `Reconcile` | 15 µs | 0.19 ms | 2.4 ms |
-| `Fingerprint` (whole store) | 87 µs | 6.4 ms | 71 ms |
-| `State` (every flush) | 7 µs | 0.59 ms | 8.4 ms |
-
-`Digest` is the one on the gossip loop, and it is linear in the *store*, not in
-the window: producing a 128-key digest from 100k keys costs 16 ms because the
-keyspace is walked and sorted to find the window. That is still two orders of
-magnitude inside a 10 s tick, so this remains correctly ranked here — but it is
-also the shape the tree fixes, and the first thing to re-measure at a million
-keys, where 16 ms becomes 160 and the lateness rule (§13) starts firing.
-
-`Fingerprint` at 71 ms and 44 MB allocated is the expensive one, and it is
-correctly off the gossip path: the consistency check is operator-driven. It
-would need the tree too before it could run on a timer.
+### 10. Merkle-tree digests — implemented
+A tree over hashed key names replaces the flat digest between peers that both have
+it (DESIGN §5.11). At 100k keys, comparing equal stores went from 25 ms for one
+slice of the keyspace to under a microsecond for all of it. The consistency check
+still reads the whole store: `Fingerprint` costs about 71 ms there, and could use
+the tree before it runs on a timer.
 
 ### 11. Backpressure on repair traffic — foundation implemented
 Two active repair sends are allowed per node; Go also queues up to 16 jobs.
@@ -926,11 +907,9 @@ multi-node run greppable.
 
 ## Additional proposals and carried-forward gaps
 
-### 13. Storage-limit controls and preflight checks — **S**, recommended
-Expose maximum keys/value bytes in desktop and Android Settings. Before applying,
-show local entries that exceed the proposed limits and peers advertising different
-limits. Done when settings survive restart, diagnostics explain incompatibility,
-and changing a limit never silently deletes data.
+### 13. Storage-limit controls and preflight checks — implemented
+Both Settings screens have the two limits. Applying them lists stored values and
+peers they would affect, needs no restart, and deletes nothing.
 
 ### 14. Android restore preview — **M**, recommended
 Add file-picker backup inspection, before/after values, selected-key apply and
@@ -986,11 +965,10 @@ Design it separately from the state WAL, which stores coalesced deltas rather th
 every event. Done when checkpoint/rotation/restart tests preserve resume semantics
 and expired cursors still trigger an explicit resnapshot.
 
-### 22. Disk-backed storage — **L**, scale-dependent
-Move key/value ownership out of the always-resident map when measured datasets
-justify it. Preserve versions, tombstones, expiry and guarded writes; define
-migration and rollback paths. Benchmark memory use and latency against the
-current full-state checkpoint path before selecting a storage engine.
+### 22. Disk-backed storage — implemented in the Go node
+`-durability disk` and `disk-sync` (DESIGN §4.4). Keys still live in memory, and
+the desktop and Android stores remain memory-resident. Porting it is worth doing
+only for a measured dataset that needs it there.
 
 ## Release-readiness work carried forward
 
@@ -1005,20 +983,12 @@ These are validation tasks, not unimplemented product guarantees.
 
 ## Dropped
 
-Three items from the previous backlog were removed rather than reprioritised.
+One item from an earlier backlog was removed rather than reprioritised. (Two
+others that were listed here, state sync from several peers and digest trees, have
+since been implemented.)
 
-- **Quorum state sync** (pull from several peers on join and merge). A joiner
-  inherits one peer's gaps for exactly as long as it takes anti-entropy to fill
-  them, which — with per-peer cursors and a digest that repairs everything it
-  covers — is now a round or two. The cost is a joiner that dials N peers and
-  merges N snapshots, on the one code path where a slow peer is most visible.
-  Still listed as a limitation in DESIGN §11; no longer worth doing.
 - **Acked membership** (SWIM-style ping with a suspicion phase). The failure it
   fixes — a busy-but-silent peer looking dead — is now *visible*: per-peer
   traffic and the diagnostics say which peers are going stale and which never
   answered at all. Seeing it is most of the value; replacing the eviction
   mechanism is a protocol change across three implementations for the rest.
-- **Merkle digests as priority 1.** Kept, at 10. It was ranked first against a
-  convergence problem that turned out to be a two-line budget bug and a shared
-  cursor. The tree is the right answer at a million keys and the wrong thing to
-  have spent a day on before measuring.

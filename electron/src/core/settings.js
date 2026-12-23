@@ -13,8 +13,11 @@ const DEFAULTS = Object.freeze({
   cluster: 'rezoagwe',
   bootstrapPort: 9999,
   tombstoneTtlSec: 0,
+  maxValueBytes: 0,
+  maxKeys: 0,
   autoStartNode: true,
   autoStartBootstrap: false,
+  closeToTray: false,
   windowState: { width: 1280, height: 860, x: null, y: null, maximized: false },
 });
 
@@ -34,6 +37,9 @@ function seedList(seeds) {
  * nothing on screen to show why. Paste is exactly the source of one: copying a
  * key out of a terminal picks up the trailing newline.
  */
+/** A storage limit: a whole number, 0 meaning none. */
+const isLimit = (v) => Number.isSafeInteger(Number(v)) && Number(v) >= 0 && String(v).trim() !== '';
+
 const ipv6Literal = (h) => String(h ?? '').includes(':');
 
 function sanitize(s, fallback = DEFAULTS) {
@@ -54,8 +60,11 @@ function sanitize(s, fallback = DEFAULTS) {
       ? bootstrapPort
       : fallback.bootstrapPort,
     tombstoneTtlSec: Number.isFinite(ttl) && ttl >= 0 ? Math.floor(ttl) : 0,
+    maxValueBytes: isLimit(s.maxValueBytes) ? Number(s.maxValueBytes) : fallback.maxValueBytes,
+    maxKeys: isLimit(s.maxKeys) ? Number(s.maxKeys) : fallback.maxKeys,
     autoStartNode: s.autoStartNode !== false,
     autoStartBootstrap: s.autoStartBootstrap === true,
+    closeToTray: s.closeToTray === true,
     windowState: { ...DEFAULTS.windowState, ...(s.windowState || fallback.windowState) },
   };
 }
@@ -85,13 +94,23 @@ function refusals(s, fallback = DEFAULTS) {
   if (ipv6Literal(s.advertiseHost)) {
     out.push(`advertise host ${String(s.advertiseHost).trim()} is IPv6; the desktop client speaks IPv4 only, kept ${fallback.advertiseHost || 'the detected LAN address'}`);
   }
+  for (const [name, label] of [['maxValueBytes', 'largest value'], ['maxKeys', 'most keys']]) {
+    if (s[name] !== undefined && !isLimit(s[name])) {
+      out.push(`${label} must be a whole number, 0 for no limit, kept ${fallback[name]}`);
+    }
+  }
   if (!String(s.cluster ?? '').trim()) out.push(`cluster name cannot be blank, kept ${fallback.cluster}`);
   return out;
+}
+
+function limitsOf(s) {
+  return { maxValueBytes: s.maxValueBytes || 0, maxKeys: s.maxKeys || 0 };
 }
 
 function toNodeConfig(s) {
   return {
     ...(s.durability && s.durability!=='snapshot' ? {durability:s.durability} : {}),
+    ...(s.maxValueBytes || s.maxKeys ? { limits: limitsOf(s) } : {}),
     advertiseHost: s.advertiseHost,
     port: s.port,
     nick: s.nick,
@@ -170,6 +189,8 @@ function importMessage(applied, fromCluster, currentCluster, { refused = 0, refu
 }
 
 module.exports = {
+  isLimit,
+  limitsOf,
   importMessage,
   refusals,
   DEFAULTS,

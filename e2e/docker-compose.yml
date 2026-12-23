@@ -1,8 +1,8 @@
 # A real rezoagwe cluster on a private network, plus the suite that drives it.
 #
-# Nothing is published to the host and no state outlives the run: every node
-# runs with `-data -`, so a repeat run starts from an empty keyspace rather than
-# from whatever the last one left behind.
+# Nothing is published to the host and no state outlives the run: a node runs
+# with `-data -` or keeps its state inside its own container, so a repeat run
+# starts from an empty keyspace rather than from whatever the last one left behind.
 #
 # The cast is deliberate. Three peers are the smallest cluster where a write has
 # to reach somewhere it was not sent; the late joiner arrives after the store
@@ -63,6 +63,8 @@ services:
       - -http=:8080
       - -data=-
 
+  # Keeps its values on disk, so everything the suite asserts of the core three
+  # is asserted of that storage too, beside peers that hold theirs in memory.
   node-c:
     <<: *node
     command:
@@ -73,7 +75,8 @@ services:
       - -cluster=e2e
       - -nick=carol
       - -http=:8080
-      - -data=-
+      - -data=/tmp/rezoagwe.json
+      - -durability=disk
 
   # Joins once the cluster already holds data. Nothing is replayed to it: the
   # only way it can end up with the store is to sync for it.
@@ -157,6 +160,24 @@ services:
       - -data=-
       - -max-value-bytes=64
       - -max-keys=3
+
+  # Killed without warning every few seconds and started again on the same files.
+  # Alone in its cluster, so that nothing it holds afterwards can have come from
+  # a peer.
+  node-disk:
+    <<: *node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        while true; do
+        rezoagwe-discovery -headless -node=node-disk:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=disk -nick=heidi -http=:8080 -data=/tmp/rezoagwe.json
+        -durability=disk-sync &
+        pid=$$!;
+        sleep "${E2E_CRASH_SEC:-8}";
+        kill -KILL $$pid;
+        wait $$pid;
+        done
 
   # Two nodes started from copies of one state file, in a cluster of their own
   # so their divergence cannot make the rest of the suite's assertions fail.
@@ -245,6 +266,7 @@ services:
       node-late: {condition: service_started}
       node-leaver: {condition: service_started}
       node-restart: {condition: service_started}
+      node-disk: {condition: service_started}
       node-limited: {condition: service_healthy}
       node-solo: {condition: service_healthy}
       node-twin-a: {condition: service_healthy}
@@ -259,6 +281,7 @@ services:
       E2E_STRANGER_KEY: "http://stranger-key:8080"
       E2E_STRANGER_CLUSTER: "http://stranger-cluster:8080"
       E2E_NODE_LIMITED: "http://node-limited:8080"
+      E2E_NODE_DISK: "http://node-disk:8080"
       E2E_NODE_SOLO: "http://node-solo:8080"
       E2E_NODE_TWIN_A: "http://node-twin-a:8080"
       E2E_NODE_TWIN_B: "http://node-twin-b:8080"

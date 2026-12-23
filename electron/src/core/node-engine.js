@@ -8,6 +8,7 @@ const { Kind, KVAction, ChatKind, versionEqual } = W;
 const { Codec, DecodeError, DecodeException, keyFingerprint } = require('../proto/codec');
 const { UdpTransport, PacketTooLargeError } = require('../net/udp');
 const { StoreRefusal } = require('./refusal');
+const { renderTyped } = require('../proto/typed');
 const { writeFrame, readFrame, frameWithLength } = require('../net/framing');
 const { normalizeAddr, validPeerAddr, joinHostPort, localIpv4, splitHostPort, sameHost, stickyHost } = require('../net/addr');
 const { KvStore, REFUSAL, MAX_VERSION_COUNTER } = require('./kvstore');
@@ -32,6 +33,13 @@ const DATAGRAM_SYNC_LIMIT = 200;
  * every departure into a permanent anomaly.
  */
 const STRANGER_QUIET_WINDOW_MS = 300_000;
+
+/** How many peers a joining node pulls state from. Go's stateSyncPeers. */
+const STATE_SYNC_PEERS = 3;
+
+/** One answer in a tree exchange carries at most this many nodes, and lists at most this many entries beyond its first leaf. */
+const TREE_MAX_NODES = 512;
+const TREE_MAX_ENTRIES = 1024;
 
 /** Soft byte budget and entry cap for one anti-entropy batch. */
 const BATCH_BYTES = 48 * 1024;
@@ -89,6 +97,8 @@ class NodeEngine extends EventEmitter {
     this.config = { ...DEFAULTS, ...config };
     this.dataFile = dataFile || null;
  this.peerLimits=new Map(); this.repairsActive=0;
+    /** Peers that said they understand Kind.TREE. */
+    this.peerTrees = new Set();
     // Injectable so the multi-node tests can run a whole cluster in memory over
     // a lossy network instead of on real sockets.
     this.listen = opts.listen || ((port, o) => UdpTransport.listen(port, o));
@@ -118,7 +128,7 @@ class NodeEngine extends EventEmitter {
     // moves to another port is still the same writer, and its version tiebreak
     // has to stay stable or its old and new writes sort oddly against each other.
     this.nodeId = (saved && saved.node_id) || crypto.randomUUID();
-    this.store = new KvStore(this.nodeId, { nowSec: () => Math.floor(this.now() / 1000) });
+    this.store = new KvStore(this.nodeId, { nowSec: () => Math.floor(this.now() / 1000), limits: this.config.limits });
     this.metrics = new Metrics();
     this.codec = new Codec(this.config.psk, this.config.cluster, { now: this.now });
 
@@ -375,14 +385,15 @@ class NodeEngine extends EventEmitter {
     return [...this.peers.keys()];
   }
 
-  randomPeer() {
-    const peers = this.peerAddrs();
-    if (!peers.length) return '';
-    return peers[Math.floor(Math.random() * peers.length)];
+  helloMessage() {
+    return W.encodeHello({ from: this.addr, nick: this.nick, id: this.nodeId, chatSeq: this.chatSeq, limits:{max_value_bytes:this.store.limits.maxValueBytes,max_keys:this.store.limits.maxKeys}, caps: [W.CAP_TREE] });
   }
 
-  helloMessage() {
-    return W.encodeHello({ from: this.addr, nick: this.nick, id: this.nodeId, chatSeq: this.chatSeq, limits:{max_value_bytes:this.store.limits.maxValueBytes,max_keys:this.store.limits.maxKeys} });
+  /** Changes the storage limits of a running node, and tells the peers, who warn when limits differ. */
+  async setLimits(limits) {
+    this.config = { ...this.config, limits };
+    this.store.setLimits(limits);
+    await this.helloAllPeers();
   }
 
   helloAllPeers() {
@@ -438,6 +449,7 @@ class NodeEngine extends EventEmitter {
   removePeer(addr) {
     this.peers.delete(addr);
     this.peerLimits.delete(addr);
+    this.peerTrees.delete(addr);
     this.heardAtMs.delete(addr);
     for (const [id, mapped] of [...this.idToAddr]) if (mapped === addr) this.idToAddr.delete(id);
     for (const [id, b] of [...this.idBindings]) if (b.addr === addr) this.idBindings.delete(id);
@@ -561,16 +573,51 @@ class NodeEngine extends EventEmitter {
       throw new RangeError(`TTL must be a non-negative number of seconds, got ${ttlSeconds}`);
     }
     const expiresAt = ttl > 0 ? Math.floor(this.now() / 1000) + Math.ceil(ttl) : 0;
+    if (this.store.wrongType(key)) throw new StoreRefusal(REFUSAL.WRONG_TYPE, key);
     if (this.store.clock >= MAX_VERSION_COUNTER) throw new StoreRefusal(REFUSAL.CLOCK_EXHAUSTED, key);
     const update = this.store.write(key, value, { expiresAt, expect });
     if (!update) {
       this.metrics.kvCasFailures++;
       return null;
     }
+    return this.published(update);
+  }
+
+  /** Counts, replicates and shows a local write that has landed. */
+  async published(update) {
     this.metrics.kvLocalWrites++;
-    await this.broadcast(Kind.KV, W.encodeKVUpdate(update));
+    await this.replicate(update);
     this.publishEntries();
     return update;
+  }
+
+  /** Sends one update to every peer, a typed one under a kind of its own. */
+  replicate(u) {
+    if (u.type) return this.broadcast(Kind.TYPED, W.encodeKVBatch({ updates: [u] }));
+    return this.broadcast(Kind.KV, W.encodeKVUpdate(u));
+  }
+
+  /** Adds delta to a counter, creating it at zero. Concurrent increments on other nodes all count. */
+  increment(key, delta = 1) {
+    return this.operated(key, this.store.increment(key, delta));
+  }
+
+  /** Adds an element to a set, creating it empty. */
+  addElement(key, elem) {
+    return this.operated(key, this.store.addElement(key, elem));
+  }
+
+  /** Removes an element from a set; an add on another node that this one has not seen survives. */
+  removeElement(key, elem) {
+    return this.operated(key, this.store.removeElement(key, elem));
+  }
+
+  /** Returns the entry as it now reads, or null when there is none. */
+  async operated(key, { update, refusal }) {
+    if (refusal) throw new StoreRefusal(refusal, key);
+    const entry = this.store.entry(key);
+    if (update) await this.published(update);
+    return entry;
   }
 
   async remove(key, expect) {
@@ -579,10 +626,7 @@ class NodeEngine extends EventEmitter {
       this.metrics.kvCasFailures++;
       return null;
     }
-    this.metrics.kvLocalWrites++;
-    await this.broadcast(Kind.KV, W.encodeKVUpdate(update));
-    this.publishEntries();
-    return update;
+    return this.published(update);
   }
 
   delete(key) {
@@ -656,7 +700,8 @@ class NodeEngine extends EventEmitter {
             if (ttl <= 0) continue; // already expired; nothing to seed
           }
           try {
-            await this.set(u.key, u.value, ttl);
+            if (u.type) await this.seedTyped(u);
+            else await this.seedPlain(u, ttl);
           } catch (e) {
             if (!(e instanceof StoreRefusal)) throw e;
             refuse(e.message);
@@ -668,7 +713,7 @@ class NodeEngine extends EventEmitter {
         const outcome = this.store.applyWithReason(u);
         if (outcome.applied) {
           applied++;
-          await this.broadcast(Kind.KV, W.encodeKVUpdate(u));
+          await this.replicate(u);
         } else if (outcome.refusal !== null) {
           refuse(`${preview(u.key)}: ${StoreRefusal.explain(outcome.refusal)}`);
         }
@@ -680,6 +725,26 @@ class NodeEngine extends EventEmitter {
       this.publishEntries();
     }
     return { applied, refused, refusal };
+  }
+
+  /** Installs a counter or a set from a file as a local write, replacing what is there. */
+  async seedTyped(u) {
+    const update = this.store.write(u.key, u.value, { type: u.type, replace: true });
+    if (!update) throw new StoreRefusal(this.store.admit(u.key, u.value) || REFUSAL.BAD_TYPED_STATE, u.key);
+    await this.published(update);
+  }
+
+  /** set, but over a counter or a set as well: seeding means the file wins. */
+  async seedPlain(u, ttl) {
+    if (!this.store.wrongType(u.key)) {
+      await this.set(u.key, u.value, ttl);
+      return;
+    }
+    const refusal = this.store.admit(u.key, u.value);
+    if (refusal) throw new StoreRefusal(refusal, u.key);
+    const update = this.store.write(u.key, u.value, { replace: true, expiresAt: u.expiresAt });
+    if (!update) throw new StoreRefusal(REFUSAL.CLOCK_EXHAUSTED, u.key);
+    await this.published(update);
   }
 
   // ---- chat ------------------------------------------------------------
@@ -921,7 +986,8 @@ class NodeEngine extends EventEmitter {
       case 'help':
       case '?':
         this.system('commands: /nick <name>  /me <text>  /msg <peer> <text>  /peers  '
-          + '/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>');
+          + '/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>  '
+          + '/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>');
         break;
       case 'nick':
         if (!rest) this.system('usage: /nick <name>');
@@ -973,6 +1039,25 @@ class NodeEngine extends EventEmitter {
         else await this.setFromChat(key, value, ttl, `set ${key} (expires in ${ttl}s)`);
         break;
       }
+      case 'incr': {
+        const [key, by] = split2(rest);
+        const delta = by === '' ? 1 : /^[+-]?\d+$/.test(by) ? Number(by) : NaN;
+        if (!key || !Number.isFinite(delta)) this.system('usage: /incr <key> [amount]');
+        else await this.typedFromChat(key, () => this.increment(key, delta));
+        break;
+      }
+      case 'sadd': {
+        const [key, elem] = split2(rest);
+        if (!key || !elem) this.system('usage: /sadd <key> <element>');
+        else await this.typedFromChat(key, () => this.addElement(key, elem));
+        break;
+      }
+      case 'srem': {
+        const [key, elem] = split2(rest);
+        if (!key || !elem) this.system('usage: /srem <key> <element>');
+        else await this.typedFromChat(key, () => this.removeElement(key, elem));
+        break;
+      }
       case 'del':
       case 'delete':
         if (!rest) this.system('usage: /del <key>');
@@ -996,6 +1081,17 @@ class NodeEngine extends EventEmitter {
       return;
     }
     this.system(done);
+  }
+
+  /** Performs an operation on a counter or a set and answers with the result. */
+  async typedFromChat(key, operation) {
+    try {
+      const entry = await operation();
+      this.system(entry ? `${key} = ${entry.value}` : `${key} is not set`);
+    } catch (e) {
+      if (!(e instanceof StoreRefusal)) throw e;
+      this.system(`${preview(key)} was not changed: ${StoreRefusal.explain(e.reason)}`);
+    }
   }
 
   /** Records a local-only notice. System lines carry no sender; they are what makes the pane readable. */
@@ -1065,6 +1161,7 @@ class NodeEngine extends EventEmitter {
         case Kind.KV:
           if (this.applyRemote(W.decodeKVUpdate(body))) this.publishEntries();
           break;
+        case Kind.TYPED:
         case Kind.KV_BATCH: {
           let changed = false;
           for (const u of W.decodeKVBatch(body).updates) if (this.applyRemote(u)) changed = true;
@@ -1094,6 +1191,9 @@ class NodeEngine extends EventEmitter {
           break;
         case Kind.DIGEST:
           await this.handleDigest(W.decodeDigest(body));
+          break;
+        case Kind.TREE:
+          await this.handleTree(W.decodeTreeDigest(body));
           break;
         case Kind.PULL_REQUEST:
           await this.handlePull(W.decodePullRequest(body));
@@ -1228,8 +1328,11 @@ class NodeEngine extends EventEmitter {
       // neither side is newer, so replication will never resolve it. A peer too
       // old to send a hash sends an empty one, which cannot be compared and so
       // is not treated as a difference.
-      const sameVersion = agreed && reply.digestVersion === 2 && (r.vhash !== l.vhash || (r.expiresAt || 0) !== (l.expiresAt || 0));
-      if (agreed && !sameVersion) continue;
+      // Two states of one typed value merge, so for those it is only a repair
+      // that has not happened yet.
+      const merges = !!r && !!l.type && l.type === r.type;
+      const sameVersion = agreed && !merges && reply.digestVersion === 2 && (r.vhash !== l.vhash || (r.expiresAt || 0) !== (l.expiresAt || 0));
+      if (agreed && !sameVersion && !(merges && r.vhash !== l.vhash)) continue;
       diffs.push({
         key: l.key,
         local: formatVersion(l.version),
@@ -1328,7 +1431,7 @@ class NodeEngine extends EventEmitter {
       this.metrics.kvApplied++;
       const who = this.writerName(u.version.node);
       if (u.action === KVAction.DELETE) this.logActivity(`${who} deleted ${preview(u.key)} (v${u.version.counter})`);
-      else this.logActivity(`${who} set ${preview(u.key)} = ${preview(u.value)} (v${u.version.counter})`);
+      else this.logActivity(`${who} set ${preview(u.key)} = ${preview(renderTyped(u.type, u.value))} (v${u.version.counter})`);
       return true;
     }
     // "Stale" and "refused" are not the same event and must not share a
@@ -1386,7 +1489,8 @@ class NodeEngine extends EventEmitter {
   mergeState(resp) {
     this.metrics.stateSyncIn++;
     let changed = false;
-    for (const u of resp.kv) {
+    const typed = resp.typed || [];
+    for (const u of [...resp.kv, ...typed]) {
       const { applied, refusal } = this.store.applyWithReason(u);
       if (applied) {
         this.metrics.kvApplied++;
@@ -1405,7 +1509,7 @@ class NodeEngine extends EventEmitter {
       this.chatGaps.seed(resp.chat);
     }
     if (changed) {
-      this.logActivity(`state sync merged ${resp.kv.length} entries`);
+      this.logActivity(`state sync merged ${resp.kv.length + typed.length} entries`);
       this.publishEntries();
     }
   }
@@ -1471,6 +1575,8 @@ class NodeEngine extends EventEmitter {
 
   handleHello(h) {
  if(h.limits)this.peerLimits.set(h.from,h.limits);else this.peerLimits.delete(h.from);
+    if (h.caps.includes(W.CAP_TREE)) this.peerTrees.add(h.from);
+    else this.peerTrees.delete(h.from);
     this.touchPeer(h.from);
     if (h.nick) this.setPeerNick(h.from, h.nick);
     if (h.id) this.setNodeId(h.id, h.from);
@@ -1531,6 +1637,12 @@ class NodeEngine extends EventEmitter {
 
   async antiEntropyRound(target) {
     if (!target) return;
+    if (this.peerTrees.has(target)) {
+      this.metrics.aeRounds++;
+      await this.send(target, Kind.TREE, W.encodeTreeDigest({ from: this.addr, nodes: [this.store.treeNode('')] }));
+      return;
+    }
+    // A peer that has not said it understands the tree gets the flat digest.
     const digest = this.store.digest(this.aeCursors.get(target) || '', this.effectiveDigestBatch());
     if (digest.hi === '') this.aeCursors.delete(target); // covered the tail; start over
     else if (digest.entries.length) {
@@ -1544,15 +1656,42 @@ class NodeEngine extends EventEmitter {
   async handleDigest(d) {
     this.touchPeer(d.from);
     const { push, pull } = this.store.reconcile(d, this.config.maxPush, this.config.maxPull);
+    await this.exchange(d.from, push, pull);
+  }
+
+  /**
+   * Takes one step of a tree comparison: go one level down wherever the peer's
+   * nodes differ from this store's, and repair whatever leaves it listed. Only
+   * the receiver of a leaf acts on it, so nothing is repaired twice.
+   */
+  async handleTree(d) {
+    if (!d.from) return;
+    this.touchPeer(d.from);
+    const { below, leaves } = this.store.compareTree(shuffled(d.nodes), TREE_MAX_NODES, TREE_MAX_ENTRIES);
+    if (below.length || leaves.length) {
+      await this.send(d.from, Kind.TREE, W.encodeTreeDigest({ from: this.addr, nodes: below, leaves }));
+    }
+    const push = [];
+    const pull = [];
+    for (const leaf of d.leaves) {
+      const found = this.store.reconcileLeaf(leaf);
+      push.push(...found.push);
+      pull.push(...found.pull);
+    }
+    await this.exchange(d.from, push, pull);
+  }
+
+  /** Sends a peer what it lacks and asks for what this node does. */
+  async exchange(peer, push, pull) {
     if (push.length) {
       this.metrics.aePushed += push.length;
-      this.logActivity(`anti-entropy: pushing ${push.length} ${plural(push.length)} to ${this.peerName(d.from)}`);
-      await this.sendUpdates(d.from, push);
+      this.logActivity(`anti-entropy: pushing ${push.length} ${plural(push.length)} to ${this.peerName(peer)}`);
+      await this.sendUpdates(peer, push);
     }
     if (pull.length) {
       this.metrics.aePulled += pull.length;
-      this.logActivity(`anti-entropy: pulling ${pull.length} ${plural(pull.length)} from ${this.peerName(d.from)}`);
-      await this.send(d.from, Kind.PULL_REQUEST, W.encodePullRequest({ from: this.addr, keys: pull }));
+      this.logActivity(`anti-entropy: pulling ${pull.length} ${plural(pull.length)} from ${this.peerName(peer)}`);
+      await this.send(peer, Kind.PULL_REQUEST, W.encodePullRequest({ from: this.addr, keys: pull }));
     }
   }
 
@@ -1568,7 +1707,12 @@ class NodeEngine extends EventEmitter {
     this.repairsActive++;
     try { await this.sendRepair(addr,updates); } finally {this.repairsActive--;}
   }
-  async sendRepair(addr,updates) {
+  /** Typed values travel under a kind of their own; see Kind.TYPED. */
+  async sendRepair(addr, updates) {
+    await this.sendBatches(addr, Kind.KV_BATCH, updates.filter((u) => !u.type));
+    await this.sendBatches(addr, Kind.TYPED, updates.filter((u) => u.type));
+  }
+  async sendBatches(addr, kind, updates) {
     const limits=this.peerLimits.get(addr);
     let batch = [];
     let size = 0;
@@ -1577,7 +1721,7 @@ class NodeEngine extends EventEmitter {
       const payload = W.encodeKVBatch({ updates: batch });
       batch = [];
       size = 0;
-      await this.send(addr, Kind.KV_BATCH, payload);
+      await this.send(addr, kind, payload);
       await new Promise(resolve=>setImmediate(resolve));
     };
     for (const u of updates) {
@@ -1599,7 +1743,8 @@ class NodeEngine extends EventEmitter {
     // Direct messages are stripped: handing a joining node someone else's private
     // conversation because it asked for history would be a quiet privacy leak.
     const chat = this.chatLog.filter((e) => e.kind !== ChatKind.DIRECT).slice(-STATE_SYNC_CHAT_LINES);
-    return { kv: limit > 0 && updates.length > limit ? updates.slice(0, limit) : updates, chat };
+    const sent = limit > 0 ? updates.slice(0, limit) : updates;
+    return { kv: sent.filter((u) => !u.type), typed: sent.filter((u) => u.type), chat };
   }
 
   /**
@@ -1694,13 +1839,23 @@ class NodeEngine extends EventEmitter {
     await this.send(peer, Kind.STATE_REQUEST, req);
   }
 
-  /** Contacts bootstrap, greets everyone learned, and pulls one peer's store. */
+  /**
+   * Pulls the snapshots of a few random peers and merges them. One peer's
+   * snapshot carries that peer's gaps; what several hold between them carries
+   * far fewer, and merging is safe in any order. The pulls run at once, so a
+   * peer that does not answer costs only itself.
+   */
+  async requestStateFromPeers() {
+    const peers = shuffled(this.peerAddrs()).slice(0, STATE_SYNC_PEERS);
+    await Promise.all(peers.map((p) => this.requestStateFrom(p)));
+  }
+
+  /** Contacts bootstrap, greets everyone learned, and pulls a few peers' stores. */
   async join() {
     await this.registerWithBootstrap();
     await this.discoverFromBootstrap();
     await this.helloAllPeers();
-    const peer = this.randomPeer();
-    if (peer) await this.requestStateFrom(peer);
+    await this.requestStateFromPeers();
   }
 
   async registerWithBootstrap() {
@@ -1748,8 +1903,7 @@ class NodeEngine extends EventEmitter {
     }
     if (!learned) return;
     await this.helloAllPeers();
-    const peer = this.randomPeer();
-    if (peer) await this.requestStateFrom(peer);
+    await this.requestStateFromPeers();
   }
 
   // ---- loops -----------------------------------------------------------
@@ -2036,6 +2190,16 @@ class NodeEngine extends EventEmitter {
       persistence: this.persister ? { ...this.persister.health } : { enabled: false },
     };
   }
+}
+
+/** A copy in random order. */
+function shuffled(items) {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }
 
 function split2(s) {

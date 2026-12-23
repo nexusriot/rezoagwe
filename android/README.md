@@ -33,7 +33,8 @@ same wire protocol as the Go implementation.
 * **Bootstrap** — run the rendezvous service here, so the phone is the
   meeting point a LAN cluster forms around. It never sees KV data or chat.
 * **Settings** — nickname, port, advertised host, bootstrap seeds, cluster
-  name, pre-shared key, and the tombstone GC age.
+  name, pre-shared key, the tombstone GC age, and storage limits, which list
+  what they would affect before they apply.
 
 ## Phones and tablets
 
@@ -88,10 +89,11 @@ sharing a network, but provides no secrecy.
 
 ```
 app/src/main/java/com/nexusriot/rezoagwe/
-├── proto/          frame codec (HMAC + replay guard) and message bodies
+├── proto/          frame codec (HMAC + replay guard), message bodies, counters and sets
 ├── net/            datagram + stream transport, length-prefixed framing
 ├── core/
-│   ├── KvStore.kt        versioned store: LWW, CAS, TTL, digests, GC
+│   ├── KvStore.kt        versioned store: LWW, typed merge, CAS, TTL, digests, GC
+│   ├── KeyTree.kt        the tree two stores are compared with
 │   ├── NodeEngine.kt     membership, replication, chat, anti-entropy
 │   ├── BootstrapServer.kt the rendezvous role
 │   ├── Topology.kt       the cluster graph, derived from gossiped peer lists
@@ -128,6 +130,8 @@ REZOAGWE_GO_PSK=demo REZOAGWE_GO_CLUSTER=e2e \
   ./gradlew :app:testDebugUnitTest --tests '*GoInteropTest'
 ```
 
+* `VectorsTest` runs `testdata/vectors.json`, the cases all three implementations
+  share.
 * `ParityTest` holds this port to the correctness rules the Go node's tests
   assert — the anti-entropy digest never wider than one repair round, a
   keyspace cursor per peer, store limits enforced against a peer as well as a
@@ -514,9 +518,10 @@ needs six hours of runtime to reach.
   reports whether Doze applies and links to the exemption setting.
 * Import is merge-by-version only; *seed as local writes* and the guarded restore
   preview are desktop and Go features (ROADMAP item 14).
-* **Settings** does not expose the store limits (`maxValueBytes`, `maxKeys`).
-  They are `NodeConfig` options and enforced by the engine against a peer as
-  well as a local writer, but only the Go node has flags for them.
+* The whole store lives in memory; disk-backed storage is a Go feature.
+* Counters, sets, the comparison tree, storage limits and save retries are
+  covered by unit tests and a live run against Go, and have not yet been run on a
+  device.
 * Editing **Settings** and navigating away before *Apply* discards the edit,
   with nothing on screen to say so. A rotation no longer does this — the fields
   are `rememberSaveable` — but leaving the screen still re-seeds them from

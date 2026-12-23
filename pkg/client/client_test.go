@@ -12,6 +12,7 @@ import (
 	"github.com/nexusriot/rezoagwe/pkg/discovery/httpapi"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/node"
+	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 	"github.com/nexusriot/rezoagwe/pkg/transport"
 )
 
@@ -625,5 +626,43 @@ func TestImportReportsWhatTheNodeRefused(t *testing.T) {
 		if err != nil || res.Refused != 1 || !strings.HasPrefix(res.Refusal, "big: ") {
 			t.Fatalf("seed=%v: %+v, %v", seed, res, err)
 		}
+	}
+}
+
+func TestTypedOperationsThroughTheGateway(t *testing.T) {
+	n, c := gateway(t, httpapi.Config{})
+	if v, err := c.Increment("hits", 5); err != nil || v != "5" {
+		t.Fatalf("%q, %v", v, err)
+	}
+	if v, err := c.Increment("hits", -7); err != nil || v != "-2" {
+		t.Fatalf("%q, %v", v, err)
+	}
+	if v, err := c.AddElement("a/tags", "x y"); err != nil || v != `["x y"]` {
+		t.Fatalf("%q, %v", v, err)
+	}
+	if v, err := c.RemoveElement("a/tags", "x y"); err != nil || v != `[]` {
+		t.Fatalf("%q, %v", v, err)
+	}
+	if _, err := c.RemoveElement("absent", "x"); !NotFound(err) {
+		t.Fatalf("removing from no set: %v", err)
+	}
+	if _, err := c.Put("hits", "5", PutOptions{}); Status(err) != http.StatusConflict {
+		t.Fatalf("a plain write over a counter: %v", err)
+	}
+	list, err := c.List("hits")
+	if err != nil || len(list) != 1 || list[0].Type != "counter" || list[0].Value != "-2" {
+		t.Fatalf("%+v, %v", list, err)
+	}
+
+	// A merge can change the value and leave the version; the ETag has to move.
+	_, before, _ := c.Get("hits")
+	n.Model.Store.Apply(pb.KVUpdate{Action: pb.KVSet, Key: "hits", Type: pb.TypeCounter,
+		Value: `[["other",1,0]]`, Version: pb.Version{Counter: 1, Node: "other"}})
+	v, after, _ := c.Get("hits")
+	if v != "-1" || before == after {
+		t.Fatalf("value %s, ETag %s then %s", v, before, after)
+	}
+	if err := c.Delete("hits", after); err != nil {
+		t.Fatalf("deleting with the ETag of a counter: %v", err)
 	}
 }

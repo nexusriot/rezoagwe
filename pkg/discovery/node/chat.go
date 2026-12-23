@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 )
 
@@ -160,7 +161,8 @@ func (n *Node) Submit(text string) {
 	switch strings.ToLower(cmd) {
 	case "help", "?":
 		n.system("commands: /nick <name>  /me <text>  /msg <peer> <text>  /peers  " +
-			"/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>")
+			"/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>  " +
+			"/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>")
 	case "nick":
 		if rest == "" {
 			n.system("usage: /nick <name>")
@@ -245,6 +247,35 @@ func (n *Node) Submit(text string) {
 			return
 		}
 		n.system("set %s (expires in %ds)", key, ttl)
+	case "incr":
+		key, by := split2(rest)
+		delta := int64(1)
+		var err error
+		if by != "" {
+			delta, err = strconv.ParseInt(by, 10, 64)
+		}
+		if key == "" || err != nil {
+			n.system("usage: /incr <key> [amount]")
+			return
+		}
+		e, err := n.Increment(key, delta)
+		n.reportTyped(key, e, err)
+	case "sadd":
+		key, elem := split2(rest)
+		if key == "" || elem == "" {
+			n.system("usage: /sadd <key> <element>")
+			return
+		}
+		e, err := n.AddElement(key, elem)
+		n.reportTyped(key, e, err)
+	case "srem":
+		key, elem := split2(rest)
+		if key == "" || elem == "" {
+			n.system("usage: /srem <key> <element>")
+			return
+		}
+		e, err := n.RemoveElement(key, elem)
+		n.reportTyped(key, e, err)
 	case "del", "delete":
 		if rest == "" {
 			n.system("usage: /del <key>")
@@ -257,6 +288,18 @@ func (n *Node) Submit(text string) {
 		n.system("deleted %s", rest)
 	default:
 		n.system("unknown command: /%s (try /help)", cmd)
+	}
+}
+
+// reportTyped answers a command that operated on a counter or a set.
+func (n *Node) reportTyped(key string, e model.Entry, err error) {
+	switch {
+	case err != nil:
+		n.system("%s was not changed: %s", preview(key), err)
+	case e.Key == "":
+		n.system("%s is not set", key)
+	default:
+		n.system("%s = %s", key, e.Value)
 	}
 }
 

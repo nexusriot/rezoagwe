@@ -58,6 +58,42 @@ func BenchmarkReconcile(b *testing.B) {
 	}
 }
 
+// BenchmarkTree measures the comparison that replaces the digest: two equal
+// stores, a store with one difference walked to its leaf, and what keeping the
+// tree up to date adds to a write.
+func BenchmarkTree(b *testing.B) {
+	for _, n := range storeSizes {
+		kv, peer := filled(n), filled(n)
+		peer.Set("key/one-more", "v")
+		root, _ := peer.TreeNode("")
+		same, _ := kv.TreeNode("")
+		b.Run(fmt.Sprint("equal/", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				kv.CompareTree([]pb.TreeNode{same}, 512, 1024)
+			}
+		})
+		b.Run(fmt.Sprint("one-difference/", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				// Both sides run here, so this is the CPU of the whole exchange.
+				a, z := kv, peer
+				nodes, leaves := a.CompareTree([]pb.TreeNode{root}, 512, 1024)
+				for len(leaves) == 0 {
+					a, z = z, a
+					nodes, leaves = a.CompareTree(nodes, 512, 1024)
+				}
+				for _, l := range leaves {
+					z.ReconcileLeaf(l)
+				}
+			}
+		})
+		b.Run(fmt.Sprint("write/", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				kv.Set("key/00000001", "v")
+			}
+		})
+	}
+}
+
 // BenchmarkFingerprint is the consistency check's cost. Unlike the other two
 // it walks the whole store rather than a slice of it, and it hashes every
 // value — which is what makes it the expensive one, and the reason it is not

@@ -35,6 +35,14 @@ class StoreRefusal extends Error {
         return 'the key no longer holds the expected version';
       case REFUSAL.IMPLAUSIBLE_VERSION:
         return 'its version or timestamps are not integers this protocol can carry';
+      case REFUSAL.WRONG_TYPE:
+        return 'it holds a value of another type; delete it first';
+      case REFUSAL.BAD_TYPED_STATE:
+        return 'not a valid state for its type';
+      case REFUSAL.COUNT_OVERFLOW:
+        return 'the counter is at the largest value the protocol can carry';
+      case REFUSAL.TYPED_TTL:
+        return 'a counter or a set cannot expire';
       case REFUSAL.CLOCK_EXHAUSTED:
         return 'the version counter is exhausted';
       default:

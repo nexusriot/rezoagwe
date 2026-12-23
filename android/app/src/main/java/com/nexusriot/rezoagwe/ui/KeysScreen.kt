@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.nexusriot.rezoagwe.core.Entry
 import com.nexusriot.rezoagwe.core.NodeEngine
+import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.Version
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -192,6 +193,19 @@ fun KeysScreen(node: NodeEngine) {
             editingKey = null
             return@let
         }
+        if (entry.type.isNotEmpty()) {
+            OperateDialog(entry, onDismiss = { editingKey = null }) { operation ->
+                editingKey = null
+                notice = null
+                scope.launch {
+                    val refusal = withContext(Dispatchers.IO) { operation(node) }.refusal ?: return@launch
+                    val why = "${entry.key} was not changed: ${refusal.explain()}"
+                    node.system(why)
+                    notice = why
+                }
+            }
+            return@let
+        }
         val openedAt = Version(editingVersionCounter, editingVersionNode)
         KeyDialog(
             title = "Edit ${entry.key}",
@@ -287,7 +301,7 @@ private fun KeyRow(entry: Entry, onEdit: () -> Unit, onHistory: () -> Unit, onDe
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "v${entry.version.counter}",
+                text = "v${entry.version.counter}" + if (entry.type.isEmpty()) "" else " · ${entry.type}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline,
             )
@@ -299,6 +313,51 @@ private fun KeyRow(entry: Entry, onEdit: () -> Unit, onHistory: () -> Unit, onDe
             Icon(Icons.Filled.Delete, contentDescription = "Delete")
         }
     }
+}
+
+/** A counter or a set is changed by an operation, which merges with everyone else's, not by a new value. */
+@Composable
+private fun OperateDialog(entry: Entry, onDismiss: () -> Unit, onRun: ((NodeEngine) -> NodeEngine.Operated) -> Unit) {
+    val counter = entry.type == Typed.COUNTER
+    var input by rememberSaveable(entry.key) { mutableStateOf(if (counter) "1" else "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Change ${entry.key}") },
+        text = {
+            Column(modifier = Modifier.widthIn(max = 520.dp)) {
+                Text(displayValue(entry.value), fontFamily = FontFamily.Monospace)
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text(if (counter) "Add this amount (negative to subtract)" else "Element") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Changes made on other nodes at the same time are kept too.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            Row {
+                if (!counter) {
+                    TextButton(
+                        enabled = input.isNotEmpty(),
+                        onClick = { onRun { it.removeElement(entry.key, input) } },
+                    ) { Text("Remove") }
+                }
+                TextButton(
+                    enabled = if (counter) input.trim().toLongOrNull() != null else input.isNotEmpty(),
+                    onClick = {
+                        if (counter) onRun { it.increment(entry.key, input.trim().toLong()) }
+                        else onRun { it.addElement(entry.key, input) }
+                    },
+                ) { Text("Add") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

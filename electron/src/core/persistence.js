@@ -4,6 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {Journal,syncDir}=require('./journal');
 
+/** A failed save is tried again after this long, doubling up to the limit. */
+const RETRY_FIRST_MS = 1000;
+const RETRY_LIMIT_MS = 60_000;
+
 /**
  * Writes a JSON state file atomically (temp file + rename), gated on a
  * generation number so a slow, out-of-order save can never overwrite the file
@@ -11,7 +15,9 @@ const {Journal,syncDir}=require('./journal');
  *
  * Errors are reported through onError rather than thrown: every call site is a
  * mutation that has already succeeded in memory, and failing a write should not
- * unwind it.
+ * unwind it. A failed save is retried until one lands: waiting for the next
+ * mutation meant that a disk full for a minute could cost the last edit of a
+ * node that then sat idle.
  */
 class Persister {
   constructor(filePath, opts = {}) {
@@ -23,6 +29,11 @@ class Persister {
     this.onError = opts.onError || (() => {});
     this.pending = null;
     this.queued = null;
+    this.retryFirstMs = opts.retryFirstMs || RETRY_FIRST_MS;
+    this.retryMs = this.retryFirstMs;
+    this.retryTimer = null;
+    /** What the last save failed to write, until something lands. */
+    this.failed = null;
   }
 
   /** Reads the persisted state; null when the file does not exist yet. Throws on a corrupt file. */
@@ -54,6 +65,7 @@ class Persister {
     this.health.durable = false;
     if (this.blocked) return;
     this.queued = state;
+    clearTimeout(this.retryTimer);
     if (!this.pending) this.pending = this.drain();
   }
 
@@ -69,15 +81,33 @@ class Persister {
         await this.journal.save(state,s=>this.writeAtomic(s));
         this.health.lastSuccessMs = Date.now();
         this.health.error = '';
+        this.retryMs = this.retryFirstMs;
+        this.failed = null;
         this.health.pending = !!this.queued;
         this.health.durable=this.journal.mode==='journal-sync'&&!this.queued;
         if(this.health.durable)this.health.lastDurableMs=this.health.lastSuccessMs;
       } catch (e) {
         this.health.error = e.message;
         this.onError(e);
+        this.failed = queued;
+        if (!this.queued) this.retryLater();
       }
     }
     this.pending = null;
+  }
+
+  retryNow() {
+    clearTimeout(this.retryTimer);
+    if (this.pending || !this.failed) return;
+    this.queued = this.failed;
+    this.pending = this.drain();
+  }
+
+  retryLater() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this.retryNow(), this.retryMs);
+    this.retryTimer.unref();
+    this.retryMs = Math.min(this.retryMs * 2, RETRY_LIMIT_MS);
   }
 
   protect(error) {
@@ -103,8 +133,9 @@ class Persister {
     if(this.journal.mode==='journal-sync')syncDir(path.dirname(this.path));
   }
 
-  /** Resolves once every queued write has landed. Shutdown and the tests wait on it. */
+  /** Resolves once every queued write has landed, giving a failed one another try. Shutdown and the tests wait on it. */
   flush() {
+    this.retryNow();
     return this.pending || Promise.resolve();
   }
 }

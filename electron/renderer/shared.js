@@ -161,6 +161,31 @@
     return `${displayValue(u.value)} · ${expiry}`;
   }
 
+  /**
+   * What to tell someone before new storage limits take effect, or '' when
+   * there is nothing they need to weigh.
+   */
+  function describeLimits(p) {
+    const limit = (n, unit) => (n > 0 ? `${n}${unit}` : 'no limit');
+    const lines = [];
+    if (p.oversizedCount > 0) {
+      const names = p.oversized.map((o) => `${displayKey(o.key)} (${formatBytes(o.bytes)})`).join(', ');
+      lines.push(`${p.oversizedCount} stored value(s) are larger than ${limit(p.maxValueBytes, ' bytes')}: ${names}`
+        + `${p.oversizedCount > p.oversized.length ? ', …' : ''}. They stay, but updates to them will be refused unless they fit.`);
+    }
+    if (p.maxKeys > 0 && p.liveKeys >= p.maxKeys) {
+      lines.push(`This node holds ${p.liveKeys} keys, so a limit of ${p.maxKeys} refuses every new key. Nothing is deleted.`);
+    }
+    if (p.peers.length > 0) {
+      lines.push('Peers with other limits: ' + p.peers.map((x) => `${x.name} (value ${limit(x.maxValueBytes, ' bytes')}, `
+        + `keys ${limit(x.maxKeys, '')})`).join(', ') + '. What one node refuses and another holds never converges.');
+    }
+    if (p.unknown.length > 0 && (p.maxValueBytes > 0 || p.maxKeys > 0)) {
+      lines.push(`Limits not known for: ${p.unknown.join(', ')}.`);
+    }
+    return lines.join('\n\n');
+  }
+
   function settingsNotKept(typed, stored) {
     const out = [];
     for (const [name, value] of Object.entries(typed)) {
@@ -191,6 +216,7 @@
     ttlRemaining,
     isStale,
     settingsNotKept,
+    describeLimits,
     describeRestoreSide,
     STALE_AFTER_MS,
     FINGERPRINT_BUCKETS,

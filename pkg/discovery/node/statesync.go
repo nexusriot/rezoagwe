@@ -1,6 +1,7 @@
 package node
 
 import (
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -27,10 +28,15 @@ func (n *Node) stateResponse(limit int) pb.StateResponse {
 	if limit > 0 && len(updates) > limit {
 		updates = updates[:limit]
 	}
-	return pb.StateResponse{
-		KV:   updates,
-		Chat: lastChat(n.Model.ChatLog(), stateSyncChatLines),
+	resp := pb.StateResponse{Chat: lastChat(n.Model.ChatLog(), stateSyncChatLines), KV: []pb.KVUpdate{}}
+	for _, u := range updates {
+		if u.Type != "" {
+			resp.Typed = append(resp.Typed, u)
+		} else {
+			resp.KV = append(resp.KV, u)
+		}
 	}
+	return resp
 }
 
 // lastChat returns the newest n entries a joiner may see.
@@ -52,10 +58,29 @@ func lastChat(entries []pb.ChatEntry, n int) []pb.ChatEntry {
 	return out[len(out)-n:]
 }
 
-func (n *Node) requestStateFromRandomPeer() {
-	if peer := n.randomPeer(); peer != "" {
-		n.requestStateFrom(peer)
+// stateSyncPeers is how many peers a joining node pulls from.
+const stateSyncPeers = 3
+
+// requestStateFromPeers pulls the snapshots of a few random peers and merges
+// them. One peer's snapshot carries that peer's gaps; what several hold between
+// them carries far fewer, and merging is safe in any order.
+//
+// The pulls run at once, so a peer that does not answer costs the join its
+// timeout and not the state the others would have given it.
+func (n *Node) requestStateFromPeers() {
+	peers := n.Model.GetNodes()
+	n.rndMu.Lock()
+	n.rnd.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
+	n.rndMu.Unlock()
+	var wg sync.WaitGroup
+	for _, peer := range peers[:min(len(peers), stateSyncPeers)] {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.requestStateFrom(peer)
+		}()
 	}
+	wg.Wait()
 }
 
 // requestStateFrom pulls a peer's snapshot, preferring the stream path so the
@@ -173,5 +198,5 @@ func (n *Node) applyRoster(roster pb.BootstrapRoster) {
 	}
 	n.ev.PeersChanged()
 	n.helloAllPeers()
-	n.requestStateFromRandomPeer()
+	n.requestStateFromPeers()
 }

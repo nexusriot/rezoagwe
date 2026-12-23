@@ -228,8 +228,11 @@ func (n *Node) namedDifferencesLimit(addr string, buckets []int, limit int) ([]K
 		// Equal versions holding different values is divergence, not agreement.
 		// A peer too old to send a hash sends an empty one, which cannot be
 		// compared and so is not treated as a difference.
-		sameVersion := agreed && reply.DigestVersion == 2 && (r.ValueHash != l.ValueHash || r.ExpiresAt != l.ExpiresAt)
-		if agreed && !sameVersion {
+		// Two states of one typed value merge, so for those it is only a repair
+		// that has not happened yet.
+		merges := l.Type != "" && l.Type == r.Type
+		sameVersion := agreed && !merges && reply.DigestVersion == 2 && (r.ValueHash != l.ValueHash || r.ExpiresAt != l.ExpiresAt)
+		if agreed && !sameVersion && l.ValueHash == r.ValueHash {
 			continue
 		}
 		d := KeyDifference{

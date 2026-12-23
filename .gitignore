@@ -2,6 +2,7 @@
 .idea/
 .vscode/
 .DS_Store
+.serena/
 
 # build output
 build/
@@ -29,11 +30,17 @@ coverage.html
 # runtime data / persistence
 /data-dir*/
 *.tmp
+# `rezoagwectl export <file>` writes here before renaming
+.*.tmp-*
 # Runtime journals and retained corruption evidence; keep exports/JSON fixtures visible.
 *.wal
 *.corrupt-*
 *.profile-owner
 *.migrated
+*.migrated-*
+# Disk-backed storage (-durability disk), and what it is renamed to on the way out
+*.db/
+*.db.retired-*
 # what `-snapshot-dir .` rotates in the working directory (rezoagwe-<stamp>.json)
 rezoagwe-[0-9]*-[0-9]*.json
 
@@ -61,4 +68,3 @@ electron/shots/
 !electron/build/
 electron/build/icon.png
 electron/build/icons/
-.serena/

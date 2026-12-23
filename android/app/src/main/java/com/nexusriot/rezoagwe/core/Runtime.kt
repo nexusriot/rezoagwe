@@ -21,6 +21,9 @@ data class Settings(
     val bootstrapPort: Int = 9999,
     val tombstoneTtlSec: Long = 0,
     val durability: String = "snapshot",
+    /** Storage limits, 0 for none. */
+    val maxValueBytes: Int = 0,
+    val maxKeys: Int = 0,
 ) {
     fun seedList(): List<String> =
         seeds.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -56,6 +59,8 @@ data class Settings(
         psk = psk.trim(),
         cluster = cluster.trim().ifBlank { fallback.cluster },
         bootstrapPort = bootstrapPort.takeIf { it in VALID_PORTS } ?: fallback.bootstrapPort,
+        maxValueBytes = maxValueBytes.takeIf { it >= 0 } ?: fallback.maxValueBytes,
+        maxKeys = maxKeys.takeIf { it >= 0 } ?: fallback.maxKeys,
     )
 
     /**
@@ -81,10 +86,14 @@ data class Settings(
         if (bootstrapPort !in VALID_PORTS) {
             out += "Bootstrap port $bootstrapPort is not a usable port; keeping ${fallback.bootstrapPort}."
         }
+        if (maxValueBytes < 0) out += "The largest value must be a whole number up to ${Int.MAX_VALUE}, 0 for no limit; keeping ${fallback.maxValueBytes}."
+        if (maxKeys < 0) out += "The most keys must be a whole number up to ${Int.MAX_VALUE}, 0 for no limit; keeping ${fallback.maxKeys}."
         if (nick.isBlank()) out += "Nickname cannot be blank; keeping ${fallback.nick}."
         if (cluster.isBlank()) out += "Cluster name cannot be blank; keeping ${fallback.cluster}."
         return out
     }
+
+    fun limits() = Limits(maxValueBytes, maxKeys)
 
     fun toNodeConfig() = NodeConfig(
         advertiseHost = advertiseHost,
@@ -95,6 +104,7 @@ data class Settings(
         cluster = cluster,
         tombstoneTtlSec = tombstoneTtlSec,
         durability = durability,
+        limits = limits(),
     )
 
     fun toBootstrapConfig() = BootstrapConfig(
@@ -146,6 +156,8 @@ object SettingsStore {
             cluster = p.getString("cluster", defaults.cluster)!!,
             bootstrapPort = p.getInt("bootstrapPort", defaults.bootstrapPort),
             tombstoneTtlSec = p.getLong("tombstoneTtlSec", defaults.tombstoneTtlSec),
+            maxValueBytes = p.getInt("maxValueBytes", defaults.maxValueBytes),
+            maxKeys = p.getInt("maxKeys", defaults.maxKeys),
         ).sanitized()
     }
 
@@ -160,6 +172,8 @@ object SettingsStore {
             .putString("cluster", s.cluster)
             .putInt("bootstrapPort", s.bootstrapPort)
             .putLong("tombstoneTtlSec", s.tombstoneTtlSec)
+            .putInt("maxValueBytes", s.maxValueBytes)
+            .putInt("maxKeys", s.maxKeys)
             .apply()
     }
 }
@@ -250,8 +264,9 @@ object Runtime {
             }
             engineRef = NodeEngine(updated.toNodeConfig(), stateFile(context), scope)
             if (wasRunning) startNode(context)
-        } else if (previous.nick != updated.nick) {
-            engine.renameSelf(updated.nick)
+        } else {
+            if (previous.nick != updated.nick) engine.renameSelf(updated.nick)
+            if (previous.limits() != updated.limits()) engine.setLimits(updated.limits())
         }
 
         val bootstrap = bootstrapRef!!

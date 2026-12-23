@@ -235,6 +235,28 @@ test('the Electron client joins a real Go cluster and replicates both ways', { s
     return engine.store.get('while-deaf') === 'repaired';
   });
 
+  // 7b. Counters and sets, changed on both sides at once. Each side is deaf to
+  // the other while it happens, so what brings them together is the tree
+  // exchange and the merge, not a write that was simply delivered.
+  await waitFor('each side to know the other understands the tree', async () => engine.peerTrees.has(GO_NODE));
+  engine.handlePacket = () => {};
+  const realSend = engine.send.bind(engine);
+  engine.send = async () => {};
+  await engine.increment('visits', 2);
+  await engine.addElement('tags', 'électron 😀');
+  await http('POST', '/counter/visits?by=5');
+  await http('POST', '/set/tags?op=add', '<go> & "co"');
+  await sleep(300);
+  engine.handlePacket = realHandle;
+  engine.send = realSend;
+  await waitFor('both counters to hold every increment and both sets every element', async () => {
+    await engine.antiEntropyRound(GO_NODE);
+    await sleep(300);
+    const wanted = '["<go> & \\"co\\"","électron 😀"]';
+    return engine.store.get('visits') === '7' && (await http('GET', '/kv/visits')).text === '7'
+      && engine.store.get('tags') === wanted && (await http('GET', '/kv/tags')).text === wanted;
+  });
+
   // 8. A value too large for a datagram, both ways, over real sockets.
   //
   // The datagram is refused on size, so the frame has to travel as a stream

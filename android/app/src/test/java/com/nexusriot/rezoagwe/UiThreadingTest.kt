@@ -19,7 +19,7 @@ import org.junit.Test
  *
  * The rule is mechanical, so it is checked mechanically: every call listed in
  * [SENDING_CALLS] found under `ui/` or `service/` has to sit inside a block
- * opened with `Dispatchers.IO`.
+ * opened with `Dispatchers.IO`, or in a `thread { }` of its own.
  */
 class UiThreadingTest {
     @Test
@@ -70,11 +70,20 @@ class UiThreadingTest {
         assertTrue(!calls.first { it.call == "node.delete(" }.insideIoBlock)
     }
 
+    @Test
+    fun theCheckAcceptsAThreadOfItsOwn() {
+        val source = """
+            service.run { thread(name = "") { Runtime.stopNode(context) } }
+            Runtime.stopNode(context)
+        """.trimIndent()
+        assertTrue(findCalls(source).map { it.insideIoBlock } == listOf(true, false))
+    }
+
     private data class Call(val call: String, val insideIoBlock: Boolean)
 
     /**
      * Walks the source tracking brace depth, remembering the depth at which a
-     * block introduced by `Dispatchers.IO` opened. Crude next to a parser, but it
+     * block introduced by one of [OFF_MAIN] opened. Crude next to a parser, but it
      * reads the same two things a reviewer does — is this one of those calls, and
      * is it inside one of those blocks.
      */
@@ -85,9 +94,10 @@ class UiThreadingTest {
         var pendingIo = false
         var i = 0
         while (i < source.length) {
-            if (source.startsWith(DISPATCHER, i)) {
+            val opener = OFF_MAIN.firstOrNull { source.startsWith(it, i) }
+            if (opener != null) {
                 pendingIo = true
-                i += DISPATCHER.length
+                i += opener.length
                 continue
             }
             when (source[i]) {
@@ -131,7 +141,7 @@ class UiThreadingTest {
     }
 
     private companion object {
-        const val DISPATCHER = "Dispatchers.IO"
+        val OFF_MAIN = listOf("Dispatchers.IO", " thread(", "\nthread(")
 
         /**
          * Everything that reaches [com.nexusriot.rezoagwe.core.NodeEngine.send], plus
@@ -143,6 +153,10 @@ class UiThreadingTest {
             "node.compareAndSet(",
             "node.delete(",
             "node.compareAndDelete(",
+            "node.increment(",
+            "node.addElement(",
+            "node.removeElement(",
+            "node.setLimits(",
             "node.submit(",
             "node.sendChat(",
             "node.sendAction(",

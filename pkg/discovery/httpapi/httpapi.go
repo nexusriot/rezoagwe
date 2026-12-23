@@ -138,6 +138,8 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("GET /kv/{key...}", s.handleGet)
 	mux.HandleFunc("PUT /kv/{key...}", s.handlePut)
 	mux.HandleFunc("DELETE /kv/{key...}", s.handleDelete)
+	mux.HandleFunc("POST /counter/{key...}", s.handleCounter)
+	mux.HandleFunc("POST /set/{key...}", s.handleSet)
 	mux.HandleFunc("GET /history/{key...}", s.handleHistory)
 	mux.HandleFunc("GET /chat", s.handleChatGet)
 	mux.HandleFunc("POST /chat", s.handleChatPost)
@@ -283,6 +285,7 @@ func parseVersion(s string) (pb.Version, error) {
 	if s == "" || s == "*" {
 		return pb.Version{}, nil
 	}
+	s, _, _ = strings.Cut(s, "+") // the revision of a typed value; see etagOf
 	counter, node, ok := strings.Cut(s, ".")
 	if !ok {
 		return pb.Version{}, fmt.Errorf("malformed version %q", s)
@@ -439,6 +442,7 @@ type kvItem struct {
 	Value     string `json:"value"`
 	Version   string `json:"version"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Type      string `json:"type,omitempty"`
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -458,6 +462,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			Value:     e.Value,
 			Version:   formatVersion(e.Version),
 			ExpiresAt: e.ExpiresAt,
+			Type:      e.Type,
 		})
 	}
 	if r.URL.Query().Has("limit") {
@@ -548,6 +553,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, prefix stri
 				Value:     e.Value,
 				Version:   formatVersion(e.Version),
 				ExpiresAt: e.ExpiresAt,
+				Type:      e.Type,
 			})
 		}
 		fmt.Fprintf(w, "id: %s\n", watcher.Cursor)
@@ -616,6 +622,71 @@ func writeEvent(w http.ResponseWriter, name string, v interface{}) bool {
 	return err == nil
 }
 
+// etagOf identifies what a read of the entry returned. For a counter or a set
+// the version is not enough: merging a peer's state can change the value under
+// the same one, and a poller would be told nothing had happened.
+func etagOf(e model.Entry) string {
+	if e.Type != "" {
+		return `"` + formatVersion(e.Version) + "+" + e.Rev + `"`
+	}
+	return `"` + formatVersion(e.Version) + `"`
+}
+
+// handleCounter adds to a counter and answers with the new total.
+func (s *Server) handleCounter(w http.ResponseWriter, r *http.Request) {
+	by := int64(1)
+	if raw := r.URL.Query().Get("by"); raw != "" {
+		var err error
+		if by, err = strconv.ParseInt(raw, 10, 64); err != nil {
+			writeErr(w, http.StatusBadRequest, "malformed by: %q", raw)
+			return
+		}
+	}
+	key := r.PathValue("key")
+	e, err := s.node.Increment(key, by)
+	s.finishTyped(w, key, e, err)
+}
+
+// handleSet adds the body to a set, or removes it with ?op=remove, and answers
+// with the elements.
+func (s *Server) handleSet(w http.ResponseWriter, r *http.Request) {
+	op := s.node.AddElement
+	switch raw := r.URL.Query().Get("op"); raw {
+	case "", "add":
+	case "remove":
+		op = s.node.RemoveElement
+	default:
+		writeErr(w, http.StatusBadRequest, "op must be add or remove, got %q", raw)
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	key := r.PathValue("key")
+	e, err := op(key, string(body))
+	s.finishTyped(w, key, e, err)
+}
+
+func (s *Server) finishTyped(w http.ResponseWriter, key string, e model.Entry, err error) {
+	if err != nil {
+		writeRefusal(w, key, err)
+		return
+	}
+	if e.Key == "" {
+		writeErr(w, http.StatusNotFound, "no such key: %s", key)
+		return
+	}
+	// Read back rather than echoed: it carries the revision the ETag needs.
+	if cur, ok := s.node.Entry(key); ok && cur.Version.Equal(e.Version) {
+		e = cur
+		w.Header().Set("ETag", etagOf(e))
+	}
+	w.Header().Set("X-Rezoagwe-Type", e.Type)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, e.Value)
+}
+
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	e, ok := s.node.Entry(key)
@@ -623,8 +694,11 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such key: %s", key)
 		return
 	}
-	etag := `"` + formatVersion(e.Version) + `"`
+	etag := etagOf(e)
 	w.Header().Set("ETag", etag)
+	if e.Type != "" {
+		w.Header().Set("X-Rezoagwe-Type", e.Type)
+	}
 	if e.ExpiresAt > 0 {
 		w.Header().Set("X-Rezoagwe-Expires", strconv.FormatInt(e.ExpiresAt, 10))
 	}
@@ -644,8 +718,8 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "unknown durability request")
 		return
 	}
-	if durable == "durable" && s.node.Model.PersistenceHealth().Mode != "journal-sync" {
-		writeErr(w, 409, "durable acknowledgement requires journal-sync persistence")
+	if durable == "durable" && !s.node.Model.SyncsToDisk() {
+		writeErr(w, 409, "durable acknowledgement requires journal-sync or disk-sync persistence")
 		return
 	}
 	key := r.PathValue("key")
@@ -701,6 +775,10 @@ func writeRefusal(w http.ResponseWriter, key string, err error) {
 	switch {
 	case errors.Is(err, model.ErrVersionMismatch):
 		writeErr(w, http.StatusPreconditionFailed, "version mismatch for %s", key)
+	case errors.Is(err, model.ErrWrongType):
+		writeErr(w, http.StatusConflict, "%s: %s", key, err)
+	case errors.Is(err, pb.ErrCountOverflow):
+		writeErr(w, http.StatusUnprocessableEntity, "%s: %s", key, err)
 	case errors.Is(err, model.ErrNotRepresentable):
 		// 422, not 400: the request is well-formed, and the body is exactly
 		// the bytes the client meant to send. What cannot be processed is

@@ -49,10 +49,54 @@ func (n *Node) write(key, value string, ttl time.Duration, expect *pb.Version) (
 		}
 		return u, err
 	}
-	n.Metrics.KVLocalWrites.Add(1)
-	n.broadcast(pb.KindKV, u)
-	n.ev.KVChanged()
+	n.published(u)
 	return u, nil
+}
+
+// published counts a local write and replicates it.
+func (n *Node) published(u pb.KVUpdate) {
+	n.Metrics.KVLocalWrites.Add(1)
+	n.replicate(u)
+	n.ev.KVChanged()
+}
+
+// replicate sends one update to every peer, under the kind its type needs.
+func (n *Node) replicate(u pb.KVUpdate) {
+	if u.Type != "" {
+		n.broadcast(pb.KindTyped, pb.KVBatch{Updates: []pb.KVUpdate{u}})
+		return
+	}
+	n.broadcast(pb.KindKV, u)
+}
+
+// Increment adds delta to a counter, creating it at zero, and returns the new
+// total. Concurrent increments on different nodes all count.
+func (n *Node) Increment(key string, delta int64) (model.Entry, error) {
+	return n.typed(n.Model.Store.Increment(key, delta))
+}
+
+// AddElement adds an element to a set, creating it empty.
+func (n *Node) AddElement(key, elem string) (model.Entry, error) {
+	return n.typed(n.Model.Store.AddElement(key, elem))
+}
+
+// RemoveElement removes an element from a set. Removing one that is not there
+// is not an error. An add made elsewhere at the same time survives it.
+func (n *Node) RemoveElement(key, elem string) (model.Entry, error) {
+	u, err := n.Model.Store.RemoveElement(key, elem)
+	if err == nil && u.Key == "" && u.Version.Zero() {
+		e, _ := n.Model.Store.GetEntry(key)
+		return e, nil
+	}
+	return n.typed(u, err)
+}
+
+func (n *Node) typed(u pb.KVUpdate, err error) (model.Entry, error) {
+	if err != nil {
+		return model.Entry{}, err
+	}
+	n.published(u)
+	return model.Entry{Key: u.Key, Value: pb.RenderTyped(u.Type, u.Value), Version: u.Version, Type: u.Type}, nil
 }
 
 // Delete tombstones a key and replicates the tombstone.
@@ -73,9 +117,7 @@ func (n *Node) remove(key string, expect *pb.Version) (pb.KVUpdate, error) {
 		}
 		return u, err
 	}
-	n.Metrics.KVLocalWrites.Add(1)
-	n.broadcast(pb.KindKV, u)
-	n.ev.KVChanged()
+	n.published(u)
 	return u, nil
 }
 
@@ -204,7 +246,14 @@ func (n *Node) ImportEntries(data []byte, asLocalWrites bool) (ImportResult, err
 						continue // already expired; nothing to seed
 					}
 				}
-				_, err = n.Set(u.Key, u.Value, ttl)
+				opt := model.WriteOptions{Type: u.Type, Replace: true}
+				if ttl > 0 {
+					opt.ExpiresAt = u.ExpiresAt
+				}
+				var written pb.KVUpdate
+				if written, err = n.Model.Store.Write(u.Key, u.Value, opt); err == nil {
+					n.published(written)
+				}
 			}
 			if err != nil {
 				res.refuse(u.Key, err)
@@ -218,7 +267,7 @@ func (n *Node) ImportEntries(data []byte, asLocalWrites bool) (ImportResult, err
 			res.refuse(u.Key, err)
 		} else if applied {
 			res.Applied++
-			n.broadcast(pb.KindKV, u)
+			n.replicate(u)
 		}
 	}
 	if res.Refused > 0 {
