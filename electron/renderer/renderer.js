@@ -22,6 +22,7 @@ const state = {
   status: { running: false, peers: 0, keys: 0, tombstones: 0, uptimeSec: 0, addr: '', nick: '', cluster: '' },
   entries: [],
   peers: [],
+  members: null,
   chat: [],
   activity: [],
   metrics: null,
@@ -68,6 +69,7 @@ function h(tag, attrs, ...children) {
 
 const clear = (el) => {
   while (el.firstChild) el.removeChild(el.firstChild);
+  return el;
 };
 
 /**
@@ -122,6 +124,56 @@ function openModal(build) {
   return close;
 }
 
+// ---- backups ----------------------------------------------------------------
+
+const passwordField = (label) => {
+  const input = h('input', { type: 'password' });
+  return { input, field: h('label', { class: 'field' }, h('span', { text: label }), input) };
+};
+
+function exportDialog() {
+  openModal((modal, close) => {
+    const first = passwordField('Password (blank = not encrypted)');
+    const again = passwordField('Password again');
+    const problem = h('div', { class: 'hint' });
+    modal.append(h('h2', { text: 'Export the store' }), first.field, again.field,
+      h('div', { class: 'hint', text: 'Without this password the file cannot be opened, by anyone. The Android app and '
+        + 'rezoagwectl open it with the same one.' }), problem,
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: close }),
+        h('button', {
+          class: 'btn primary', type: 'button', text: 'Export',
+          onclick: () => {
+            if (first.input.value !== again.input.value) {
+              problem.textContent = 'The passwords differ.';
+              return;
+            }
+            close();
+            api.store.export(first.input.value);
+          },
+        })));
+  });
+}
+
+async function importBackup(asLocalWrites, password) {
+  const result = await api.store.import(asLocalWrites, password);
+  if (!result || !result.needsPassword) return;
+  openModal((modal, close) => {
+    const { input, field } = passwordField('Password');
+    modal.append(h('h2', { text: 'This file is encrypted' }), field,
+      h('div', { class: 'hint', text: result.wrong ? 'That is not its password.' : S.BACKUP_PASSWORD_HINT }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: close }),
+        h('button', {
+          class: 'btn primary', type: 'button', text: 'Open',
+          onclick: () => {
+            close();
+            importBackup(asLocalWrites, input.value);
+          },
+        })));
+  });
+}
+
 // ---- key dialog -------------------------------------------------------------
 
 function keyDialog({ title, entry, keyEditable, guardHint, onSave }) {
@@ -131,6 +183,7 @@ function keyDialog({ title, entry, keyEditable, guardHint, onSave }) {
     const remaining = entry && entry.expiresAt ? Math.max(0, entry.expiresAt - nowSec()) : 0;
     const ttlInput = h('input', { type: 'number', min: '0', value: remaining ? String(remaining) : '' });
     const guardInput = h('input', { type: 'checkbox' });
+    const copiesInput = h('input', { type: 'number', min: '0', value: '' });
 
     modal.append(
       h('h2', { text: title }),
@@ -138,6 +191,8 @@ function keyDialog({ title, entry, keyEditable, guardHint, onSave }) {
       h('label', { class: 'field' }, h('span', { text: 'Value' }), valueInput),
       h('label', { class: 'field' },
         h('span', { text: 'TTL in seconds (blank = never expires)' }), ttlInput),
+      h('label', { class: 'field' },
+        h('span', { text: 'Wait until this many other nodes saved it (blank = do not wait)' }), copiesInput),
       h('label', { class: 'check' }, guardInput, guardHint),
       h('div', { class: 'hint', text: entry && entry.version
         ? `Guarding compares against v${entry.version.counter}, the version shown when this opened.`
@@ -157,10 +212,101 @@ function keyDialog({ title, entry, keyEditable, guardHint, onSave }) {
               value: valueInput.value,
               ttlSeconds: Number(ttlInput.value) || 0,
               guard: guardInput.checked,
+              copies: Math.floor(Number(copiesInput.value)) || 0,
             });
           },
         })),
     );
+  });
+}
+
+/** Stores a file as a value, after saying how large it is. */
+async function fileDialog(onSave) {
+  const file = await api.kv.pickFile();
+  if (!file) return;
+  openModal((modal, close) => {
+    const keyInput = h('input', { type: 'text', value: file.name });
+    const copiesInput = h('input', { type: 'number', min: '0', value: '' });
+    const large = h('input', { type: 'checkbox' });
+    const store = h('button', {
+      class: 'btn primary', type: 'button', text: 'Store', disabled: file.large,
+      onclick: async () => {
+        const key = keyInput.value.trim();
+        if (!key) return;
+        close();
+        await onSave({ key, large: large.checked, copies: Math.floor(Number(copiesInput.value)) || 0 });
+      },
+    });
+    large.addEventListener('change', () => { store.disabled = !large.checked; });
+    modal.append(
+      h('h2', { text: `Store ${file.name}` }),
+      h('div', { class: 'kv-meta my8', text: `${S.formatBytes(file.size)}. Replaces what the key holds now.` }),
+      h('label', { class: 'field' }, h('span', { text: 'Key' }), keyInput),
+      h('label', { class: 'field' },
+        h('span', { text: 'Wait until this many other nodes saved it (blank = do not wait)' }), copiesInput));
+    if (file.large) modal.append(h('label', { class: 'check' }, large, S.LARGE_FILE_HINT));
+    modal.append(h('div', { class: 'actions' },
+      h('button', { class: 'btn', type: 'button', onclick: close, text: 'Cancel' }), store));
+    keyInput.focus();
+  });
+}
+
+/** Asks every peer to save a value, and lists what each of them said. */
+function savedWhereDialog(key) {
+  openModal((modal, close) => {
+    const synced = h('input', { type: 'checkbox' });
+    const body = h('div', { class: 'my8' });
+    const ask = async () => {
+      clear(body).append(h('div', { class: 'empty', text: 'Asking every node…' }));
+      let lines;
+      try {
+        lines = S.describeConfirmation(await api.kv.confirm({ key, synced: synced.checked }));
+      } catch (e) {
+        lines = [e.message || String(e)];
+      }
+      clear(body).append(...lines.map((text) => h('div', { class: 'history-entry', text })));
+    };
+    synced.addEventListener('change', ask);
+    modal.append(h('h2', { text: `Who has saved ${S.displayKey(key)}` }),
+      h('label', { class: 'check' }, synced, 'Count only copies that survive a power cut'), body,
+      h('div', { class: 'hint', text: 'Nodes that lack the value are sent it. This is no vote: while the cluster is split, each '
+        + 'side can save another value for the key.' }),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: close, text: 'Close' })));
+    ask();
+  });
+}
+
+/** Changes a map field by field; without an entry it makes a new one. */
+function mapDialog(entry, onDone) {
+  openModal((modal, close) => {
+    const keyInput = h('input', { type: 'text', value: entry ? entry.key : '', disabled: !!entry });
+    const name = h('input', { type: 'text' });
+    const value = h('textarea', { rows: 3 });
+    const run = (op, field, arg) => async () => {
+      const key = entry ? entry.key : keyInput.value.trim();
+      if (!key || !field()) return;
+      close();
+      await onDone(await api.kv.operate({ key, op, field: field(), arg: arg ? arg() : undefined }), key);
+    };
+    modal.append(h('h2', { text: entry ? `Change ${entry.key}` : 'New map' }));
+    if (!entry) modal.append(h('label', { class: 'field' }, h('span', { text: 'Key' }), keyInput));
+    for (const [field, held] of entry ? Object.entries(JSON.parse(entry.value)) : []) {
+      modal.append(h('div', { class: 'map-field' },
+        h('div', { class: 'grow' }, h('div', { class: 'kv-key', text: S.displayKey(field) }), h('div', { class: 'kv-value', text: S.displayValue(held) })),
+        h('button', {
+          class: 'btn tiny', type: 'button', text: 'Edit',
+          onclick: () => { name.value = field; value.value = held; value.focus(); },
+        }),
+        h('button', { class: 'btn tiny danger', type: 'button', text: 'Remove', onclick: run('hdel', () => field) })));
+    }
+    modal.append(
+      h('label', { class: 'field' }, h('span', { text: 'Field' }), name),
+      h('label', { class: 'field' }, h('span', { text: 'Value' }), value),
+      h('div', { class: 'hint', text: 'Other fields changed elsewhere at the same time are kept; of two values for one field the later wins.' }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', onclick: close, text: 'Cancel' }),
+        h('button', { class: 'btn primary', type: 'button', text: 'Set field', onclick: run('hset', () => name.value, () => value.value) })));
+    (entry ? name : keyInput).focus();
   });
 }
 
@@ -194,8 +340,9 @@ function historyDialog(key) {
     const body = h('div', {}, h('div', { class: 'empty', text: 'Loading…' }));
     modal.append(body, h('div', { class: 'actions' },
       h('button', { class: 'btn', type: 'button', onclick: close, text: 'Close' })));
-    const history = await api.node.history(key);
+    const [history, signature] = await Promise.all([api.node.history(key), api.kv.signature(key)]);
     clear(body);
+    if (signature) body.append(h('div', { class: 'kv-meta my8', text: S.describeSignature(signature) }));
     if (!history.length) {
       body.append(h('div', { class: 'empty', text: 'No recorded versions.' }));
       return;
@@ -213,11 +360,11 @@ function historyDialog(key) {
   });
 }
 
-function confirmDialog({ title, body, confirmLabel, danger, onConfirm }) {
+function confirmDialog({ title, body, extra, confirmLabel, danger, onConfirm }) {
   openModal((modal, close) => {
     modal.append(
       h('h2', { text: title }),
-      h('div', { text: body }),
+      h('div', { text: body }), ...(extra ? [extra] : []),
       h('div', { class: 'actions' },
         h('button', { class: 'btn', type: 'button', onclick: close, text: 'Cancel' }),
         h('button', {
@@ -242,25 +389,36 @@ screens.keys = () => {
   const rows=h('div',{class:'rows'}), noticeBar=h('div',{});
   const viewport=h('div',{class:'key-viewport'},rows);
   const spacer=height=>{const el=h('div');el.style.height=`${height}px`;return el;};
-  let page={entries:[],total:0},offset=0,request=0,lastEntries=null,query=ui.filter||'';
+  // A page starts behind a key, not at a number: other writes then cannot make
+  // Next skip a key or show one twice. trail holds the starts of the pages before.
+  let page={entries:[],total:0,offset:0,next:''},after='',trail=[],request=0,lastEntries=null,query=ui.filter||'';
   const pageLabel=h('span',{});
-  const save=async(req,entry)=>{
-    const result=await api.kv.set({...req,expect:entry?entry.version:null});
+  const first=()=>{after='';trail=[];viewport.scrollTop=0;};
+  const save=async(req,entry,write=api.kv.set)=>{
+    if(req.copies)ui.notice=`Waiting for ${req.copies} other node(s) to save ${req.key}…`;
+    draw();
+    const result=await write({...req,expect:entry?entry.version:null}).catch(e=>({rejected:true,reason:e.message||String(e)}));
+    ui.notice=result&&result.confirmation?S.describeConfirmation(result.confirmation).join('; '):'';
     if(result&&result.rejected)ui.notice=`${req.key} was not written: ${result.reason}`;
     else if(result&&result.refused)ui.notice=`Guarded write to ${req.key} refused: a peer changed it since the form opened.`;
     await load();
   };
+  const changed=key=>async(result,made)=>{ui.notice=result.rejected?`${made||key} was not changed: ${result.reason}`:'';await load();};
+  const saveFile=async(entry)=>{
+    try{const file=await api.kv.saveFile(entry.key);if(file)toast('ok',`Saved to ${file}`);}
+    catch(e){toast('error',e.message||String(e));}
+  };
   const remove=async(entry)=>{
     try {
       const result=await api.kv.remove({key:entry.key,guard:true,expect:entry.version});
-      ui.notice=result?.refused ? `Delete refused: ${entry.key} changed since this version was displayed.` : '';
+      ui.notice=result?.rejected ? `Not deleted: ${result.reason}` : result?.refused ? `Delete refused: ${entry.key} changed since this version was displayed.` : '';
     } catch(e) { ui.notice=e.message||String(e); }
     await load();
   };
   const draw=()=>{
     clear(rows);clear(noticeBar);
     if(ui.notice)noticeBar.append(h('div',{class:'notice',text:ui.notice}));
-    pageLabel.textContent=`${page.total ? offset+1 : 0}–${Math.min(offset+page.entries.length,page.total)} of ${page.total}`;
+    pageLabel.textContent=`${page.entries.length ? page.offset+1 : 0}–${page.offset+page.entries.length} of ${page.total}`;
     // Fixed row height plus spacer rows keeps the DOM bounded while scrolling.
     const height=112,start=Math.max(0,Math.floor(viewport.scrollTop/height)-3);
     const end=Math.min(page.entries.length,start+Math.ceil((viewport.clientHeight||600)/height)+6);
@@ -270,73 +428,207 @@ screens.keys = () => {
       const ttl=S.ttlRemaining(entry.expiresAt,nowSec());
       rows.append(h('div',{class:'kv-row virtual-key-row'},
         h('div',{class:'kv-main'},h('div',{class:'kv-key',text:S.displayKey(entry.key)}),
-          h('div',{class:'kv-value',text:S.displayValue(entry.value)+(entry.truncated?' …':'')}),
-          h('div',{class:'kv-meta',text:`v${entry.version.counter} · ${entry.valueLength} characters${ttl===null?'':` · expires in ${S.formatUptime(ttl)}`}${entry.type?` · ${entry.type}`:''}`})),
+          h('div',{class:'kv-value',text:S.entryValue(entry)}),
+          h('div',{class:'kv-meta',text:`v${entry.version.counter} · ${entry.private==='locked'?'private':`${entry.valueLength} ${entry.binary?'bytes':'characters'}${entry.private?' · private':''}`}${ttl===null?'':` · expires in ${S.formatUptime(ttl)}`}${entry.type?` · ${entry.type}`:''}`})),
         h('div',{class:'kv-actions'},
-          h('button',{class:'btn tiny',text:'Edit',onclick:async()=>{
+          entry.binary?null:h('button',{class:'btn tiny',text:'Edit',onclick:async()=>{
             const full=await api.kv.get(entry.key);
             if(!full){ui.notice='This key was deleted; refresh the list.';await load();return;}
-            if(full.type){operateDialog(full,async(result)=>{if(result.rejected)ui.notice=`${full.key} was not changed: ${result.reason}`;await load();});return;}
-            keyDialog({title:`Edit ${full.key}`,entry:full,keyEditable:false,guardHint:'Guard: refuse if a peer changed it meanwhile',onSave:req=>save(req,full)});
+            if(full.binary){ui.notice='This value is binary now, so it cannot be edited here.';await load();return;}
+            if(full.type){(full.type==='map'?mapDialog:operateDialog)(full,changed(full.key));return;}
+            keyDialog({title:full.private==='locked'?`Replace ${full.key}: it is private, and this node cannot read it`:`Edit ${full.key}`,entry:full,keyEditable:false,guardHint:'Guard: refuse if a peer changed it meanwhile',onSave:req=>save(req,full)});
           }}),
           h('button',{class:'btn tiny',text:'History',onclick:()=>historyDialog(entry.key)}),
+          h('button',{class:'btn tiny',text:'Copies',title:'Who has saved it',onclick:()=>savedWhereDialog(entry.key)}),
+          h('button',{class:'btn tiny',text:'Save as…',onclick:()=>saveFile(entry)}),
           h('button',{class:'btn tiny danger',text:'Delete',onclick:()=>confirmDialog({title:`Delete ${entry.key}?`,body:'Delete this version and replicate its tombstone.',confirmLabel:'Delete',danger:true,onConfirm:()=>remove(entry)})}))));
     }
     rows.append(spacer((page.entries.length-end)*height));
   };
   const load=async()=>{
     const ticket=++request;
-    try {const result=await api.kv.list({query,offset,limit:200});if(ticket!==request)return;page=result;offset=result.offset;draw();}
+    try {
+      const result=await api.kv.list({query,after,limit:200});
+      if(ticket!==request)return;
+      if(!result.entries.length&&after){after=trail.pop()||'';await load();return;} // the last page was deleted
+      page=result;draw();
+    }
     catch(e){ui.notice=e.message||String(e);draw();}
   };
   viewport.addEventListener('scroll',draw);
   let debounce;
   const filterInput=h('input',{type:'text',placeholder:'Filter keys',value:query,oninput:e=>{
-    query=e.target.value;ui.filter=query;offset=0;viewport.scrollTop=0;
+    query=e.target.value;ui.filter=query;first();
     clearTimeout(debounce);debounce=setTimeout(load,150);
   }});
   const root=h('div',{class:'pane-body-inner'},h('div',{class:'toolbar'},
     h('button',{class:'btn primary',text:'New key',onclick:()=>keyDialog({title:'New key',entry:null,keyEditable:true,guardHint:'Guard: only write if the key does not exist',onSave:req=>save(req,null)})}),
+    h('button',{class:'btn',text:'New map',onclick:()=>mapDialog(null,changed(''))}),
+    h('button',{class:'btn',text:'Store a file',onclick:()=>fileDialog(req=>save(req,null,api.kv.setFile)).catch(e=>toast('error',e.message||String(e)))}),
     filterInput,h('span',{class:'spacer'}),
     h('button',{class:'btn ghost',text:'Restore backup',onclick:restoreDialog}),
-    h('button',{class:'btn ghost',text:'Export',onclick:()=>api.store.export()}),
-    h('button',{class:'btn ghost',text:'Import',onclick:()=>api.store.import(false)}),
-    h('button',{class:'btn ghost',text:'Seed',onclick:()=>api.store.import(true)})),
+    h('button',{class:'btn ghost',text:'Export',onclick:exportDialog}),
+    h('button',{class:'btn ghost',text:'Import',onclick:()=>importBackup(false)}),
+    h('button',{class:'btn ghost',text:'Seed',onclick:()=>importBackup(true)})),
     noticeBar,viewport,h('div',{class:'toolbar'},
-      h('button',{class:'btn',text:'Previous',onclick:()=>{offset=Math.max(0,offset-200);viewport.scrollTop=0;load();}}),
-      pageLabel,h('button',{class:'btn',text:'Next',onclick:()=>{if(offset+200<page.total){offset+=200;viewport.scrollTop=0;load();}}})));
+      h('button',{class:'btn',text:'Previous',onclick:()=>{if(after){after=trail.pop()||'';viewport.scrollTop=0;load();}}}),
+      pageLabel,h('button',{class:'btn',text:'Next',onclick:()=>{if(page.next){trail.push(after);after=page.next;viewport.scrollTop=0;load();}}})));
   const update=()=>{if(lastEntries!==state.entries){lastEntries=state.entries;load();}};
   return {root,update};
 };
 
-function restoreDialog(){
-  openModal((modal,close)=>{
-    let page=null;const chosen=new Set();
-    const missing=h('input',{type:'checkbox'}),cross=h('input',{type:'checkbox'});
-    const body=h('div',{}),message=h('div',{class:'notice'});
-    const draw=()=>{clear(body);if(!page)return;
-      body.append(h('div',{text:`Backup: ${page.sourceCluster} / ${page.source||'unknown'} · ${page.total} changed keys`}));
-      for(const item of page.items){
-        const box=h('input',{type:'checkbox',checked:chosen.has(item.key),onchange:e=>{if(e.target.checked)chosen.add(item.key);else chosen.delete(item.key);}});
-        body.append(h('div',{class:'history-entry'},h('label',{},box,` ${item.change}: ${S.displayKey(item.key)}`),
-          h('div',{text:`Current: ${S.describeRestoreSide(item.current)}`}),
-          h('div',{text:`Backup: ${S.describeRestoreSide(item.desired)}`}),
-          h('button',{class:'btn tiny',text:'Compare full values',onclick:async()=>{
-            const full=await api.restore.detail(page.id,item.key);
-            const detail=h('textarea',{class:'restore-detail',readOnly:true,value:JSON.stringify(full,null,2)});body.append(detail);detail.focus();
-          }})));
-      }
-      body.append(h('button',{class:'btn',text:'Previous',onclick:async()=>{page=await api.restore.page(page.id,Math.max(0,page.offset-100));draw();}}),
-        h('button',{class:'btn',text:'Next',onclick:async()=>{if(page.next>=0){page=await api.restore.page(page.id,page.next);draw();}}}));
+/** Preview a backup, choose keys, and restore them as a job that outlives the dialog. */
+function restoreDialog() {
+  openModal((modal, close) => {
+    let page = null;
+    let job = null;
+    let all = false;
+    let status = '';
+    const chosen = new Set();
+    const missing = h('input', { type: 'checkbox' });
+    const cross = h('input', { type: 'checkbox' });
+    const body = h('div', {});
+    const message = h('div', { class: 'notice' });
+    const actions = h('div', { class: 'actions' });
+    const attempt = (fn) => async () => {
+      try {
+        message.textContent = '';
+        await fn();
+      } catch (e) { message.textContent = e.message; }
     };
-    modal.append(h('h2',{text:'Restore selected backup keys'}),h('label',{},missing,' Delete local keys absent from backup'),h('label',{},cross,' Allow a backup from another cluster'),
-      h('button',{class:'btn',text:'Choose backup and preview',onclick:async()=>{try{page=await api.restore.open({deleteMissing:missing.checked,allowCrossCluster:cross.checked});chosen.clear();draw();}catch(e){message.textContent=e.message;}}}),message,body,
-      h('div',{class:'actions'},h('button',{class:'btn',text:'Cancel',onclick:close}),h('button',{class:'btn primary',text:'Restore selected keys',onclick:async()=>{
-        // Selections clear after an apply, so a second press used to do nothing at all.
-        if(!page){message.textContent='Choose a backup to preview first.';return;}
-        if(!chosen.size){message.textContent='Select at least one key to restore.';return;}
-        try{const result=await api.restore.apply(page.id,[...chosen]);message.textContent=`Restored ${result.restored}; changed since preview ${result.changed}; refused ${result.refused}. Replicas ${result.after.converged?'agree':'still differ'}.`;chosen.clear();draw();}catch(e){message.textContent=e.message;}
-      }})));
+    const button = (text, fn, cls = 'btn', disabled = false) => h('button', { class: cls, text, disabled, onclick: attempt(fn) });
+
+    const drawPreview = () => {
+      clear(body);
+      if (!page) return;
+      body.append(h('div', { text: `Backup: ${page.sourceCluster} / ${page.source || 'unknown'} · ${page.total} changed keys` }));
+      if (page.total) {
+        body.append(h('label', {}, h('input', {
+          type: 'checkbox', checked: all, onchange: (e) => { all = e.target.checked; drawPreview(); },
+        }), ` Select all ${page.total} keys`));
+      }
+      for (const item of page.items) {
+        const box = h('input', {
+          type: 'checkbox', checked: all || chosen.has(item.key), disabled: all,
+          onchange: (e) => { if (e.target.checked) chosen.add(item.key); else chosen.delete(item.key); },
+        });
+        body.append(h('div', { class: 'history-entry' },
+          h('label', {}, box, ` ${item.change}: ${S.displayKey(item.key)}`),
+          h('div', { text: `Current: ${S.describeRestoreSide(item.current)}` }),
+          h('div', { text: `Backup: ${S.describeRestoreSide(item.desired)}` }),
+          button('Compare full values', async () => {
+            const full = await api.restore.detail(page.id, item.key);
+            const detail = h('textarea', { class: 'restore-detail', readOnly: true, value: JSON.stringify(full, null, 2) });
+            body.append(detail);
+            detail.focus();
+          }, 'btn tiny')));
+      }
+      const turn = async (offset) => { page = await api.restore.page(page.id, offset); drawPreview(); };
+      body.append(button('Previous', () => turn(Math.max(0, page.offset - 100)), 'btn', page.offset === 0),
+        button('Next', () => turn(page.next), 'btn', page.next < 0));
+    };
+
+    const drawJob = () => {
+      clear(body);
+      const { state } = job;
+      body.append(h('div', { text: `Backup: ${job.sourceCluster} / ${job.source || 'unknown'}` }),
+        h('progress', { class: 'restore-progress', max: job.total, value: job.processed }),
+        h('div', { text: S.describeRestoreJob(job) }));
+      if (state === 'running') return;
+      const filter = h('select', { onchange: attempt(async () => { status = filter.value; await show(0); }) },
+        ...[['', 'All results'], ['rewritten', 'Written'], ['changed', 'Changed since preview'], ['refused', 'Refused'], ['not-attempted', 'Not attempted']]
+          .map(([value, text]) => h('option', { value, text, selected: value === status })));
+      body.append(filter);
+      for (const item of job.items) {
+        body.append(h('div', { class: 'history-entry', text: `${S.RESTORE_STATUS[item.status]}: ${S.displayKey(item.key)}${item.error ? ` — ${item.error}` : ''}` }));
+      }
+      if (!job.items.length) body.append(h('div', { class: 'hint', text: 'No such results.' }));
+      body.append(button('Previous', () => show(Math.max(0, job.offset - 100)), 'btn', job.offset === 0),
+        button('Next', () => show(job.next), 'btn', job.next < 0));
+    };
+
+    const drawActions = () => {
+      clear(actions);
+      if (!job) {
+        actions.append(button('Close', close), button('Restore selected keys', async () => {
+          if (!page) throw new Error('Choose a backup to preview first.');
+          if (!all && !chosen.size) throw new Error('Select at least one key to restore.');
+          job = await api.restore.start(page.id, all ? null : [...chosen]);
+          follow();
+        }, 'btn primary'));
+      } else if (job.state === 'running') {
+        actions.append(button('Close and keep restoring', close), button('Cancel restore', async () => {
+          await api.restore.cancel(job.id);
+          message.textContent = 'Cancelling. Keys already written stay.';
+        }, 'btn', job.phase === 'comparing'));
+      } else {
+        actions.append(button('Save results', async () => {
+          const file = await api.restore.save(job.id);
+          if (file) message.textContent = `Saved to ${file}. It lists key names, not values.`;
+        }), button('New restore', async () => {
+          job = null; page = null; all = false; status = ''; chosen.clear();
+          options.hidden = false;
+          drawPreview(); drawActions();
+        }), button('Close', close, 'btn primary'));
+      }
+    };
+
+    const show = async (offset) => {
+      job = await api.restore.job(job.id, { offset, status });
+      drawJob();
+    };
+    const poll = async () => {
+      if (!modal.isConnected) return; // the job goes on without the dialog
+      const { state, phase } = job;
+      try {
+        job = await api.restore.job(job.id);
+      } catch (e) {
+        message.textContent = e.message;
+        return;
+      }
+      drawJob();
+      // Only when they differ: redrawn four times a second, they lose clicks.
+      if (job.state !== state || job.phase !== phase) drawActions();
+      if (job.state === 'running') setTimeout(poll, 250);
+      else message.textContent = '';
+    };
+    const follow = () => {
+      options.hidden = true;
+      drawJob();
+      drawActions();
+      setTimeout(poll, 250);
+    };
+
+    const password = passwordField('Password');
+    const unlock = button('Open with this password', async () => {
+      preview(await api.restore.open({ deleteMissing: missing.checked, allowCrossCluster: cross.checked }, password.input.value));
+    });
+    password.field.hidden = true;
+    unlock.hidden = true;
+    const options = h('div', {},
+      h('label', {}, missing, ' Delete local keys absent from backup'),
+      h('label', {}, cross, ' Allow a backup from another cluster'),
+      button('Choose backup and preview', async () => {
+        const opened = await api.restore.open({ deleteMissing: missing.checked, allowCrossCluster: cross.checked });
+        preview(opened);
+      }), password.field, unlock);
+    const preview = (opened) => {
+      const locked = !!(opened && opened.needsPassword);
+      password.field.hidden = !locked;
+      unlock.hidden = !locked;
+      if (locked) message.textContent = opened.wrong ? 'That is not its password.' : `This backup is encrypted. ${S.BACKUP_PASSWORD_HINT}`;
+      if (!opened || locked) return;
+      password.input.value = '';
+      page = opened; all = false; chosen.clear();
+      drawPreview();
+    };
+    modal.append(h('h2', { text: 'Restore from a backup' }), options, message, body, actions);
+    drawActions();
+    // A restore started earlier may still be running, or have ended unseen.
+    attempt(async () => {
+      const latest = await api.restore.latest();
+      if (latest && !job && !page && latest.state === 'running') { job = latest; follow(); }
+    })();
   });
 }
 
@@ -363,22 +655,57 @@ screens.chat = () => {
     await api.node.submit(text);
   }
 
+  // The conversation as it goes on, or, when browsing, a stretch of the history
+  // that stays put: lines, the cursor for older ones, and the text searched for.
+  let browsing = null;
+  let request = 0;
+  const search = h('input', { type: 'text', placeholder: 'Search the history' });
+  const back = h('button', { class: 'btn', type: 'button', text: 'Back to now', onclick: () => { search.value = ''; browsing = null; request++; update(true); } });
+  const browse = async (query, before = '') => {
+    const ticket = ++request;
+    try {
+      const { lines, next } = await api.node.chatPage({ query, before, limit: 200 });
+      if (ticket !== request) return;
+      const held = before && browsing ? browsing.lines : [];
+      const from = log.scrollHeight - log.scrollTop;
+      browsing = { query, next, lines: [...lines, ...held] };
+      update(!before);
+      if (before) log.scrollTop = log.scrollHeight - from; // what was read stays where it is
+    } catch (e) {
+      toast('error', e.message || String(e));
+    }
+  };
+  let debounce;
+  search.addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => (search.value.trim() || browsing ? browse(search.value.trim()) : null), 200);
+  });
+
   const root = h('div', { class: 'pane-body-inner' },
+    h('div', { class: 'toolbar' }, search,
+      h('button', { class: 'btn', type: 'button', text: 'History', onclick: () => browse(search.value.trim()) }), back),
     log,
     h('div', { class: 'composer' },
       input,
       h('button', { class: 'btn primary', type: 'button', text: 'Send', onclick: submitChat })));
 
-  const update = () => {
+  const update = (toEnd = false) => {
+    back.hidden = !browsing;
+    if (browsing && !toEnd && log.dataset.shown === String(browsing.lines.length)) return; // new lines do not concern it
+    log.dataset.shown = browsing ? String(browsing.lines.length) : '';
+    const lines = browsing ? browsing.lines : state.chat;
     // Only stick to the bottom when the reader is already there; yanking the log
     // down while someone scrolls back through history is worse than a missed line.
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    const atBottom = toEnd || (!browsing && log.scrollHeight - log.scrollTop - log.clientHeight < 40);
     clear(log);
-    if (!state.chat.length) {
-      log.append(h('div', { class: 'empty', text: 'Nothing said yet. Try /help.' }));
+    if (browsing && browsing.next) {
+      log.append(h('button', { class: 'btn', type: 'button', text: 'Show older lines', onclick: () => browse(browsing.query, browsing.next) }));
+    }
+    if (!lines.length) {
+      log.append(h('div', { class: 'empty', text: browsing ? 'Nothing here holds that.' : 'Nothing said yet. Try /help.' }));
       return;
     }
-    for (const entry of state.chat) {
+    for (const entry of lines) {
       // By id, not address: a node whose address moved would otherwise see its
       // own earlier lines attributed to a stranger wearing its nickname.
       const own = entry.node
@@ -397,7 +724,7 @@ screens.chat = () => {
         body = h('span', { class: 'text', text: entry.text });
       }
       const line = h('div', { class: `chat-line ${kind || 'msg'}` },
-        h('span', { class: 'ts', text: S.formatTime(entry.ts) }),
+        h('span', { class: 'ts', text: browsing ? S.formatDateTime(entry.ts) : S.formatTime(entry.ts) }),
         kind === 'system' || kind === 'action' ? null : h('span', {
           class: 'who',
           color: own ? 'var(--ok)' : S.colorFor(entry.sender),
@@ -412,13 +739,336 @@ screens.chat = () => {
   return { root, update, focus: () => input.focus() };
 };
 
+/** What is being filled in for a new write rule, which outlives a redraw. */
+const newRule = { prefix: '', mode: 'some', chosen: new Set() };
+
+/** Who may change which keys, with what an administrator can do about it. */
+function drawRules(o) {
+  const send = async (prefix, writers, off) => {
+    try {
+      const { adopted } = await api.member.rule(prefix, writers, off);
+      Object.assign(newRule, { prefix: '', mode: 'some', chosen: new Set() });
+      toast('ok', adopted ? `Done. ${adopted} value(s) that others wrote there were signed as this node's, so that they still count.` : 'Done');
+    } catch (e) { toast('error', e.message || String(e)); }
+  };
+  const rows = o.rules.map((r) => h('div', { class: 'peer-row' },
+    h('div', { class: 'grow' },
+      h('div', { class: 'peer-name', text: r.prefix || '(every key)' }),
+      h('div', { class: 'peer-addr', text: r.who })),
+    ...(o.admin ? [h('button', {
+      class: 'btn tiny danger', type: 'button', text: 'Remove',
+      onclick: () => confirmDialog({
+        title: `Remove the rule for ${S.describePrefix(r.prefix)}?`,
+        body: 'The next shorter rule that fits holds then, or every writer may change them.',
+        confirmLabel: 'Remove', danger: true, onConfirm: () => send(r.prefix, [], true),
+      }),
+    })] : [])));
+  const out = [h('h3', { text: 'Who may change what' }),
+    h('div', { class: 'kv-meta my8', text: 'The rule with the longest beginning that fits a key holds for it. This is about changing; who can read is below.' }),
+    ...(rows.length ? rows : [h('div', { class: 'kv-meta my8', text: 'There are no rules: every writer may change every key.' })])];
+  if (!o.admin) return out;
+
+  const writers = o.members.filter((m) => m.role === 'writer');
+  const picks = h('div', { class: 'my8' }, ...(writers.length ? writers.map((m) => h('label', { class: 'peer-row' },
+    h('input', {
+      type: 'checkbox', checked: newRule.chosen.has(m.member),
+      onchange: (e) => newRule.chosen[e.target.checked ? 'add' : 'delete'](m.member),
+    }), h('span', { class: 'grow', text: `${m.nick || 'unnamed'} · ${m.member.slice(0, 8)}` })))
+    : [h('div', { class: 'kv-meta', text: 'There is no member with the right to write.' })]));
+  picks.hidden = newRule.mode !== 'some';
+  const mode = h('select', { onchange: () => { newRule.mode = mode.value; picks.hidden = mode.value !== 'some'; } },
+    ...[['some', 'these members'], ['admins', 'administrators only'], ['anyone', 'every writer']].map(([value, text]) => h('option', { value, text })));
+  mode.value = newRule.mode;
+  const prefix = h('input', { type: 'text', value: newRule.prefix, placeholder: 'config/', oninput: () => { newRule.prefix = prefix.value; } });
+  return [...out,
+    h('label', { class: 'field' }, h('span', { text: 'Keys that start with' }), prefix),
+    h('label', { class: 'field' }, h('span', { text: 'May be changed by' }), mode),
+    picks,
+    h('div', { class: 'btn-row' }, h('button', {
+      class: 'btn tiny', type: 'button', text: 'Set the rule',
+      onclick: () => {
+        const known = new Set(writers.map((m) => m.member));
+        const rule = S.ruleOf(newRule.mode, [...newRule.chosen].filter((m) => known.has(m)));
+        if (rule.error) { toast('error', rule.error); return; }
+        const at = newRule.prefix;
+        confirmDialog({
+          title: `Set a rule for ${S.describePrefix(at)}?`,
+          body: 'Every node goes by it within seconds. Values that are there already are kept.',
+          confirmLabel: 'Set the rule',
+          onConfirm: () => send(at, rule.writers, false),
+        });
+      },
+    }))];
+}
+
+/** What is being filled in for a new private prefix, which outlives a redraw. */
+const newReaders = { prefix: '', chosen: new Set() };
+
+/** Who can read which values, with what an administrator can do about it. */
+function drawReaders(o) {
+  const send = async (prefix, readers, off) => {
+    try {
+      const r = await api.member.readers(prefix, readers, off);
+      Object.assign(newReaders, { prefix: '', chosen: new Set() });
+      toast(r.failed ? 'warn' : 'ok', S.describeReaders(off, r));
+    } catch (e) { toast('error', e.message || String(e)); }
+  };
+  const rows = o.private.map((r) => h('div', { class: 'peer-row' },
+    h('div', { class: 'grow' },
+      h('div', { class: 'peer-name', text: r.prefix || '(every key)' }),
+      h('div', { class: 'peer-addr', text: r.who })),
+    ...(o.admin ? [h('button', {
+      class: 'btn tiny danger', type: 'button', text: 'End',
+      onclick: () => confirmDialog({
+        title: `Let everybody read ${S.describePrefix(r.prefix)}?`, body: 'The values are decrypted on every node.',
+        confirmLabel: 'Decrypt', danger: true, onConfirm: () => send(r.prefix, [], true),
+      }),
+    })] : [])));
+  const out = [h('h3', { text: 'Who can read what' }),
+    h('div', { class: 'kv-meta my8', text: 'Values are encrypted where the beginning of the key says so; the longest that fits holds. '
+      + 'Whoever may write there can do so without being able to read.' }),
+    ...(rows.length ? rows : [h('div', { class: 'kv-meta my8', text: 'Nothing is private: every member can read every value.' })])];
+  if (!o.admin) return out;
+
+  const members = o.members.filter((m) => m.role === 'writer' || m.role === 'reader');
+  const prefix = h('input', { type: 'text', value: newReaders.prefix, placeholder: 'secret/', oninput: () => { newReaders.prefix = prefix.value; } });
+  return [...out,
+    h('label', { class: 'field' }, h('span', { text: 'Keys that start with' }), prefix),
+    h('div', { class: 'my8' }, ...(members.length ? members.map((m) => h('label', { class: 'peer-row' },
+      h('input', {
+        type: 'checkbox', checked: newReaders.chosen.has(m.member),
+        onchange: (e) => newReaders.chosen[e.target.checked ? 'add' : 'delete'](m.member),
+      }), h('span', { class: 'grow', text: `${m.nick || 'unnamed'} · ${m.member.slice(0, 8)}` })))
+      : [h('div', { class: 'kv-meta', text: 'Only administrators: there is no other member yet.' })])),
+    h('div', { class: 'btn-row' }, h('button', {
+      class: 'btn tiny', type: 'button', text: 'Make private',
+      onclick: () => {
+        const known = new Set(members.map((m) => m.member));
+        const [at, chosen] = [newReaders.prefix, [...newReaders.chosen].filter((m) => known.has(m))];
+        confirmDialog({
+          title: `Make ${S.describePrefix(at)} private?`,
+          body: `Only administrators${chosen.length ? ` and the ${chosen.length} member(s) you chose` : ''} can then read the values. The other nodes keep `
+            + 'them encrypted. Names of keys stay visible, and what somebody has read already cannot be taken back.',
+          confirmLabel: 'Make private', onConfirm: () => send(at, chosen, false),
+        });
+      },
+    }))];
+}
+
 /** Peers: who is in the cluster, and the control for the node itself. */
+/** Who belongs to the cluster and who asks to, with what an administrator can do about it. */
+function drawMembers(box) {
+  clear(box);
+  const o = state.members;
+  if (!o) return;
+  const give = async (m, role) => {
+    try {
+      const r = await api.member.set(m.member, role);
+      toast('ok', `${r.nick || 'Member'} is now: ${r.role}`);
+    } catch (e) { toast('error', e.message || String(e)); }
+  };
+  const act = (text, m, role, danger) => h('button', {
+    class: danger ? 'btn tiny danger' : 'btn tiny', type: 'button', text, onclick: () => give(m, role),
+  });
+  const row = (m, role, ...buttons) => h('div', { class: 'peer-row' },
+    h('div', { class: 'grow' },
+      h('div', { class: 'peer-name', text: `${m.nick || m.addr || 'unnamed'} · ${role}` }),
+      h('div', { class: 'peer-addr', text: m.member })),
+    ...(o.admin ? buttons : []));
+  box.append(h('h3', { text: 'Members' }),
+    h('div', { class: 'line' }, h('span', { class: 'k', text: 'this node' }), h('span', { class: 'v', text: o.self })),
+    ...S.describeMembers(o).map((text) => h('div', { class: 'kv-meta my8', text })),
+    h('div', { class: 'btn-row' }, h('button', {
+      class: 'btn tiny', type: 'button', text: 'Copy member id',
+      onclick: () => api.member.copyId().then(() => toast('ok', 'Member id copied')),
+    })),
+    ...(o.unproven ? [h('div', { class: 'peer-row' },
+      h('div', { class: 'grow kv-meta', text: `${o.unproven} stored key(s) are not signed by a member, so other nodes do not get them from here.` }),
+      h('button', {
+        class: 'btn tiny',
+        type: 'button',
+        text: 'Sign them',
+        onclick: () => confirmDialog({
+          title: `Sign ${o.unproven} key(s)?`,
+          body: 'They become this node\'s own values, and every other node takes them. Do this only if you believe they '
+            + 'are right: nobody can tell any more who wrote them. The Diagnostics screen names some of them.',
+          confirmLabel: 'Sign them',
+          onConfirm: async () => {
+            try {
+              const r = await api.member.vouch();
+              toast(r.refused ? 'error' : 'ok', `Signed ${r.signed} key(s)${r.refused ? `, ${r.refused} refused` : ''}`);
+            } catch (e) { toast('error', e.message || String(e)); }
+          },
+        }),
+      }))] : []),
+    ...o.waiting.map((w) => (w.rendezvous ? row(w, 'a rendezvous, asks to serve only members', act('Approve', w, 'rendezvous'))
+      : row(w, 'asks to join', act('Approve', w, 'writer'), act('Approve read-only', w, 'reader')))),
+    ...(o.managed ? o.members : []).map((m) => row(m, m.role, ...(m.role === 'admin' ? [] : [
+      ['writer', 'rendezvous'].includes(m.role) ? null : act('Allow writing', m, 'writer'),
+      ['reader', 'rendezvous'].includes(m.role) ? null : act('Read-only', m, 'reader'),
+      m.role === 'removed' ? null : h('button', {
+        class: 'btn tiny danger', type: 'button', text: 'Remove',
+        onclick: () => {
+          const change = h('input', { type: 'checkbox', checked: true });
+          confirmDialog({
+            title: `Remove ${m.nick || m.member}?`,
+            body: 'Other nodes stop talking to it within seconds. It knows the pre-shared key, and could read traffic it '
+              + 'captures until that is changed. The other members get a new key by themselves.',
+            extra: h('label', { class: 'check mb10' }, change, 'Also change the pre-shared key'),
+            confirmLabel: 'Remove',
+            danger: true,
+            onConfirm: async () => {
+              try {
+                await api.member.remove(m.member, change.checked);
+                toast('ok', change.checked ? 'Removed, and the key was changed' : 'Removed');
+              } catch (e) { toast('error', e.message || String(e)); }
+            },
+          });
+        },
+      }),
+    ].filter(Boolean)))));
+}
+
+/** A code drawn from lines of # and ., with the margin a reader needs. */
+function qrCode(lines) {
+  const [margin, scale] = [4, 5];
+  const side = (lines.length + 2 * margin) * scale;
+  const c = h('canvas', { width: side, height: side, role: 'img', 'aria-label': 'Invitation as a QR code' });
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, side, side);
+  g.fillStyle = '#000';
+  lines.forEach((l, y) => [...l].forEach((m, x) => { if (m === '#') g.fillRect((x + margin) * scale, (y + margin) * scale, scale, scale); }));
+  return c;
+}
+
+function showInvitation(i) {
+  openModal((modal, close) => {
+    const code = h('textarea', { rows: 4, readonly: true, 'aria-label': 'Invitation code' });
+    code.value = i.code;
+    modal.append(
+      h('h2', { text: 'Invitation' }),
+      h('div', { text: `It lets in one ${i.role}, once, until ${new Date(i.expires * 1000).toLocaleString()}. Scan it with a phone, or paste `
+        + 'the code under Join a cluster in the app. It is shown only now, and whoever has it can use it.' }),
+      ...(i.qr ? [qrCode(i.qr)] : []), code,
+      h('div', { class: 'kv-meta my8', text: `The device looks for this node at ${i.addrs.join(' or ')}, and this node has to be running then.` }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', text: 'Copy code', onclick: async () => {
+          await navigator.clipboard.writeText(i.code);
+          toast('ok', 'Code copied');
+        } }),
+        h('button', { class: 'btn primary', type: 'button', text: 'Done', onclick: close })));
+  });
+}
+
+/** What an administrator does about invitations, and everybody sees about the key. The form is made once, so that nothing takes what was typed. */
+function inviteForm() {
+  const pick = (label, options) => h('select', { 'aria-label': label }, ...options.map(([value, text]) => h('option', { value, text })));
+  const role = pick('What the device may do', [['writer', 'read and write'], ['reader', 'read only'], ['rendezvous', 'a rendezvous']]);
+  const days = pick('How long it can be used', [['1', 'good for a day'], ['7', 'good for a week'], ['30', 'good for 30 days']]);
+  const addr = h('input', { type: 'text', class: 'grow', placeholder: 'address of this node, if the usual one does not work', 'aria-label': 'Address of this node' });
+  return h('div', { class: 'btn-row' }, role, days, addr, h('button', {
+    class: 'btn primary', type: 'button', text: 'Invite a device',
+    onclick: async () => {
+      try {
+        showInvitation(await api.member.invite({ role: role.value, seconds: Number(days.value) * 86400, addr: addr.value }));
+      } catch (e) { toast('error', e.message || String(e)); }
+    },
+  }));
+}
+
+function drawJoining(box, form) {
+  clear(box);
+  const o = state.members;
+  box.hidden = !o || !o.managed;
+  if (box.hidden) return;
+  if (o.admin) {
+    box.append(h('h3', { text: 'Invitations' }),
+      ...o.invites.map((i) => h('div', { class: 'peer-row' },
+        h('div', { class: 'grow' }, h('div', { class: 'peer-name', text: i.id }), h('div', { class: 'peer-addr', text: S.describeInvite(i, Date.now()) })),
+        h('button', { class: 'btn tiny', type: 'button', text: S.describeInvite(i, Date.now()).includes('open') ? 'Cancel' : 'Clear',
+          onclick: () => api.member.uninvite(i.id).catch((e) => toast('error', e.message || String(e))) }))),
+      form);
+  }
+  box.append(h('h3', { class: o.admin ? 'h3-gap' : '', text: 'Pre-shared key' }),
+    ...S.describeKey(o.key).map((text) => h('div', { class: 'kv-meta my8', text })));
+  if (o.admin) {
+    box.append(h('button', {
+      class: 'btn tiny', type: 'button', text: 'Change the key',
+      onclick: () => confirmDialog({
+        title: 'Change the pre-shared key?',
+        body: 'Every member that is here gets the new one within seconds, and the others when they return. Nobody else does.',
+        confirmLabel: 'Change it',
+        onConfirm: () => api.member.changeKey().then(() => toast('ok', 'The key was changed'), (e) => toast('error', e.message || String(e))),
+      }),
+    }));
+  }
+}
+
+/** Joining another cluster with an invitation. */
+function joinCard() {
+  const code = h('textarea', { rows: 3, 'aria-label': 'Invitation code', placeholder: 'rezoagwe:…' });
+  return h('div', { class: 'card form' }, h('h3', { text: 'Join a cluster' }),
+    h('div', { class: 'kv-meta my8', text: 'Paste the code of an invitation. An administrator makes one on their Peers screen.' }), code,
+    h('div', { class: 'btn-row' }, h('button', {
+      class: 'btn primary', type: 'button', text: 'Join',
+      onclick: async () => {
+        try {
+          const v = await api.member.previewJoin(code.value);
+          confirmDialog({
+            title: `Join the cluster "${v.cluster}"?`,
+            body: `The invitation is from administrator ${v.admin}, whose node is at ${v.addrs.join(' or ')}. The cluster, pre-shared key, `
+              + `administrators and seeds in the settings are replaced. What this node holds of "${v.from}" stays stored under that name.`,
+            confirmLabel: 'Join',
+            onConfirm: async () => {
+              try {
+                state.settings = await api.member.join(code.value);
+                toast('ok', `Joined ${v.cluster}`);
+                show('peers');
+              } catch (e) { toast('error', e.message || String(e)); }
+            },
+          });
+        } catch (e) { toast('error', e.message || String(e)); }
+      },
+    })));
+}
+
 screens.peers = () => {
   const card = h('div', { class: 'card' });
   const rows = h('div', { class: 'rows' });
-  const root = h('div', { class: 'pane-body-inner' }, card, rows);
+  const members = h('div', { class: 'card' });
+  const rules = h('div', { class: 'card' });
+  const readers = h('div', { class: 'card' });
+  const joining = h('div', { class: 'card' });
+  const form = inviteForm();
+  const root = h('div', { class: 'pane-body-inner' }, card, rows, members, joining, rules, readers);
+  let drawn = '';
+  let read = '';
+  let joined = '';
 
   const update = () => {
+    drawMembers(members);
+    const o = state.members;
+    const says = o ? JSON.stringify([o.managed, o.admin, o.invites, o.key]) : '';
+    if (says !== joined || !o) {
+      joined = says;
+      drawJoining(joining, form);
+    }
+    rules.hidden = !o || !o.managed;
+    // Only when it says something else: whoever is typing a prefix would lose the field.
+    const shows = rules.hidden ? '' : JSON.stringify([o.admin, o.rules, o.members.map((m) => [m.member, m.nick, m.role])]);
+    if (shows !== drawn) {
+      drawn = shows;
+      clear(rules);
+      if (shows) rules.append(...drawRules(o));
+    }
+    readers.hidden = rules.hidden;
+    const secret = rules.hidden ? '' : JSON.stringify([o.admin, o.private, o.members.map((m) => [m.member, m.nick, m.role])]);
+    if (secret !== read) {
+      read = secret;
+      clear(readers);
+      if (secret) readers.append(...drawReaders(o));
+    }
     clear(card);
     const s = state.status;
     card.append(
@@ -684,6 +1334,7 @@ screens.activity = () => {
             metric('digests sent', m.aeRounds),
             metric('entries pushed', m.aePushed),
             metric('entries pulled', m.aePulled),
+            metric('entries deferred', m.aeDeferred),
             metric('snapshots served', m.stateSyncOut),
             metric('snapshots received', m.stateSyncIn)),
           h('div', {},
@@ -698,7 +1349,8 @@ screens.activity = () => {
             metric('failed authentication', m.authFailures),
             metric('replays', m.replayDrops),
             metric('clock skew', m.skewDrops),
-            metric('malformed', m.malformedDrops))));
+            metric('malformed', m.malformedDrops),
+            metric('unencrypted', m.unencryptedDrops || 0))));
     }
 
     clear(log);
@@ -781,6 +1433,8 @@ screens.diag = () => {
       line('node id', d.nodeId),
       line('cluster', d.cluster),
       line('key fingerprint', `${d.keyFingerprint}${d.pskSet ? ' (psk set)' : ' (no psk)'}`),
+      line('encryption', d.allowUnencrypted ? 'not required while upgrading' : 'required'),
+      (d.acceptedKeys || []).length ? line('also accepting', d.acceptedKeys.join(', ')) : null,
       h('div', { class: 'kv-meta mt6', text:
         'Two nodes talk only when this fingerprint matches. Compare it with another machine before '
         + 'suspecting the network.' })));
@@ -805,8 +1459,10 @@ screens.diag = () => {
       line('rate', `${m.rates.packetsSent.toFixed(1)}/s out · ${m.rates.packetsReceived.toFixed(1)}/s in`),
       line('errors', `${m.sendErrors} send · ${m.streamErrors} stream`),
       line('dropped', `${m.authFailures} auth · ${m.replayDrops} replay · ${m.skewDrops} skew · `
-        + `${m.malformedDrops} malformed`),
+        + `${m.malformedDrops} malformed · ${m.unencryptedDrops || 0} unencrypted`),
       line('anti-entropy', `${m.aeRounds} rounds · ${m.aePushed} pushed · ${m.aePulled} pulled`),
+      ...(d.repairs || []).filter((r) => r.queued || r.failed || r.deferred).map((r) => line(`repairs to ${r.addr}`,
+        `${r.queued} queued · oldest ${r.oldestSec}s · ${r.bytesPerSec} B/s · ${r.deferred} deferred · ${r.failed} failed`)),
       line('state sync', `${m.stateSyncOut} served · ${m.stateSyncIn} received`),
       m.kinds.map((k) => line(k.kind, `${k.sent} sent · ${k.received} received`))));
 
@@ -963,6 +1619,8 @@ screens.bootstrap = () => {
       h('div', { class: 'kv-meta mt6', text:
         'It knows the set of node addresses and nothing else: never KV data, never chat. Point other nodes '
         + `at this machine's address on port ${s.port}.` }),
+      s.member ? h('div', { class: 'kv-meta mt6', text: s.role === 'rendezvous' ? 'Only for members.'
+        : `Only for members. An administrator has to approve it: ${s.member}` }) : null,
       h('div', { class: 'btn-row' },
         s.running
           ? h('button', { class: 'btn', type: 'button', text: 'Stop', onclick: () => api.bootstrap.stop() })
@@ -993,6 +1651,42 @@ screens.bootstrap = () => {
   return { root, update };
 };
 
+/** What protects the stored data and the keys, and the way back in when they are locked. */
+function storageCard() {
+  const box = h('div', {});
+  const draw = (status) => {
+    clear(box);
+    for (const line of S.describeStorage(status)) box.append(h('div', { class: 'kv-meta my8', text: line }));
+    const act = (text, fn) => h('button', {
+      class: 'btn', type: 'button', text,
+      onclick: async () => {
+        try { await fn(); } catch (e) { toast('error', e.message || String(e)); }
+      },
+    });
+    if (status.hasKey) {
+      box.append(act('Copy recovery key', async () => {
+        await api.storage.copyKey();
+        toast('ok', 'Recovery key copied. Keep it somewhere safe, then clear the clipboard.');
+      }));
+    }
+    if (!status.locked) return;
+    const key = passwordField('Recovery key');
+    box.append(key.field, h('div', { class: 'btn-row' },
+      act('Unlock', async () => {
+        draw(await api.storage.unlock(key.input.value));
+        toast('ok', 'The stored data is open. Start the node again.');
+      }),
+      act('Set locked data aside', async () => {
+        if (!window.confirm('Start again without the locked data?\n\nThe files are renamed, not deleted, and only their '
+          + 'recovery key opens them. This node starts empty with a new identity and fills up from other nodes.')) return;
+        draw(await api.storage.setAside());
+        toast('ok', 'Locked data set aside. Start the node again.');
+      })));
+  };
+  api.storage.status().then(draw).catch((e) => toast('error', e.message || String(e)));
+  return box;
+}
+
 /** Settings: everything the two roles are configured with. */
 screens.settings = () => {
   const s = state.settings || {};
@@ -1020,6 +1714,12 @@ screens.settings = () => {
     field('cluster', 'Cluster name'),
     field('durability', 'Persistence: snapshot, journal, journal-sync'),
     field('psk', 'Pre-shared key', { type: 'password' }),
+    field('pskAccept', 'Another key to accept (only while changing the key)', { type: 'password' }),
+    check('allowUnencrypted', 'Allow nodes that do not encrypt yet (only while upgrading)'),
+    field('admins', 'Administrators: member ids, comma separated, or self (blank = everybody with the key belongs)'),
+    h('div', { class: 'kv-meta my8', text:
+      'With administrators, only members they approve are talked to; the Peers screen lists them and shows this '
+      + 'node’s member id. Enter the same ones on every node.' }),
     field('tombstoneTtlSec', 'Tombstone GC after (seconds, 0 = never)', { type: 'number' }),
     h('h3', { class: 'h3-gap', text: 'Storage limits' }),
     field('maxValueBytes', 'Largest value accepted, in bytes (0 = no limit)', { type: 'number' }),
@@ -1027,21 +1727,43 @@ screens.settings = () => {
     h('div', { class: 'kv-meta my8', text:
       'Applied to local writes and to what peers send. Nothing already stored is deleted. Use the same limits on '
       + 'every node: a key one node refuses and another holds never converges.' }),
+    h('h3', { class: 'h3-gap', text: 'Stored data' }),
+    check('encryptStorage', 'Encrypt stored data'),
+    storageCard(),
+    h('h3', { class: 'h3-gap', text: 'Chat' }),
+    field('chatHistory', 'Lines of chat to keep (0 = only the recent ones)', { type: 'number' }),
+    h('div', { class: 'kv-meta my8', text:
+      'Older lines are dropped, here only. What a node lacks it gets from any other that still has it.' }),
+    h('h3', { class: 'h3-gap', text: 'Repairs' }),
+    field('repairRate', 'Most bytes a second sent to repair other nodes (0 = no limit)', { type: 'number' }),
+    h('div', { class: 'kv-meta my8', text:
+      'For slow connections. Shared fairly between the nodes that need repairs; new writes and chat are not slowed.' }),
     h('h3', { class: 'h3-gap', text: 'Rendezvous' }),
     field('bootstrapPort', 'Bootstrap port', { type: 'number' }),
+    check('bootstrapMembersOnly', 'Only for members: with administrators, nobody else gets the addresses of the nodes. Every node has to be of this version'),
     h('h3', { class: 'h3-gap', text: 'On launch' }),
     check('autoStartNode', 'Start the node automatically'),
     check('autoStartBootstrap', 'Start the rendezvous service automatically'),
+    check('startAtLogin', 'Start this app when you log in'),
+    h('div', { class: 'kv-meta my8', text: 'With “Keep running in the system tray” it then starts without its window.' }),
+    h('h3', { class: 'h3-gap', text: 'Notifications' }),
+    check('notifyMessages', 'Messages to you'),
+    check('notifyJoins', 'Devices that ask to join, on an administrator’s node'),
+    field('notifyKeys', 'Changes of keys that start with (comma separated, * for all, blank for none)'),
+    h('div', { class: 'kv-meta my8', text: 'Only while this window is not in front, and only for what other nodes do. They name keys and never show values.' }),
     h('h3', { class: 'h3-gap', text: 'On closing the window' }),
     check('closeToTray', 'Keep running in the system tray'),
     h('div', { class: 'kv-meta my8', text:
       'Quit from the tray icon or the Node menu. If your desktop shows no tray icon (GNOME needs an extension), '
       + 'start the app again to get the window back.' }),
     h('div', { class: 'kv-meta my8', text:
-      'Every packet is authenticated. Without a pre-shared key the framing key comes from the cluster name '
-      + 'alone, which keeps two clusters on one network apart but provides no secrecy. Nodes only talk to '
-      + 'peers with the same key and cluster; spaces around either are trimmed, since a pasted key that '
-      + 'brings one along would otherwise cut this node off with nothing on screen to show it.' }),
+      'Every packet is encrypted. Without a pre-shared key the key comes from the cluster name alone, which '
+      + 'keeps two clusters on one network apart but provides no secrecy. Nodes only talk to peers with the same '
+      + 'key and cluster; spaces around either are trimmed, since a pasted key that brings one along would '
+      + 'otherwise cut this node off with nothing on screen to show it.' }),
+    h('div', { class: 'kv-meta my8', text:
+      'With administrators, change the key on an administrator’s Peers screen: the members get it by themselves. Without: '
+      + 'accept the new key on every node, then use it on every node and accept the old one, then stop accepting the old one.' }),
     h('div', { class: 'btn-row' },
       h('button', {
         class: 'btn primary',
@@ -1056,18 +1778,29 @@ screens.settings = () => {
             cluster: fields.cluster.value,
             durability: fields.durability.value,
             psk: fields.psk.value,
+            pskAccept: fields.pskAccept.value,
+            allowUnencrypted: fields.allowUnencrypted.checked,
+            admins: fields.admins.value,
+            encryptStorage: fields.encryptStorage.checked,
             tombstoneTtlSec: Number(fields.tombstoneTtlSec.value),
             bootstrapPort: Number(fields.bootstrapPort.value),
             maxValueBytes: fields.maxValueBytes.value.trim() === '' ? 0 : Number(fields.maxValueBytes.value),
             maxKeys: fields.maxKeys.value.trim() === '' ? 0 : Number(fields.maxKeys.value),
+            repairRate: fields.repairRate.value.trim() === '' ? 0 : Number(fields.repairRate.value),
+            chatHistory: fields.chatHistory.value.trim() === '' ? 0 : Number(fields.chatHistory.value),
+            bootstrapMembersOnly: fields.bootstrapMembersOnly.checked,
             autoStartNode: fields.autoStartNode.checked,
             autoStartBootstrap: fields.autoStartBootstrap.checked,
             closeToTray: fields.closeToTray.checked,
+            startAtLogin: fields.startAtLogin.checked,
+            notifyMessages: fields.notifyMessages.checked,
+            notifyJoins: fields.notifyJoins.checked,
+            notifyKeys: fields.notifyKeys.value,
           };
           try {
           if (partial.cluster.trim() && partial.cluster.trim() !== state.settings.cluster) {
             const preview = await api.app.previewCluster(partial.cluster);
-            if (!window.confirm(`Switch from ${preview.from} to ${preview.destination}?\nCurrent profile: ${preview.currentEntries} entries retained.\nDestination: ${preview.destinationEntries === null ? "entry count available after journal replay" : `${preview.destinationEntries} entries`}.\n${preview.policy}`)) return;
+            if (!window.confirm(`Switch from ${preview.from} to ${preview.destination}?\nCurrent profile: ${preview.currentEntries} entries retained.\nDestination: ${preview.destinationEntries === null ? "entry count not known until it is loaded" : `${preview.destinationEntries} entries`}.\n${preview.policy}`)) return;
           }
           if (partial.maxValueBytes !== state.settings.maxValueBytes || partial.maxKeys !== state.settings.maxKeys) {
             const warning = S.describeLimits(await api.app.previewLimits(partial));
@@ -1079,7 +1812,8 @@ screens.settings = () => {
           // toast beside it would contradict.
           const notKept = S.settingsNotKept(partial, state.settings);
           for (const name of notKept) fields[name].value = String(state.settings[name] ?? '');
-          if (notKept.length === 0) toast('ok', 'Settings applied');
+          fields.encryptStorage.checked = state.settings.encryptStorage;
+          if (notKept.length === 0 && partial.encryptStorage === state.settings.encryptStorage) toast('ok', 'Settings applied');
           render();
           } catch (e) { toast('error', e.message || String(e)); }
         },
@@ -1090,7 +1824,12 @@ screens.settings = () => {
 
   // The form is deliberately not repainted on engine events: it would take the
   // cursor out of a half-typed key twice a second.
-  return { root: form, update: () => {} };
+  // The key alone can change by itself, and is put in unless somebody is editing it.
+  let shown = s.psk;
+  return { root: h('div', { class: 'pane-body-inner' }, joinCard(), form), update: () => {
+    if (state.settings.psk !== shown && fields.psk.value === shown) fields.psk.value = state.settings.psk;
+    shown = state.settings.psk;
+  } };
 };
 
 // ---- shell ------------------------------------------------------------------
@@ -1269,6 +2008,14 @@ async function boot() {
     state.peers = peers;
     updateScreens('peers');
   });
+  api.events.onMembers((members) => {
+    state.members = members;
+    updateScreens('peers');
+  });
+  api.events.onSettings((settings) => {
+    state.settings = settings;
+    updateScreens('settings', 'peers');
+  });
   api.events.onChat((chat) => {
     state.chat = chat;
     updateScreens('chat');
@@ -1294,6 +2041,8 @@ async function boot() {
     renderTopbar();
     updateScreens('bootstrap');
   });
+  api.events.onAsk((what) => (what === 'export' ? exportDialog() : importBackup(what === 'seed')));
+  api.events.onShow((name) => show(name));
   api.events.onToast(({ kind, text }) => toast(kind, text));
 
   const snapshot = await api.app.snapshot();

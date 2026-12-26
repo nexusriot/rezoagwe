@@ -43,26 +43,19 @@ func (n *Node) packetLoop() {
 // "this peer never answered".
 func (n *Node) handlePacket(from string, frame []byte) {
 	src := model.NormalizeAddr(from)
-	kind, body, err := n.codec.Decode(frame)
+	f, err := n.codec.Open(frame)
+	kind, body := f.Kind, f.Body
 	if err != nil {
-		// An unauthenticated packet has no trustworthy body, so there is
-		// nothing to attribute it to but where it came from.
-		switch {
-		case errors.Is(err, pb.ErrBadMAC):
-			n.Metrics.AuthFailures.Add(1)
-		case errors.Is(err, pb.ErrReplay):
-			n.Metrics.ReplayDrops.Add(1)
-		case errors.Is(err, pb.ErrClockSkew):
-			n.Metrics.SkewDrops.Add(1)
-		default:
-			n.Metrics.MalformedDrops.Add(1)
-		}
-		n.Metrics.RejectedFrom(src)
-		n.noteStranger(src, "")
-		log.Debugf("drop %s packet from %s: %s", kind, from, err)
+		n.reject(src, f, err)
 		return
 	}
 	claimed := senderOf(body)
+	// A chat line names its author, who may not be the peer that sent it.
+	if kind == pb.KindChat {
+		n.codec.Heard(src, f)
+	} else {
+		n.heard(src, claimed, f)
+	}
 	attribution := src
 	if claimed != "" {
 		attribution = model.NormalizeAddr(claimed)
@@ -75,8 +68,57 @@ func (n *Node) handlePacket(from string, frame []byte) {
 	if kind == pb.KindBootstrapRoster {
 		n.noteRendezvous(src)
 	}
+	if kind == pb.KindRendezvous {
+		n.handleRendezvous(src, f)
+		return
+	}
+	if !n.admit(f, claimed) {
+		return
+	}
 	n.noteStranger(src, claimed)
 	n.dispatch(kind, body)
+}
+
+// heard records which form of packet a peer uses, under the address it is known
+// by.
+func (n *Node) heard(src, claimed string, f pb.Frame) {
+	if claimed != "" {
+		src = model.NormalizeAddr(claimed)
+	}
+	n.codec.Heard(src, f)
+}
+
+// reject counts a packet that could not be opened. src is empty for a stream.
+func (n *Node) reject(src string, f pb.Frame, err error) {
+	switch {
+	case errors.Is(err, pb.ErrTwin):
+		return // the message arrived; this is its other form
+	case errors.Is(err, pb.ErrOldSession):
+		// The next greeting tells its sender this node's new key.
+		n.Metrics.OldSessionDrops.Add(1)
+		log.Debugf("drop packet from %q: %s", src, err)
+		return
+	case errors.Is(err, pb.ErrUnencrypted):
+		// Genuine, so the body can say who needs upgrading.
+		n.Metrics.UnencryptedDrops.Add(1)
+		n.heard(src, senderOf(f.Body), f)
+		return
+	case errors.Is(err, pb.ErrBadMAC):
+		n.Metrics.AuthFailures.Add(1)
+	case errors.Is(err, pb.ErrReplay):
+		n.Metrics.ReplayDrops.Add(1)
+	case errors.Is(err, pb.ErrClockSkew):
+		n.Metrics.SkewDrops.Add(1)
+	default:
+		n.Metrics.MalformedDrops.Add(1)
+	}
+	log.Debugf("drop packet from %q: %s", src, err)
+	if src != "" {
+		// Nothing in it can be trusted, so there is nothing to attribute it to
+		// but where it came from.
+		n.Metrics.RejectedFrom(src)
+		n.noteStranger(src, "")
+	}
 }
 
 // senderOf reads the address a body claims to come from. Almost every message
@@ -88,9 +130,9 @@ func senderOf(body []byte) string {
 		From   string `json:"from"`
 		Sender string `json:"sender"`
 	}
-	if err := json.Unmarshal(body, &v); err != nil {
-		return ""
-	}
+	// A field of the wrong type is skipped, and must not hide the other: whoever
+	// handles the body may never look at it.
+	_ = json.Unmarshal(body, &v)
 	if v.From != "" {
 		return v.From
 	}
@@ -117,6 +159,10 @@ func (n *Node) dispatch(kind pb.MessageKind, body []byte) {
 		n.handlePeerGossip(body)
 	case pb.KindHello:
 		n.handleHello(body)
+	case pb.KindMembers:
+		n.handleMembers(body)
+	case pb.KindKeys:
+		n.handleKeys(body)
 	case pb.KindGoodbye:
 		n.handleGoodbye(body)
 	case pb.KindDigest:
@@ -153,7 +199,7 @@ func (n *Node) unmarshal(body []byte, v interface{}) bool {
 // resolved — but it is invisible without the activity feed, which is exactly
 // when replication bugs hide.
 func (n *Node) applyRemote(u pb.KVUpdate) bool {
-	applied, refused := n.Model.Store.ApplyWithReason(u)
+	applied, refused := n.merge(u)
 	if applied {
 		n.Metrics.KVApplied.Add(1)
 		who := n.Model.WriterName(u.Version.Node)
@@ -170,7 +216,9 @@ func (n *Node) applyRemote(u pb.KVUpdate) bool {
 	// diagnostics reported it healthy — the one node in the cluster that could
 	// not converge was the one claiming nothing was wrong.
 	if refused != nil {
-		n.Metrics.KVRefused.Add(1)
+		if !errors.Is(refused, ErrUnproven) {
+			n.Metrics.KVRefused.Add(1)
+		}
 		n.logActivity("refused %s for %s (v%d from %s): %s",
 			u.Action, u.Key, u.Version.Counter, n.Model.WriterName(u.Version.Node), refused)
 		return false
@@ -210,6 +258,9 @@ func (n *Node) handleKVBatch(body []byte) {
 func (n *Node) handleChat(body []byte) {
 	var m pb.ChatMessage
 	if !n.unmarshal(body, &m) {
+		return
+	}
+	if !n.authentic(m) {
 		return
 	}
 	n.Model.TouchPeer(m.Sender)
@@ -277,6 +328,8 @@ func (n *Node) acceptChat(m pb.ChatMessage) bool {
 		Kind:   kind,
 		Seq:    m.Seq,
 		Node:   m.Node,
+		Key:    m.Key,
+		Sig:    m.Sig,
 	}
 	if recovered {
 		// Back where it belongs, not at the bottom: a repaired line is older
@@ -292,11 +345,8 @@ func (n *Node) acceptChat(m pb.ChatMessage) bool {
 	return true
 }
 
-// handleChatPull answers a peer asking for lines of ours it never received.
-//
-// Only our own broadcasts are served. A third party's copy of someone else's
-// Seq 7 is hearsay — it would propagate whatever that node happened to hold,
-// including nothing.
+// handleChatPull answers a peer asking for lines it never received: ours, or
+// signed ones of an author it cannot get them from.
 func (n *Node) handleChatPull(body []byte) {
 	var req pb.ChatPull
 	if !n.unmarshal(body, &req) {
@@ -308,18 +358,17 @@ func (n *Node) handleChatPull(body []byte) {
 	if len(req.Seqs) > pb.MaxChatPull {
 		req.Seqs = req.Seqs[:pb.MaxChatPull]
 	}
+	if req.Author != "" && req.Author != n.Model.NodeID {
+		n.answerForAuthor(req)
+		return
+	}
 	entries, gone := n.Model.OwnChat(n.cfg.AdvertiseAddr, n.Model.NodeID, req.Seqs)
 	reply := pb.ChatBacklog{From: n.cfg.AdvertiseAddr, Unavailable: gone}
 	for _, e := range entries {
-		reply.Messages = append(reply.Messages, pb.ChatMessage{
-			Sender: e.Sender,
-			Nick:   e.Nick,
-			Text:   e.Text,
-			TS:     e.TS,
-			Action: e.Kind == pb.ChatAction,
-			Seq:    e.Seq,
-			Node:   n.Model.NodeID,
-		})
+		m := e.Message()
+		m.Node = n.Model.NodeID
+		n.Members.Identity().SignChat(&m)
+		reply.Messages = append(reply.Messages, m)
 	}
 	n.Metrics.ChatPullsServed.Add(1)
 	n.send(req.From, pb.KindChatBacklog, reply)
@@ -332,7 +381,14 @@ func (n *Node) handleChatBacklog(body []byte) {
 	if !n.unmarshal(body, &reply) {
 		return
 	}
+	if reply.Author != "" {
+		n.takeForAuthor(reply)
+		return
+	}
 	for _, m := range reply.Messages {
+		if !n.authentic(m) {
+			continue
+		}
 		// A repair repairs; it never introduces. Anything in a backlog that
 		// this node is not already waiting for from this peer is dropped: see
 		// chatTracker.Expecting for what accepting it costs.
@@ -346,7 +402,6 @@ func (n *Node) handleChatBacklog(body []byte) {
 	}
 	if len(reply.Unavailable) > 0 {
 		n.chatGaps.MarkUnavailable(reply.From, reply.Unavailable)
-		n.Metrics.ChatLost.Add(uint64(len(reply.Unavailable)))
 		n.logActivity("%s can no longer supply %d chat line(s) this node missed",
 			n.Model.NickOf(reply.From), len(reply.Unavailable))
 	}
@@ -377,10 +432,16 @@ func (n *Node) handleStateRequest(body []byte) {
 		return
 	}
 	n.Model.TouchPeer(req.From)
+	if !n.maySend(req.From, pb.KindStateResponse) {
+		return
+	}
 	// The datagram path has to stay inside one packet, so it ships a bounded
 	// slice of the store. A peer that used the stream path gets everything.
 	n.Metrics.StateSyncOut.Add(1)
-	n.send(req.From, pb.KindStateResponse, n.stateResponse(datagramSyncLimit))
+	if req.Session != "" {
+		n.codec.LearnSession(model.NormalizeAddr(req.From), req.Session)
+	}
+	n.send(req.From, pb.KindStateResponse, n.stateResponse(req.Have, datagramSyncLimit))
 }
 
 func (n *Node) handleStateResponse(body []byte) {
@@ -391,23 +452,40 @@ func (n *Node) handleStateResponse(body []byte) {
 	n.mergeState(resp)
 }
 
-// mergeState merges a peer snapshot under last-write-wins rather than
+// stateTally is what a state answer brought, over all of its parts.
+type stateTally struct {
+	parts, entries, applied, unproven int
+}
+
+func (n *Node) mergeState(resp pb.StateResponse) {
+	var got stateTally
+	n.takeState(resp, &got)
+	n.finishState(got)
+}
+
+// takeState merges one part of a peer snapshot under last-write-wins rather than
 // overwriting, so a local edit made before the sync arrived is not clobbered by
 // a stale value from the responder.
-func (n *Node) mergeState(resp pb.StateResponse) {
-	n.Metrics.StateSyncIn.Add(1)
-	changed := false
+func (n *Node) takeState(resp pb.StateResponse, got *stateTally) {
+	got.parts++
+	got.entries += len(resp.KV) + len(resp.Typed)
+	applied := got.applied
 	for _, u := range append(resp.KV, resp.Typed...) {
-		applied, refused := n.Model.Store.ApplyWithReason(u)
+		ok, refused := n.merge(u)
 		switch {
-		case applied:
+		case ok:
 			n.Metrics.KVApplied.Add(1)
-			changed = true
+			got.applied++
+		case errors.Is(refused, ErrUnproven):
+			got.unproven++
 		case refused != nil:
 			n.Metrics.KVRefused.Add(1)
 		default:
 			n.Metrics.KVRejectedStale.Add(1)
 		}
+	}
+	if n.Members.Managed() {
+		resp.Chat = slices.DeleteFunc(resp.Chat, func(e pb.ChatEntry) bool { return !n.provenLine(e) })
 	}
 	if len(resp.Chat) > 0 {
 		n.Model.PrependChat(resp.Chat)
@@ -415,11 +493,23 @@ func (n *Node) mergeState(resp pb.StateResponse) {
 		// tracker has to be told what it contains — otherwise this node keeps
 		// asking the author for lines it is now holding.
 		n.chatGaps.Seed(resp.Chat)
+		n.Model.CheckChatSeq(resp.Chat)
 		n.ev.ChatChanged()
 	}
-	if changed {
-		n.logActivity("state sync merged %d entries", len(resp.KV)+len(resp.Typed))
+	if got.applied > applied {
 		n.ev.KVChanged()
+	}
+}
+
+func (n *Node) finishState(got stateTally) {
+	if got.parts > 0 {
+		n.Metrics.StateSyncIn.Add(1)
+	}
+	if got.unproven > 0 {
+		n.logActivity("state sync: refused %d entr%s that no member who may write there signed", got.unproven, plural(got.unproven))
+	}
+	if got.applied > 0 {
+		n.logActivity("state sync merged %d entries", got.entries)
 	}
 }
 
@@ -465,8 +555,35 @@ func (n *Node) handleHello(body []byte) {
 	} else {
 		delete(n.peerLimits, h.From)
 	}
+	n.peerLists[h.From] = h.Members
+	caps := make(map[string]bool, len(h.Caps))
+	for _, c := range h.Caps {
+		caps[c] = true
+	}
+	n.peerCaps[h.From] = caps
 	n.peerTrees[h.From] = slices.Contains(h.Caps, pb.CapTree)
 	n.limitsMu.Unlock()
+	if n.codec.LearnSession(model.NormalizeAddr(h.From), h.Session) {
+		// Until it has this node's, what it sends is only as safe as the shared key.
+		defer n.send(h.From, pb.KindHello, n.helloMessage())
+	}
+	if slices.Contains(h.Caps, pb.CapSealed) {
+		n.codec.Understands(model.NormalizeAddr(h.From))
+	}
+	if slices.Contains(h.Caps, pb.CapSigned) {
+		n.codec.UnderstandsSigned(model.NormalizeAddr(h.From))
+	}
+	if at := model.NormalizeAddr(h.From); n.Members.Managed() {
+		session := h.Session
+		if !slices.Contains(h.Caps, pb.CapKeys) {
+			session = "" // it would not know what to do with one
+		}
+		n.compareKeys(h.From, n.Members.MemberAt(at), h.Key, session)
+		if ours := n.keyState(); h.Key != nil && (ours == nil || ours.Seq < h.Key.Seq) {
+			defer n.send(h.From, pb.KindHello, n.helloMessage()) // which asks for it
+		}
+	}
+	n.offerMembers(h)
 	n.Model.TouchPeer(h.From)
 	if h.Nick != "" {
 		n.Model.SetNick(h.From, h.Nick)
@@ -501,6 +618,7 @@ func (n *Node) handleGoodbye(body []byte) {
 	if !n.unmarshal(body, &g) {
 		return
 	}
+	n.codec.LearnSession(model.NormalizeAddr(g.From), "") // its key is gone with it
 	if !n.Model.HasPeer(g.From) {
 		return
 	}
@@ -519,6 +637,9 @@ func (n *Node) handleBootstrapRoster(body []byte) {
 	if !n.unmarshal(body, &roster) {
 		return
 	}
+	n.refusedMu.Lock()
+	n.refused = roster.Refused
+	n.refusedMu.Unlock()
 	n.applyRoster(roster)
 }
 
@@ -558,13 +679,22 @@ func (n *Node) serveStream(conn net.Conn) {
 		log.Debugf("read stream frame: %s", err)
 		return
 	}
-	kind, body, err := n.codec.Decode(frame)
-	if err != nil {
-		n.Metrics.AuthFailures.Add(1)
-		log.Debugf("drop stream frame: %s", err)
+	if n.serveInvitation(conn, frame) {
 		return
 	}
+	f, err := n.codec.Open(frame)
+	if err != nil {
+		n.reject("", f, err)
+		return
+	}
+	kind, body := f.Kind, f.Body
+	if kind != pb.KindChat {
+		n.heard("", senderOf(body), f)
+	}
 	n.Metrics.Recv(kind, len(frame))
+	if !n.admit(f, senderOf(body)) {
+		return
+	}
 
 	switch kind {
 	case pb.KindStateRequest:
@@ -573,19 +703,17 @@ func (n *Node) serveStream(conn net.Conn) {
 			return
 		}
 		n.Model.TouchPeer(req.From)
+		if !n.maySend(req.From, pb.KindStateResponse) {
+			return // a read-only node's copy is nobody's source
+		}
 		n.Metrics.StateSyncOut.Add(1)
-		resp, err := n.codec.Encode(pb.KindStateResponse, n.stateResponse(0))
-		if err != nil {
-			log.Errorf("encode state response: %s", err)
-			return
+		f.AnswerTo(req.Session)
+		n.serveState(req, func(resp pb.StateResponse) bool { return n.replyTo(conn, f, pb.KindStateResponse, resp) })
+	case pb.KindConfirm:
+		var req pb.Confirm
+		if n.unmarshal(body, &req) {
+			n.replyTo(conn, f, pb.KindConfirmed, n.confirmFor(req, f.Member))
 		}
-		// A whole store can be tens of megabytes; the deadline follows it.
-		if err := transport.WriteFrameTo(conn, streamTimeout, resp); err != nil {
-			n.Metrics.StreamErrors.Add(1)
-			log.Debugf("write state response: %s", err)
-			return
-		}
-		n.Metrics.Sent(pb.KindStateResponse, len(resp))
 	case pb.KindFingerprint:
 		var req pb.Fingerprint
 		if !n.unmarshal(body, &req) {
@@ -594,24 +722,30 @@ func (n *Node) serveStream(conn net.Conn) {
 		n.Model.TouchPeer(req.From)
 		// A stream has no datagram ceiling, so this is where a request that
 		// named buckets gets the keys in them answered.
-		resp, err := n.codec.Encode(pb.KindFingerprintReply, n.fingerprintResponse(req))
-		if err != nil {
-			log.Errorf("encode fingerprint: %s", err)
-			return
-		}
-		if err := transport.WriteFrameTo(conn, streamTimeout, resp); err != nil {
-			n.Metrics.StreamErrors.Add(1)
-			log.Debugf("write fingerprint: %s", err)
-			return
-		}
-		n.Metrics.Sent(pb.KindFingerprintReply, len(resp))
+		n.replyTo(conn, f, pb.KindFingerprintReply, n.fingerprintResponse(req))
 	default:
 		// Everything else belongs on the datagram path.
 		n.dispatch(kind, body)
 	}
 }
 
-// preview shortens a value for a one-line activity entry.
+// replyTo writes one frame of an answer, in the form the request came in. A
+// large one has a deadline that follows its size.
+func (n *Node) replyTo(conn net.Conn, req pb.Frame, kind pb.MessageKind, v any) bool {
+	resp, err := n.codec.Message(kind, v).Reply(req)
+	if err != nil {
+		log.Errorf("encode %s: %s", kind, err)
+		return false
+	}
+	if err := transport.WriteFrameTo(conn, streamTimeout, resp); err != nil {
+		n.Metrics.StreamErrors.Add(1)
+		log.Debugf("write %s: %s", kind, err)
+		return false
+	}
+	n.Metrics.Sent(kind, len(resp))
+	return true
+}
+
 // preview renders a key or a value for a one-line activity entry.
 //
 // A key and a value are both arbitrary UTF-8. A newline in either one breaks
@@ -620,6 +754,7 @@ func (n *Node) serveStream(conn net.Conn) {
 // Both were only ever applied to the value, and only the length half of it.
 func preview(v string) string {
 	const max = 40
+	v = pb.DescribeValue(v)
 	v = strings.ReplaceAll(v, "\n", " ⏎ ")
 	v = strings.ReplaceAll(v, "\r", "")
 	v = strings.ReplaceAll(v, "\t", " ")

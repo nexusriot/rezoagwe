@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,19 +35,90 @@ func TestJSONMangles(t *testing.T) {
 	}
 }
 
-func TestAValueThatCannotSurviveTheWireIsRefused(t *testing.T) {
-	kv := NewKVStore("n1")
+// A value of any bytes is stored, hashed and handed on as those bytes, and a
+// restart in any mode brings them back.
+func TestABinaryValueSurvivesEveryPath(t *testing.T) {
+	big := rawBytes + strings.Repeat("\xfe", 500) // past what the disk log keeps inline
+	for _, mode := range []string{"snapshot", "journal", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := Config{NodeAddr: ":1", DataPath: filepath.Join(t.TempDir(), "node.json"), Durability: mode}
+			m := NewModel(cfg)
+			for k, v := range map[string]string{"blob": rawBytes, "big": big, "text": "t"} {
+				if _, err := m.Store.Write(k, v, WriteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			root, _ := m.Store.TreeNode("")
+			m.Close()
 
-	if _, err := kv.Write("blob", rawBytes, WriteOptions{}); !errors.Is(err, ErrNotRepresentable) {
-		t.Fatalf("writing rawBytes returned %v, want ErrNotRepresentable", err)
+			m = NewModel(cfg)
+			defer m.Close()
+			if m.LoadError != "" {
+				t.Fatal(m.LoadError)
+			}
+			for k, v := range map[string]string{"blob": rawBytes, "big": big, "text": "t"} {
+				if got, _ := m.Store.Get(k); got != v {
+					t.Errorf("%s came back as %q", k, got)
+				}
+			}
+			if again, _ := m.Store.TreeNode(""); again.Hash != root.Hash {
+				t.Error("the store hashes differently after a restart")
+			}
+
+			peer := NewKVStore("peer")
+			for _, u := range m.Store.Updates() {
+				data, err := json.Marshal(u)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var in pb.KVUpdate
+				if err := json.Unmarshal(data, &in); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := peer.ApplyWithReason(in); !ok {
+					t.Fatalf("%s refused by a peer: %v", u.Key, err)
+				}
+			}
+			if other, _ := peer.TreeNode(""); other.Hash != root.Hash {
+				t.Error("a replica hashes differently")
+			}
+		})
 	}
-	if _, present := kv.Get("blob"); present {
-		t.Error("a refused value was stored anyway, which is how it ends up on one replica only")
+}
+
+// While old nodes are allowed, a binary value could only ever reach some of the
+// cluster. One that a newer peer already holds is still accepted from it.
+func TestBinaryWritesWaitForTheUpgrade(t *testing.T) {
+	kv := NewKVStore("n1")
+	kv.SetTextOnly(true)
+	if _, err := kv.Write("blob", rawBytes, WriteOptions{}); !errors.Is(err, ErrBinaryNotYet) {
+		t.Fatalf("err = %v, want ErrBinaryNotYet", err)
 	}
-	// Nothing was consumed: the clock must not advance for a write that did
-	// not happen, or every later version is numbered past a ghost.
-	if got := kv.Clock(); got != 0 {
-		t.Errorf("clock = %d after a refused write, want 0", got)
+	if len(kv.Updates()) != 0 || kv.Clock() != 0 {
+		t.Error("the refused write left something behind")
+	}
+	if ok, err := kv.ApplyWithReason(pb.KVUpdate{Action: pb.KVSet, Key: "blob", Value: rawBytes,
+		Version: pb.Version{Counter: 1, Node: "peer"}}); !ok {
+		t.Errorf("a peer's value was refused: %v", err)
+	}
+	if _, err := kv.Write("blob", "text", WriteOptions{}); err != nil {
+		t.Error(err)
+	}
+}
+
+// Base64 takes a third more, which is what has to fit a frame.
+func TestABinaryValueIsMeasuredAsItIsSent(t *testing.T) {
+	kv := NewKVStore("n1")
+	most := pb.MaxReplicableValueBytes / 4 * 3
+	if _, err := kv.Write("fits", strings.Repeat("\xff", most), WriteOptions{}); err != nil {
+		t.Errorf("%d bytes: %v", most, err)
+	}
+	if _, err := kv.Write("over", strings.Repeat("\xff", most+1), WriteOptions{}); !errors.Is(err, ErrUnshippable) {
+		t.Errorf("%d bytes: %v, want ErrUnshippable", most+1, err)
+	}
+	kv.SetLimits(Limits{MaxValueBytes: 4})
+	if _, err := kv.Write("limit", "\xff\xff\xff\xff", WriteOptions{}); err != nil {
+		t.Errorf("a configured limit counts the encoding: %v", err)
 	}
 }
 
@@ -82,19 +154,11 @@ func TestADeleteWithAnUnrepresentableKeyIsRefused(t *testing.T) {
 func TestARemoteUpdateThatCannotSurviveTheWireIsRefused(t *testing.T) {
 	kv := NewKVStore("n1")
 	applied, err := kv.ApplyWithReason(pb.KVUpdate{
-		Action: pb.KVSet, Key: "blob", Value: rawBytes,
+		Action: pb.KVSet, Key: "blob" + rawBytes, Value: "v",
 		Version: pb.Version{Counter: 9, Node: "peer"},
 	})
-	if applied {
-		t.Error("a remote update that cannot be represented was applied")
-	}
-	if !errors.Is(err, ErrNotRepresentable) {
-		t.Errorf("reason = %v, want ErrNotRepresentable", err)
-	}
-	// Refused, not stale: the two mean opposite things and the activity feed,
-	// the counters and the diagnostics all branch on which it was.
-	if err == nil {
-		t.Error("a refusal reported as a plain stale rejection")
+	if applied || !errors.Is(err, ErrNotRepresentable) {
+		t.Errorf("applied = %v, %v, want ErrNotRepresentable", applied, err)
 	}
 }
 

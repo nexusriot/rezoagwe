@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
+	"github.com/nexusriot/rezoagwe/pkg/hooks"
 )
 
 // watchBuffer is how far behind a watcher may fall before its events are
@@ -43,7 +44,7 @@ type Watcher struct {
 const watchHistoryLimit = 2048
 const watchHistoryBytes = 8 << 20
 
-var ErrResnapshot = errors.New("watch cursor expired, belongs to another prefix, or predates this process; resnapshot required")
+var ErrResnapshot = errors.New("watch cursor expired, belongs to another prefix, or is from before a crash of the node; resnapshot required")
 
 func watchScope(prefix string) string {
 	sum := sha256.Sum256([]byte(prefix))
@@ -57,7 +58,7 @@ func (n *Node) WatchFrom(prefix, cursor string) (*Watcher, []model.KVEvent, erro
 	n.watchMu.Lock()
 	defer n.watchMu.Unlock()
 	if n.watchEpoch == "" {
-		n.watchEpoch = uuid.NewString()
+		n.watchEpoch = newEpoch()
 	}
 	after := n.eventSeq
 	if cursor != "" {
@@ -85,7 +86,7 @@ func (n *Node) WatchFrom(prefix, cursor string) (*Watcher, []model.KVEvent, erro
 			parts := strings.Split(ev.ID, ":")
 			seq, _ := strconv.ParseUint(parts[1], 10, 64)
 			if seq > after && strings.HasPrefix(ev.Update.Key, prefix) {
-				replay = append(replay, ev)
+				replay = append(replay, n.reveal(ev))
 			}
 		}
 	}
@@ -140,26 +141,50 @@ func (n *Node) publishMutations(events []model.KVEvent) {
 	n.watchMu.Lock()
 	defer n.watchMu.Unlock()
 	if n.watchEpoch == "" {
-		n.watchEpoch = uuid.NewString()
+		n.watchEpoch = newEpoch()
 	}
 	for _, ev := range events {
 		n.eventSeq++
-		ev.ID = fmt.Sprintf("%s:%d", n.watchEpoch, n.eventSeq)
-		size := len(ev.Update.Key) + len(ev.Update.Value) + 128
+		ev.ID = eventID(n.watchEpoch, n.eventSeq)
+		size := eventSize(ev)
 		n.watchHistory = append(n.watchHistory, ev)
 		n.watchBytes += size
 		for len(n.watchHistory) > watchHistoryLimit || n.watchBytes > watchHistoryBytes {
 			old := n.watchHistory[0]
-			n.watchBytes -= len(old.Update.Key) + len(old.Update.Value) + 128
+			n.watchBytes -= eventSize(old)
 			n.watchHistory[0] = model.KVEvent{}
 			n.watchHistory = n.watchHistory[1:]
 		}
+		if n.hooks != nil {
+			n.hooks.Offer(hooks.Change{Key: ev.Update.Key, Source: string(ev.Source), Expired: ev.Source == model.KVSourceExpiry})
+		}
+		if len(n.watchers) == 0 {
+			continue
+		}
+		ev = n.reveal(ev)
 		for _, w := range n.watchers {
 			if !w.offer(ev) {
 				n.Metrics.WatchDropped.Add(1)
 			}
 		}
 	}
+}
+
+func newEpoch() string { return uuid.NewString() }
+
+func eventID(epoch string, seq uint64) string { return fmt.Sprintf("%s:%d", epoch, seq) }
+
+func eventSize(ev model.KVEvent) int { return len(ev.Update.Key) + len(ev.Update.Value) + 128 }
+
+// reveal is an event as a watcher gets it. The history keeps private values
+// encrypted.
+func (n *Node) reveal(ev model.KVEvent) model.KVEvent {
+	if ev.Update.Type == "" && ev.Update.Value != "" {
+		if ev.Update.Value, ev.Private = n.Model.Store.Reveal(ev.Update.Key, "", ev.Update.Value); ev.Private != model.NotPrivate {
+			ev.Update.By, ev.Update.Sig = "", "" // they are about the encrypted value
+		}
+	}
+	return ev
 }
 
 // WatcherCount is how many subscriptions are open, which is what makes a leaked

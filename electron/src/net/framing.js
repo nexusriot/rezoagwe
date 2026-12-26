@@ -65,50 +65,98 @@ class FrameReader {
   }
 }
 
+/** Reads frame after frame of one stream, and holds the sender back while nobody is waiting for the next. */
+class FrameStream {
+  constructor(stream) {
+    this.stream = stream;
+    this.reader = new FrameReader();
+    this.frames = [];
+    this.error = null;
+    this.wake = null;
+    this.onData = (chunk) => {
+      try {
+        this.frames.push(...this.reader.push(chunk));
+      } catch (e) {
+        this.error = e;
+      }
+      if (this.frames.length && this.stream.pause) this.stream.pause();
+      this.signal();
+    };
+    this.onEnd = () => this.fail(new Error('stream closed before a frame arrived'));
+    this.onError = (e) => this.fail(e);
+    stream.on('data', this.onData);
+    stream.on('end', this.onEnd);
+    stream.on('close', this.onEnd);
+    stream.on('error', this.onError);
+  }
+
+  fail(e) {
+    this.error ||= e;
+    this.signal();
+  }
+
+  signal() { if (this.wake) this.wake(); }
+
+  /**
+   * The next frame. The time is that without a byte arriving, not the total: a
+   * fixed ten seconds is a throughput assumption that a large state sync cannot
+   * meet, which is why Go scales its deadline with the payload.
+   */
+  async next(timeoutMs = 10_000) {
+    for (;;) {
+      if (this.frames.length) return this.frames.shift();
+      if (this.error) throw this.error;
+      if (this.stream.resume) this.stream.resume();
+      let timer;
+      const late = await new Promise((resolve) => {
+        this.wake = () => resolve(false);
+        timer = setTimeout(() => resolve(true), timeoutMs);
+      });
+      clearTimeout(timer);
+      this.wake = null;
+      if (late) throw new Error('stream read timed out');
+    }
+  }
+
+  close() {
+    this.stream.removeListener('data', this.onData);
+    this.stream.removeListener('end', this.onEnd);
+    this.stream.removeListener('close', this.onEnd);
+    this.stream.removeListener('error', this.onError);
+    if (this.stream.resume && !this.stream.destroyed) this.stream.resume(); // so that its end is noticed
+  }
+}
+
+/** Writes a frame and waits for the other side to take it in, so that a long answer is not all in memory. */
+async function writeFrameWait(stream, data) {
+  if (stream.destroyed) throw new Error('stream closed');
+  if (stream.write(frameWithLength(data)) || !stream.writableNeedDrain) return;
+  await new Promise((resolve, reject) => {
+    const done = (e) => {
+      stream.removeListener('drain', onDrain);
+      stream.removeListener('close', onClose);
+      if (e) reject(e);
+      else resolve();
+    };
+    const onDrain = () => done(null);
+    const onClose = () => done(new Error('stream closed'));
+    stream.on('drain', onDrain);
+    stream.on('close', onClose);
+  });
+}
+
 /**
  * Reads exactly one frame from a stream, or rejects on close/error/timeout. A
  * stream in this protocol carries one request and one response, so one frame is
  * all anybody ever waits for.
  */
-function readFrame(stream, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const reader = new FrameReader();
-    let done = false;
-    const finish = (err, frame) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      stream.removeListener('data', onData);
-      stream.removeListener('end', onEnd);
-      stream.removeListener('close', onEnd);
-      stream.removeListener('error', onError);
-      if (err) reject(err);
-      else resolve(frame);
-    };
-    const onData = (chunk) => {
-      // An inactivity timeout, not a total one: a fixed ten seconds is a
-      // throughput assumption that a large state sync or a near-maximum value
-      // cannot meet, which is why Go scales its deadline with the payload.
-      clearTimeout(timer);
-      timer = setTimeout(onTimeout, timeoutMs || 10_000);
-      let frames;
-      try {
-        frames = reader.push(chunk);
-      } catch (e) {
-        finish(e);
-        return;
-      }
-      if (frames.length) finish(null, frames[0]);
-    };
-    const onEnd = () => finish(new Error('stream closed before a frame arrived'));
-    const onError = (e) => finish(e);
-    const onTimeout = () => finish(new Error('stream read timed out'));
-    let timer = setTimeout(onTimeout, timeoutMs || 10_000);
-    stream.on('data', onData);
-    stream.on('end', onEnd);
-    stream.on('close', onEnd);
-    stream.on('error', onError);
-  });
+async function readFrame(stream, timeoutMs) {
+  const frames = new FrameStream(stream);
+  try {
+    return await frames.next(timeoutMs);
+  } finally {
+    frames.close();
+  }
 }
 
-module.exports = { MAX_FRAME_SIZE, frameWithLength, writeFrame, readFrame, FrameReader };
+module.exports = { MAX_FRAME_SIZE, frameWithLength, writeFrame, writeFrameWait, readFrame, FrameReader, FrameStream };

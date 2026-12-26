@@ -15,6 +15,7 @@ import com.nexusriot.rezoagwe.proto.ChatKind
 import com.nexusriot.rezoagwe.proto.ChatMessage
 import com.nexusriot.rezoagwe.proto.ChatPull
 import com.nexusriot.rezoagwe.proto.Codec
+import com.nexusriot.rezoagwe.proto.Confirm
 import com.nexusriot.rezoagwe.proto.DecodeError
 import com.nexusriot.rezoagwe.proto.DecodeException
 import com.nexusriot.rezoagwe.proto.Digest
@@ -27,16 +28,41 @@ import com.nexusriot.rezoagwe.proto.KVAction
 import com.nexusriot.rezoagwe.proto.KVBatch
 import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.Kind
+import com.nexusriot.rezoagwe.proto.MAX_CHAT_HISTORY
 import com.nexusriot.rezoagwe.proto.MAX_CHAT_PULL
+import com.nexusriot.rezoagwe.proto.STATE_CHUNK_BYTES
+import com.nexusriot.rezoagwe.proto.STATE_CHUNK_ENTRIES
 import com.nexusriot.rezoagwe.proto.PeerGossip
 import com.nexusriot.rezoagwe.proto.PullRequest
 import com.nexusriot.rezoagwe.proto.StateRequest
 import com.nexusriot.rezoagwe.proto.StateResponse
+import com.nexusriot.rezoagwe.proto.CAP_CONFIRM
+import com.nexusriot.rezoagwe.proto.CAP_HISTORY
+import com.nexusriot.rezoagwe.proto.CAP_KEYS
+import com.nexusriot.rezoagwe.proto.CAP_MAPS
+import com.nexusriot.rezoagwe.proto.CAP_PRIVATE
+import com.nexusriot.rezoagwe.proto.CAP_RULES
+import com.nexusriot.rezoagwe.proto.CAP_SEALED
+import com.nexusriot.rezoagwe.proto.CAP_SIGNED
 import com.nexusriot.rezoagwe.proto.CAP_TREE
+import com.nexusriot.rezoagwe.proto.Identity
+import com.nexusriot.rezoagwe.proto.Invitation
+import com.nexusriot.rezoagwe.proto.Join
+import com.nexusriot.rezoagwe.proto.KeyState
+import com.nexusriot.rezoagwe.proto.Keys
+import com.nexusriot.rezoagwe.proto.MemberRecord
+import com.nexusriot.rezoagwe.proto.Members
+import com.nexusriot.rezoagwe.proto.Qr
+import com.nexusriot.rezoagwe.proto.Rendezvous
+import com.nexusriot.rezoagwe.proto.Role
+import com.nexusriot.rezoagwe.proto.Frame
+import com.nexusriot.rezoagwe.proto.describeValue
 import com.nexusriot.rezoagwe.proto.TreeDigest
 import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.Version
 import com.nexusriot.rezoagwe.proto.WireJson
+import com.nexusriot.rezoagwe.proto.PrivateRule
+import com.nexusriot.rezoagwe.proto.WriteRule
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -48,22 +74,32 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 
-private const val CHAT_RING = 500
 
 /** How long a change waits for others to share its state-file write; Go's 250 ms flush. */
 internal const val PERSIST_DEBOUNCE_MS = 250L
 private const val ACTIVITY_RING = 300
+
+/** The most lines the /search command shows. */
+private const val SEARCH_LINES = 20
 /** How many peers a joining node pulls state from. Go's stateSyncPeers. */
 private const val STATE_SYNC_PEERS = 3
+
+/** How long a joiner waits for one peer's answer before it also asks the next. */
+private const val STATE_SYNC_STAGGER_MS = 2_000L
 
 /** One answer in a tree exchange carries at most this many nodes, and lists at most this many entries beyond its first leaf. */
 private const val TREE_MAX_NODES = 512
@@ -73,12 +109,14 @@ private const val TREE_MAX_ENTRIES = 1024
 private const val PERSIST_RETRY_FIRST_MS = 1_000L
 private const val PERSIST_RETRY_LIMIT_MS = 60_000L
 
+/** How long a peer may take nothing of a frame before the connection is given up. */
+private const val STREAM_STALL_MS = 10_000L
+
 private const val STATE_SYNC_CHAT_LINES = 200
 
 /** Entries in a state response that has to fit one datagram. The stream path has no such limit. */
 private const val DATAGRAM_SYNC_LIMIT = 200
 
-/** Soft byte budget and entry cap for one anti-entropy batch. */
 /**
  * How many diverging keys a consistency report names per peer.
  *
@@ -91,9 +129,6 @@ const val MAX_REPORTED_DIFFERENCES = 50
 /** A version as the gateway's ETags render it, so a name in a report can be pasted into an If-Match. */
 private fun formatVersion(v: Version): String = "${v.counter}.${v.node}"
 
-private const val BATCH_BYTES = 48 * 1024
-private const val BATCH_ENTRIES = 64
-
 data class NodeConfig(
     val advertiseHost: String = "",
     val port: Int = 3137,
@@ -101,6 +136,12 @@ data class NodeConfig(
     val seeds: List<String> = emptyList(),
     val psk: String = "",
     val cluster: String = Codec.DEFAULT_CLUSTER,
+    /** Other keys whose packets are accepted, while the cluster changes to a new one. */
+    val acceptPsks: List<String> = emptyList(),
+    /** Also talks to nodes from before encryption. */
+    val allowUnencrypted: Boolean = false,
+    /** Member ids whose decisions about members count, or [MemberList.SELF]. Without any, whoever has the psk belongs. */
+    val admins: List<String> = emptyList(),
     val gossipIntervalMs: Long = 10_000,
     val heartbeatIntervalMs: Long = 5_000,
     val evictThresholdMs: Long = 15_000,
@@ -118,6 +159,10 @@ data class NodeConfig(
     val digestBatch: Int = 128,
     val maxPush: Int = 128,
     val maxPull: Int = 128,
+    /** The most bytes a second anti-entropy may send, all peers together, 0 for no limit. */
+    val repairRate: Int = 0,
+    /** Lines of chat to keep, 0 for only the recent ones. */
+    val chatHistory: Int = 0,
     val limits: Limits = Limits(),
     val durability: String = "snapshot",
 ) {
@@ -165,6 +210,9 @@ data class ImportOutcome(
         return if (cluster.isNotEmpty() && cluster != currentCluster) "$base, from cluster $cluster, not $currentCluster" else base
     }
 }
+
+/** How far another node's clock may be ahead when it says that a value has expired. */
+private const val EXPIRY_SLACK_SEC = 60
 
 @Serializable
 data class ExportFile(
@@ -218,24 +266,83 @@ class NodeEngine(
     config: NodeConfig,
     private val dataFile: File?,
     private val scope: CoroutineScope,
+    private val vault: Vault = Vault(),
 ) {
     var config: NodeConfig = config
         private set
 
-    private val persister = dataFile?.let { Persister(it, config.durability) }
+    private val persister = dataFile?.let { Persister(it, config.durability, vault) }
+    /** Why the stored state cannot be opened, or "". Until it is, this node does not start. */
+    val locked: String get() = persister?.locked.orEmpty().ifEmpty { membersLocked }
+    private var membersLocked = ""
+
+    /** Why the administrators in the settings cannot be used, or "". */
+    private var membersError = ""
+
+    /** This node's own key, and who belongs to the cluster. */
+    val members: MemberList
     private val persistDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val flushLock = Any()
+    // A list is taken and published under one lock. Published after it is released,
+    // one taken earlier could be shown last, and stay until something else changed.
+    private val entriesLock = Any()
     private val retryScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private var retryMs = PERSIST_RETRY_FIRST_MS
-    private val repairSlots = java.util.concurrent.Semaphore(2)
-    /** Peers that said they understand [Kind.TREE]. */
-    private val peerTrees = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** The member list each peer goes by, "" for one that checks nobody. */
+    internal val peerLists = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** What each peer said it understands; nothing for one that has not greeted yet. */
+    internal val peerCaps = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     private val peerLimits = java.util.concurrent.ConcurrentHashMap<String, com.nexusriot.rezoagwe.proto.StoreLimits>()
     val nodeId: String
     val store: KvStore
     val metrics = Metrics()
 
-    private val codec = Codec(config.psk, config.cluster)
+    /** What somebody may want to be told of; see [Notices]. */
+    private val _notices = MutableSharedFlow<Notice>(extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val notices: SharedFlow<Notice> = _notices.asSharedFlow()
+
+    /** Whether it started with nothing. What it is given first is no news then. */
+    private val newcomer: Boolean
+
+    private val repairs = RepairQueues(scope, config.repairRate, object : RepairQueues.Host {
+        override fun entry(key: String) = provable(store.updatesFor(listOf(key))).firstOrNull()
+        override fun largestValue(peer: String) = peerLimits[peer]?.maxValueBytes ?: 0
+        override fun isPeer(addr: String) = synchronized(lock) { peers.containsKey(addr) }
+
+        // Typed values travel under a kind of their own; see [Kind.TYPED].
+        override fun encode(addr: String, updates: List<KVUpdate>, typed: Boolean) =
+            framesFor(addr, codec.message(repairKind(typed), KVBatch(updates))).firstOrNull()
+        override fun send(addr: String, pkt: ByteArray, typed: Boolean, connected: (Socket) -> Unit): RepairSend {
+            var refused = true
+            val sent = sendPacket(addr, repairKind(typed), pkt) { refused = false; connected(it) }
+            return if (sent) RepairSend.SENT else if (refused && pkt.size > MAX_DATAGRAM_PAYLOAD) RepairSend.REFUSED else RepairSend.FAILED
+        }
+        override fun deferred(addr: String, count: Int) {
+            metrics.aeDeferred.addAndGet(count.toLong())
+            logActivity("repair queue for ${nickOf(addr).ifEmpty { addr }} is full; $count left for a later round")
+        }
+        override fun sent(bytes: Int) { metrics.repairBytes.addAndGet(bytes.toLong()) }
+        private fun repairKind(typed: Boolean) = if (typed) Kind.TYPED else Kind.KV_BATCH
+    })
+
+    internal val codec: Codec
+
+    /** Told when the pre-shared key was changed. */
+    @Volatile var onKeys: (KeySet) -> Unit = {}
+
+    /** The number of the key change this node goes by, 0 before any. */
+    @Volatile private var keySeq = 0L
+    private val keyLock = Any()
+
+    /** Why the rendezvous that answered last gave no list of nodes, or "". */
+    @Volatile private var rosterRefused = ""
+
+    /** Derives the keys now rather than when they are first needed. */
+    fun prepareKeys() {
+        codec.fingerprint
+        publishMembers()
+    }
+
     private var transport: UdpTransport? = null
     private val jobs = mutableListOf<Job>()
     @Volatile private var joinJob: Job? = null
@@ -263,9 +370,13 @@ class NodeEngine(
     // of links between two nodes that are not us, and so the only way the app can
     // draw the cluster rather than just our corner of it.
     private val gossipViews = LinkedHashMap<String, GossipView>()
-    private val chatLog = mutableListOf<ChatEntry>()
+    private val talk = ChatHistory(dataFile?.let(ChatHistory::fileFor), config.chatHistory, vault, config.durability == "journal-sync")
+    /** Why some of the older chat could not be read, or "". */
+    private var chatError = ""
     /** This node's own broadcast counter; [chatGaps] follows everyone else's. */
     private var chatSeq = 0L
+    /** Whether [chatSeq] has had its [freshStart]. */
+    private var chatSkipped = false
     private val chatGaps = ChatTracker()
     private val activityLog = mutableListOf<String>()
     private var persistGen = 0L
@@ -294,6 +405,9 @@ class NodeEngine(
 
     private val _status = MutableStateFlow(NodeStatus())
     val status: StateFlow<NodeStatus> = _status.asStateFlow()
+
+    private val _membersFlow = MutableStateFlow(MemberOverview())
+    val membersFlow: StateFlow<MemberOverview> = _membersFlow.asStateFlow()
 
     private val _metricsFlow = MutableStateFlow(MetricsSnapshot())
     val metricsFlow: StateFlow<MetricsSnapshot> = _metricsFlow.asStateFlow()
@@ -339,33 +453,84 @@ class NodeEngine(
 
     init {
         val saved = persister?.load()
+        newcomer = saved == null
         // Identity is persisted, not derived from the address: a phone changes
         // networks constantly, and its writes have to keep sorting consistently.
         nodeId = saved?.nodeId?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
+        members = openMembers()
+        codec = Codec(
+            config.psk, config.cluster, config.acceptPsks, config.allowUnencrypted,
+            identity = members.self, alwaysSign = members.managed,
+        )
+        useKeys()
         store = KvStore(nodeId)
+        store.setSigner { members.self.signValue(config.cluster, it) }
         store.setLimits(config.limits)
+        store.privacy = members
+        store.textOnly = config.allowUnencrypted
+        val writer = dataFile?.takeIf { locked.isEmpty() }?.let { WriterFile.take(it, saved) }.orEmpty()
+        // With no state there is a new identity, and nothing published under it.
+        val behind = !saved?.nodeId.isNullOrEmpty() && writer.isEmpty()
+        store.setWriter(writer.ifEmpty { WriterFile.newId() }, behind)
         if (saved != null) {
             store.loadState(saved.clock, saved.entries)
-            chatLog.addAll(saved.chat)
+            rulesChanged()
             chatSeq = saved.chatSeq
-            // The log on disk knows how far each author had got. Without this
-            // the tracker starts blank and anything said while this node was
-            // down is lost in silence.
-            chatGaps.seed(saved.chat)
+            if (behind) {
+                // At once rather than with the next line, so that heartbeats give
+                // the peers the new run's start and its first line can be missed.
+                chatSeq = freshStart(chatSeq)
+                chatSkipped = true
+            }
         }
+        if (locked.isEmpty()) {
+            chatError = talk.open(saved?.chat.orEmpty())
+            persister?.also = talk::save
+        }
+        // The log on disk knows how far each author had got. Without this the
+        // tracker starts blank and anything said while this node was down is
+        // lost in silence.
+        chatGaps.seed(talk.filter { true })
         store.setOnChange(::persist)
         // A new identity is written at once rather than debounced: until it is
         // on disk, a crash would mint yet another one.
-        if (saved == null || saved.nodeId != nodeId) {
+        // So is a state that is not stored the way it should be from now on.
+        if (saved == null || saved.nodeId != nodeId || persister?.rewrite == true || talk.owed) {
             persistDirty.set(true)
             flushPersistence()
         }
         publishAll()
     }
 
+    /**
+     * Loads this node's key and the member list. Without them it does not start:
+     * a mistyped administrator must not mean that nobody is checked.
+     */
+    private fun openMembers(): MemberList {
+        try {
+            if (locked.isEmpty()) {
+                val list = MemberList(dataFile?.let(MemberList::fileFor), vault, config.cluster, config.admins, nodeId, config.nick, psk = config.psk)
+                require(!list.managed || !config.allowUnencrypted) {
+                    "Administrators and \"Allow nodes that do not encrypt yet\" exclude each other: such nodes cannot prove who they are"
+                }
+                return list
+            }
+        } catch (e: LockedException) {
+            membersLocked = e.message!!
+        } catch (e: Exception) {
+            membersError = e.message ?: e.javaClass.simpleName
+        }
+        return MemberList(cluster = config.cluster, node = nodeId, nick = config.nick, psk = config.psk)
+    }
+
     fun start() {
         synchronized(lock) {
             if (transport != null) return
+            // Starting empty would throw away a state that is perfectly good, for want of a key.
+            if (locked.isNotEmpty()) throw LockedException(locked)
+            check(membersError.isEmpty()) { membersError }
+            // Left by a stop in this same process; from here on it could go stale.
+            dataFile?.let { WriterFile.take(it, null) }
             startedAtMs = System.currentTimeMillis()
             transport = UdpTransport(
                 bindPort = config.port,
@@ -395,16 +560,18 @@ class NodeEngine(
         // persistenceHealth() straight after this to decide whether it may.
         val tr = synchronized(lock) { transport }
         if (tr == null) {
-            flushPersistence()
+            saveLast()
             return
         }
         // Announce first: peers drop us at once instead of waiting out the
         // eviction timeout.
         broadcast(Kind.GOODBYE, Goodbye(from = addr, nick = nick))
+        members.keepContacts(gossipPeers())
         jobs.forEach { it.cancel() }
         jobs.clear()
+        repairs.cancelAll()
         tr.close()
-        flushPersistence()
+        saveLast()
         // Membership is what the socket learned, so it dies with the socket. Keeping
         // it left the peer list and the graph claiming a live cluster, frozen at
         // "seen 0s ago", for a node that had stopped listening.
@@ -422,27 +589,57 @@ class NodeEngine(
         publishStatus()
     }
 
+    /** The save a shutdown waits for, and with it the word to the next start that nothing is missing. */
+    private fun saveLast() {
+        if (persister == null) return
+        members.flush()
+        // The clock also moves on updates that change nothing, which save nothing.
+        persistDirty.set(true)
+        flushPersistence()
+        val health = persistenceHealth()
+        if (health.pending || health.error.isNotEmpty()) return
+        try {
+            store.writerFile()?.copy(chatSeq = synchronized(lock) { chatSeq })?.leave(dataFile!!)
+        } catch (e: java.io.IOException) {
+            logActivity("writer id not kept: ${e.message}")
+        }
+    }
+
     val isRunning: Boolean get() = synchronized(lock) { transport != null }
 
     // ---- outbound -------------------------------------------------------
 
-    private inline fun <reified T> send(addr: String, kind: Byte, value: T) {
-        val pkt = try {
-            codec.encode(kind, value)
+    private inline fun <reified T : Any> send(addr: String, kind: Byte, value: T) {
+        sendMessage(addr, codec.message(kind, value))
+    }
+
+    /** A message as an address gets it, which is not at all when no member was heard there. */
+    private fun framesFor(addr: String, msg: Codec.Message): List<ByteArray> =
+        if (maySend(addr, msg.kind)) msg.frames(normalizeAddr(addr)) else emptyList()
+
+    /** Sends a message in the form, or forms, the peer understands. */
+    private fun sendMessage(addr: String, msg: Codec.Message) {
+        val frames = try {
+            framesFor(addr, msg)
         } catch (e: Exception) {
             metrics.sendFailed(normalizeAddr(addr), e)
             return
         }
-        sendPacket(addr, kind, pkt)
+        for (pkt in frames) sendPacket(addr, msg.kind, pkt)
     }
 
-    /** The half of [send] that works on an already-encoded frame, so a broadcast can encode once. */
-    fun sendPacket(addr: String, kind: Byte, pkt: ByteArray) {
-        val tr = synchronized(lock) { transport } ?: return
+    /**
+     * The half of [send] that works on an already-encoded frame, so a broadcast can
+     * encode once. Reports whether the frame left, and hands over the connection if
+     * it needed one and got it.
+     */
+    fun sendPacket(addr: String, kind: Byte, pkt: ByteArray, connected: (Socket) -> Unit = {}): Boolean {
+        val tr = synchronized(lock) { transport } ?: return false
         try {
             tr.send(addr, pkt)
             metrics.sent(kind, pkt.size)
             metrics.sentTo(normalizeAddr(addr), pkt.size)
+            return true
         } catch (e: Exception) {
             // Too big for a datagram is not a network failure: the stream path
             // carries the identical authenticated frame, and the peer
@@ -452,12 +649,13 @@ class NodeEngine(
             // as long as the key lives — and anti-entropy, whose whole job is
             // to repair that, is the very thing retrying the send that cannot
             // work.
-            if (e is PacketTooLargeException && sendStream(addr, kind, pkt)) return
+            if (e is PacketTooLargeException && sendStream(addr, kind, pkt, connected)) return true
             // The reason matters: "3 send errors" reads as a flaky network, but the
             // cause can equally be this process (a datagram sent from the UI thread
             // throws NetworkOnMainThreadException). Record the class and message so
             // the diagnostics can tell those apart.
             metrics.sendFailed(normalizeAddr(addr), e)
+            return false
         }
     }
 
@@ -465,15 +663,16 @@ class NodeEngine(
      * Delivers one already-encoded frame over a stream, reporting whether the
      * peer took it.
      *
-     * One-way: unlike [exchangeStream] there is no reply to wait for, so the
+     * One-way: unlike [roundTrip] there is no reply to wait for, so the
      * connection closes as soon as the frame is written.
      */
-    fun sendStream(addr: String, kind: Byte, pkt: ByteArray): Boolean {
+    fun sendStream(addr: String, kind: Byte, pkt: ByteArray, connected: (Socket) -> Unit = {}): Boolean {
         val tr = synchronized(lock) { transport } ?: return false
         if (!tr.streamsAvailable) return false
         val conn = tr.dial(addr) ?: return false
+        connected(conn)
         return try {
-            writeFrame(conn.getOutputStream(), pkt)
+            writeAll(conn, pkt)
             metrics.sent(kind, pkt.size)
             metrics.sentTo(normalizeAddr(addr), pkt.size)
             true
@@ -481,14 +680,44 @@ class NodeEngine(
             metrics.streamErrors.incrementAndGet()
             false
         } finally {
-            try {
-                conn.close()
-            } catch (_: Exception) {
-            }
+            runCatching { conn.close() }
         }
     }
 
-    private inline fun <reified T> broadcast(kind: Byte, value: T) {
+    /**
+     * Writes a frame. A socket's own timeout covers reading only, and a peer that
+     * stops reading would block the write for as long as it stays connected.
+     */
+    private fun writeAll(conn: Socket, pkt: ByteArray) {
+        val written = java.util.concurrent.atomic.AtomicLong()
+        val watchdog = scope.launch(Dispatchers.IO) {
+            var before = -1L
+            while (written.get() != before) {
+                before = written.get()
+                delay(STREAM_STALL_MS)
+            }
+            runCatching { conn.close() }
+        }
+        try {
+            val out = conn.getOutputStream()
+            writeFrame(object : java.io.OutputStream() {
+                override fun write(b: Int) = out.write(b)
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    var at = off
+                    while (at < off + len) {
+                        val n = minOf(64 * 1024, off + len - at)
+                        out.write(b, at, n)
+                        at += n
+                        written.addAndGet(n.toLong())
+                    }
+                }
+            }, pkt)
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    private inline fun <reified T : Any> broadcast(kind: Byte, value: T) {
         val peers = peerAddrs()
         // A packet that has to travel by stream costs a TCP dial per peer, and
         // an unreachable peer costs the whole dial timeout. Taken in turn, a
@@ -497,16 +726,16 @@ class NodeEngine(
         // once and the wait is one timeout instead of N. Datagrams stay in
         // line: they never block, and a thread apiece would be churn for
         // nothing.
-        val pkt = runCatching { codec.encode(kind, value) }.getOrNull()
-        if (pkt != null && pkt.size > MAX_DATAGRAM_PAYLOAD) {
-            peers.map { peer -> thread(isDaemon = true) { sendPacket(peer, kind, pkt) } }
+        val msg = codec.message(kind, value)
+        if ((runCatching { msg.size }.getOrNull() ?: 0) > MAX_DATAGRAM_PAYLOAD) {
+            peers.map { peer -> thread(isDaemon = true) { sendMessage(peer, msg) } }
                 .forEach { it.join() }
             return
         }
-        for (peer in peers) send(peer, kind, value)
+        for (peer in peers) sendMessage(peer, msg)
     }
 
-    private fun peerAddrs(): List<String> = synchronized(lock) { peers.keys.toList() }
+    internal fun peerAddrs(): List<String> = synchronized(lock) { peers.keys.toList() }
 
     /**
      * The peer list worth passing on: peers this node has heard from itself
@@ -520,9 +749,14 @@ class NodeEngine(
         peers.keys.filter { (heardAtMs[it] ?: 0L) > cutoff }
     }
 
-    private fun helloMessage() = Hello(from = addr, nick = nick, id = nodeId, chatSeq = chatSeq, limits = com.nexusriot.rezoagwe.proto.StoreLimits(config.limits.maxValueBytes, config.limits.maxKeys), caps = listOf(CAP_TREE))
+    private fun helloMessage() = Hello(from = addr, nick = nick, id = nodeId, chatSeq = chatSeq, limits = com.nexusriot.rezoagwe.proto.StoreLimits(config.limits.maxValueBytes, config.limits.maxKeys), caps = listOf(CAP_TREE, CAP_SEALED, CAP_SIGNED, CAP_HISTORY, CAP_CONFIRM, CAP_MAPS, CAP_RULES, CAP_KEYS, CAP_PRIVATE), members = members.hash, rules = members.ruleHash, privates = members.privateHash, session = codec.sessionKey(), key = keyState())
 
     /** Changes the storage limits of a running node, and tells the peers, who warn when limits differ. */
+    fun setRepairRate(rate: Int) {
+        config = config.copy(repairRate = rate)
+        repairs.setRate(rate)
+    }
+
     fun setLimits(limits: Limits) {
         config = config.copy(limits = limits)
         store.setLimits(limits)
@@ -544,7 +778,7 @@ class NodeEngine(
         return LimitsPreview(limits, store.exceeding(limits), differ, unknown)
     }
 
-    private fun helloAllPeers() = broadcast(Kind.HELLO, helloMessage())
+    internal fun helloAllPeers() = broadcast(Kind.HELLO, helloMessage())
 
     // ---- membership -----------------------------------------------------
 
@@ -589,7 +823,9 @@ class NodeEngine(
             // returns resumes a walk from before it left.
             aeCursors.remove(peerAddr)
             peerLimits.remove(peerAddr)
-            peerTrees.remove(peerAddr)
+            repairs.cancel(peerAddr)
+            peerCaps.remove(peerAddr)
+            peerLists.remove(peerAddr)
             heardAtMs.remove(peerAddr)
         }
         publishPeers()
@@ -694,9 +930,27 @@ class NodeEngine(
      * between "someone got there first" and "no peer could ever receive this".
      */
     fun admit(key: String, value: String): Refusal? =
-        store.admit(key, value) ?: if (store.wrongType(key)) Refusal.WRONG_TYPE else null
+        writeRefusal(key) ?: store.admit(key, value) ?: if (store.wrongType(key)) Refusal.WRONG_TYPE else null
+
+    /** Why every other node would refuse what is written here, to one key or to any at all, or null. */
+    fun writeRefusal(key: String? = null): Refusal? = when {
+        membersError.isEmpty() && members.writable ->
+            if (key == null || members.mayChange(key, members.self.member)) null else Refusal.RULED_OUT
+        members.selfRole == Role.READER -> Refusal.READ_ONLY_MEMBER
+        members.selfRole == Role.REMOVED -> Refusal.REMOVED_MEMBER
+        else -> Refusal.NOT_APPROVED
+    }
+
+    /** [Refusal.explain], naming those a write rule does let change the key. */
+    fun explain(refusal: Refusal, key: String): String {
+        val rule = if (refusal == Refusal.RULED_OUT) members.ruleFor(key) else null
+        return rule?.let {
+            "this node may not write here: only ${members.writersOf(it)} may change ${RuleView.describePrefix(preview(it.prefix))}"
+        } ?: refusal.explain()
+    }
 
     private fun write(key: String, value: String, ttlSeconds: Long, expect: Version?): KVUpdate? {
+        if (writeRefusal(key) != null) return null
         val expiresAt = if (ttlSeconds > 0) System.currentTimeMillis() / 1000 + ttlSeconds else 0
         val update = store.write(key, value, WriteOptions(expiresAt, expect))
         if (update == null) {
@@ -716,6 +970,11 @@ class NodeEngine(
 
     /** Sends one update to every peer, a typed one under a kind of its own. */
     private fun replicate(u: KVUpdate) {
+        if (members.managed && u.version.node != nodeId) {
+            // Out of an import: passed on, not written here.
+            broadcast(if (u.type.isEmpty()) Kind.KV_BATCH else Kind.TYPED, KVBatch(listOf(u)))
+            return
+        }
         if (u.type.isEmpty()) broadcast(Kind.KV, u) else broadcast(Kind.TYPED, KVBatch(listOf(u)))
     }
 
@@ -723,15 +982,53 @@ class NodeEngine(
     data class Operated(val entry: Entry?, val refusal: Refusal?)
 
     /** Adds [delta] to a counter, creating it at zero. Concurrent increments on other nodes all count. */
-    fun increment(key: String, delta: Long = 1): Operated = operated(key, store.increment(key, delta))
+    fun increment(key: String, delta: Long = 1): Operated = operated(key) { store.increment(key, delta) }
 
     /** Adds an element to a set, creating it empty. */
-    fun addElement(key: String, element: String): Operated = operated(key, store.addElement(key, element))
+    fun addElement(key: String, element: String): Operated = operated(key) { store.addElement(key, element) }
 
     /** Removes an element from a set; an add on another node that this one has not seen survives. */
-    fun removeElement(key: String, element: String): Operated = operated(key, store.removeElement(key, element))
+    fun removeElement(key: String, element: String): Operated = operated(key) { store.removeElement(key, element) }
 
-    private fun operated(key: String, op: KvStore.Operation): Operated {
+    /**
+     * Gives one field of a map a value, creating the map. Fields set elsewhere at
+     * the same time stay; of two values for the same field one wins.
+     */
+    fun setField(key: String, name: String, value: String): Operated {
+        if (peerAddrs().any { peerCaps[it]?.contains(CAP_MAPS) == false }) return Operated(store.entry(key), Refusal.NO_MAPS)
+        return operated(key) { store.setField(key, name, value) }
+    }
+
+    /** Removes one field of a map. Removing one that is not there is not an error. */
+    fun removeField(key: String, name: String): Operated = operated(key) { store.removeField(key, name) }
+
+    /**
+     * Has peers save what this node holds for a key, and says which did; null when
+     * it holds nothing. [copies] is how many have to, 0 for all, and [synced] asks
+     * for copies that survive a power cut. Blocking, for up to [timeoutMs].
+     */
+    fun confirm(key: String, copies: Int = 0, synced: Boolean = false, timeoutMs: Long = CONFIRM_TIMEOUT_MS): Confirmation? =
+        store.updatesFor(listOf(key)).firstOrNull()?.let { confirm(it, copies, synced, timeoutMs) }
+
+    internal fun confirmMessage(u: KVUpdate) = codec.message(Kind.CONFIRM, Confirm(addr, u))
+
+    internal val syncs: Boolean get() = persister?.syncs == true
+
+    /** Applies an update another node wants confirmed. */
+    internal fun take(u: KVUpdate) {
+        if (applyRemote(u)) publishEntries()
+    }
+
+    /** Saves what is held now. Returns "", what went wrong, or null when nothing is ever saved. */
+    internal fun saveNow(): String? {
+        val p = persister ?: return null
+        flushPersistence() // also waits for a save that is under way
+        return p.health.run { if (pending || error.isNotEmpty()) error.ifEmpty { "the save did not finish" } else "" }
+    }
+
+    private fun operated(key: String, operation: () -> KvStore.Operation): Operated {
+        writeRefusal(key)?.let { return Operated(store.entry(key), it) }
+        val op = operation()
         val entry = store.entry(key)
         op.update?.let { published(it) }
         return Operated(entry, op.refusal)
@@ -742,6 +1039,7 @@ class NodeEngine(
     fun compareAndDelete(key: String, expect: Version): KVUpdate? = remove(key, expect)
 
     private fun remove(key: String, expect: Version?): KVUpdate? {
+        if (writeRefusal(key) != null) return null
         val update = store.remove(key, WriteOptions(expect = expect))
         if (update == null) {
             metrics.kvCasFailures.incrementAndGet()
@@ -768,6 +1066,7 @@ class NodeEngine(
 
     /** An import, with what the screen needs to say about it afterwards. */
     fun importFile(data: String, asLocalWrites: Boolean): ImportOutcome {
+        writeRefusal()?.let { error(it.explain()) }
         val file = WireJson.decodeFromString<ExportFile>(data)
         var applied = 0
         var refused = 0
@@ -778,6 +1077,11 @@ class NodeEngine(
         }
         for (u in file.entries) {
             if (asLocalWrites) {
+                val ruledOut = writeRefusal(u.key)
+                if (ruledOut != null) {
+                    refuse(u.key, explain(ruledOut, u.key))
+                    continue
+                }
                 val written = if (u.deleted) {
                     delete(u.key)
                 } else {
@@ -789,10 +1093,13 @@ class NodeEngine(
                 }
                 if (written != null) applied++ else refuse(u.key, whyRefused(u.key, u.value))
             } else {
-                val outcome = store.applyWithReason(u)
+                // One from another cluster was signed for that one.
+                val foreign = file.cluster != config.cluster
+                val update = if (foreign) u.copy(by = "", sig = "", was = "") else u
+                val outcome = merge(update)
                 if (outcome.applied) {
                     applied++
-                    replicate(u)
+                    replicate(update)
                 } else if (outcome.refusal != null) {
                     refuse(u.key, outcome.refusal.explain())
                 }
@@ -809,9 +1116,54 @@ class NodeEngine(
         )
     }
 
+    // ---- restore ---------------------------------------------------------
+
+    /** Everything held, tombstones included, for comparing with a backup. */
+    internal fun restorable(): List<KVUpdate> = store.updates()
+
+    /**
+     * The counter a restored version must exceed for reachable peers to take
+     * it. Blocking, like [checkConsistency].
+     */
+    internal fun restoreFloor(): Long {
+        val before = checkConsistency()
+        // A peer's clock is its own claim; one at the protocol maximum would
+        // leave no version to write.
+        return before.peers.filter { it.reachable && it.clock < MAX_VERSION_COUNTER }
+            .fold(before.clock) { floor, p -> maxOf(floor, p.clock) }
+    }
+
+    /** Writes one key of a backup, if it still reads as it did in the preview, and replicates it. */
+    internal fun restore(item: RestoreItem, floor: Long): RestoreOutcome {
+        writeRefusal(item.key)?.let { return RestoreOutcome(item.key, RestoreStatus.REFUSED, error = explain(it, item.key)) }
+        val to = item.desired
+        val opt = WriteOptions(
+            expiresAt = to.expiresAt, type = to.type, replace = true, unchanged = Unchanged(item.current), after = floor,
+        )
+        val update = if (to.deleted) store.remove(item.key, WriteOptions(unchanged = opt.unchanged, after = floor))
+        else store.write(item.key, to.value, opt)
+        if (update == null) {
+            if (store.updatesFor(listOf(item.key)).firstOrNull() != item.current) {
+                return RestoreOutcome(item.key, RestoreStatus.CHANGED, error = "the key changed since the preview")
+            }
+            val why = if (to.deleted) null else store.admit(item.key, to.value)
+            return RestoreOutcome(item.key, RestoreStatus.REFUSED, error = why?.explain() ?: "the store refused it")
+        }
+        metrics.kvLocalWrites.incrementAndGet()
+        // The list is published once, at the end: rebuilding it for every key
+        // would cost the square of a large restore.
+        replicate(update)
+        return RestoreOutcome(item.key, RestoreStatus.WRITTEN, version = formatVersion(update.version))
+    }
+
+    internal fun restoreEnded(what: String) {
+        logActivity(what)
+        publishEntries()
+    }
+
     /** Why an unconditional write just returned null. */
     private fun whyRefused(key: String, value: String): String =
-        admit(key, value)?.explain() ?: "the version counter is exhausted"
+        admit(key, value)?.let { explain(it, key) } ?: "the version counter is exhausted"
 
     // ---- chat -----------------------------------------------------------
 
@@ -819,30 +1171,43 @@ class NodeEngine(
 
     fun sendAction(text: String) = sendChatMessage(text, action = true)
 
+    /**
+     * Looks through lines a peer holds for one of this node's own that it does
+     * not know it said, and starts a new run of numbers if there is one. Once is
+     * enough, and two nodes sharing an identity would never stop.
+     */
+    private fun checkChatSeq(entries: List<ChatEntry>) = synchronized(lock) {
+        for (e in entries) {
+            if (e.node != nodeId || e.seq <= chatSeq || chatSkipped) continue
+            chatSeq = freshStart(minOf(e.seq, MAX_VERSION_COUNTER))
+            chatSkipped = true
+        }
+    }
+
     private fun sendChatMessage(text: String, action: Boolean) {
         val ts = System.currentTimeMillis() / 1000
         val seq = synchronized(lock) { ++chatSeq }
         // The sequence goes into the log as well as onto the wire: this node is
         // the only one that can answer a pull for its own seq 7, and it answers
         // it out of here.
+        val line = members.self.signChat(ChatMessage(
+            sender = addr, nick = nick, text = text, ts = ts,
+            action = action, seq = seq, node = nodeId,
+        ))
         appendChat(
             ChatEntry(
                 ts = ts,
-                sender = addr,
-                nick = nick,
+                sender = line.sender,
+                nick = line.nick,
                 text = text,
                 kind = if (action) ChatKind.ACTION else ChatKind.MESSAGE,
                 seq = seq,
                 node = nodeId,
+                key = line.key,
+                sig = line.sig,
             )
         )
-        broadcast(
-            Kind.CHAT,
-            ChatMessage(
-                sender = addr, nick = nick, text = text, ts = ts,
-                action = action, seq = seq, node = nodeId,
-            ),
-        )
+        broadcast(Kind.CHAT, line)
     }
 
     /**
@@ -853,11 +1218,72 @@ class NodeEngine(
      * and asking immediately would turn every reorder into a round trip.
      */
     fun pullChatGaps() {
-        for (plan in chatGaps.pullPlans()) {
-            metrics.chatPullsSent.incrementAndGet()
-            send(plan.addr, Kind.CHAT_PULL, ChatPull(from = addr, seqs = plan.seqs))
+        val (plans, lost) = chatGaps.pullPlans(
+            { a -> synchronized(lock) { peers.containsKey(a) } }, { author, a -> historian(author, a) != null },
+        )
+        if (lost > 0) {
+            metrics.chatLost.addAndGet(lost.toLong())
+            logActivity("gave up on $lost chat line(s) this node missed: nobody here has them")
+        }
+        for (plan in plans) {
+            if (plan.seqs.isNotEmpty()) {
+                metrics.chatPullsSent.incrementAndGet()
+                send(plan.addr, Kind.CHAT_PULL, ChatPull(from = addr, seqs = plan.seqs))
+            }
+            if (plan.others.isNotEmpty()) historian(plan.author, plan.addr)?.let {
+                metrics.chatPullsSent.incrementAndGet()
+                send(it, Kind.CHAT_PULL, ChatPull(from = addr, seqs = plan.others, author = plan.author))
+            }
         }
     }
+
+    /** A peer, any one, that can be asked for the lines of an author. An author known only by address has none to ask. */
+    private fun historian(author: String, authorAddr: String): String? =
+        if (author == authorAddr) null
+        else peerAddrs().filter { it != authorAddr && peerCaps[it]?.contains(CAP_HISTORY) == true }.randomOrNull()
+
+    /** Passes on lines of another author, as they were signed. */
+    private fun answerForAuthor(req: ChatPull) {
+        val wanted = req.seqs.take(MAX_CHAT_PULL).toSet()
+        val messages = talk.filter { it.node == req.author && it.seq in wanted && it.sig.isNotEmpty() && ChatHistory.said(it) }.map { it.message() }
+        if (messages.isEmpty()) return
+        metrics.chatPullsServed.incrementAndGet()
+        send(req.from, Kind.CHAT_BACKLOG, ChatBacklog(from = addr, author = req.author, messages = messages))
+    }
+
+    /**
+     * Takes lines of an author from somebody else, if they are missing here and
+     * prove themselves: by a member who writes under that node id or, with nobody
+     * to say who belongs, by the key that author was known by before.
+     */
+    private fun takeForAuthor(reply: ChatBacklog) {
+        val known by lazy(LazyThreadSafetyMode.NONE) {
+            talk.member(reply.author).ifEmpty {
+                members.memberAt(normalizeAddr(synchronized(lock) { idToAddr[reply.author] }.orEmpty()))
+            }
+        }
+        for (m in reply.messages) {
+            if (m.node.isEmpty() || m.node != reply.author || !chatGaps.waiting(m.node, m.seq)) {
+                metrics.chatUnsolicited.incrementAndGet()
+                continue
+            }
+            val author = Identity.chatAuthor(m)
+            if (members.managed) {
+                if (!members.wrote(m.node, author)) {
+                    metrics.memberDrops.incrementAndGet()
+                    continue
+                }
+            } else if (author.isEmpty() || author != known) {
+                metrics.chatUnsolicited.incrementAndGet()
+                logActivity("ignored a chat line that ${nickOf(reply.from).ifEmpty { reply.from }} says is by ${writerName(m.node)}: it does not prove it")
+                continue
+            }
+            acceptChat(m)
+        }
+    }
+
+    /** A page of the conversation; see [ChatHistory.page]. */
+    fun chatPage(before: String = "", query: String = "", limit: Int = 100): ChatPage = talk.page(before, query, limit)
 
     /** What each author's stream looks like from here, for the diagnostics. */
     fun chatGapStats(): List<ChatGapStat> =
@@ -909,6 +1335,8 @@ class NodeEngine(
             kind = if (m.action) ChatKind.ACTION else ChatKind.MESSAGE,
             seq = m.seq,
             node = m.node,
+            key = m.key,
+            sig = m.sig,
         )
         // A repaired line is older than everything that followed it, so it goes
         // back where it was said rather than at the bottom.
@@ -919,20 +1347,16 @@ class NodeEngine(
     /**
      * Answers a peer asking for lines of ours it never received.
      *
-     * Only our own broadcasts are served. A third party's copy of someone
-     * else's seq 7 is hearsay — it would propagate whatever that node happened
-     * to hold, including nothing.
+     * Or, when the request names another author, for lines of theirs that carry
+     * their signature. Without one a copy is hearsay.
      */
     private fun handleChatPull(req: ChatPull) {
         if (req.from.isEmpty() || req.seqs.isEmpty()) return
+        if (req.author.isNotEmpty() && req.author != nodeId) return answerForAuthor(req)
         val wanted = req.seqs.take(MAX_CHAT_PULL)
         // See `ownsChatEntry`: by node id, not by this node's current address.
         val self = addr
-        val mine = synchronized(lock) {
-            chatLog
-                .filter { it.seq != 0L && ownsChatEntry(it.node, it.sender, nodeId, self) }
-                .associateBy { it.seq }
-        }
+        val mine = talk.filter { it.seq != 0L && ownsChatEntry(it.node, it.sender, nodeId, self) }.associateBy { it.seq }
         val messages = mutableListOf<ChatMessage>()
         val gone = mutableListOf<Long>()
         for (s in wanted) {
@@ -940,10 +1364,10 @@ class NodeEngine(
             if (e == null) {
                 gone += s
             } else {
-                messages += ChatMessage(
+                messages += members.self.signChat(ChatMessage(
                     sender = e.sender, nick = e.nick, text = e.text, ts = e.ts,
                     action = e.kind == ChatKind.ACTION, seq = e.seq, node = nodeId,
-                )
+                ))
             }
         }
         metrics.chatPullsServed.incrementAndGet()
@@ -952,6 +1376,7 @@ class NodeEngine(
 
     /** Folds a backlog into the log, and records what the author cannot supply. */
     private fun handleChatBacklog(reply: ChatBacklog) {
+        if (reply.author.isNotEmpty()) return takeForAuthor(reply)
         for (m in reply.messages) {
             // A repair repairs; it never introduces. See ChatTracker.expecting
             // for what accepting an unasked-for line costs.
@@ -961,11 +1386,10 @@ class NodeEngine(
                 logActivity("ignored an unasked-for chat line in a backlog from ${nickOf(reply.from)}")
                 continue
             }
-            acceptChat(m)
+            if (authentic(m)) acceptChat(m)
         }
         if (reply.unavailable.isNotEmpty()) {
             chatGaps.markUnavailable(reply.from, reply.unavailable)
-            metrics.chatLost.addAndGet(reply.unavailable.size.toLong())
             logActivity(
                 "${nickOf(reply.from)} can no longer supply ${reply.unavailable.size} chat line(s) this node missed"
             )
@@ -1007,8 +1431,25 @@ class NodeEngine(
             "help", "?" -> system(
                 "commands: /nick <name>  /me <text>  /msg <peer> <text>  /peers  " +
                     "/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>  " +
-                    "/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>"
+                    "/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>  /hset <key> <field> <value>  /hdel <key> <field>  " +
+                    "/confirm <key>  /search <text>  /members  /approve <member> [reader]  /remove <member> [key]  " +
+                    "/invite [reader|rendezvous]  /invites  /uninvite <id>  /key  /changekey  /rules  /rule <prefix> <member…|anyone|admins|off>  " +
+                    "/private [<prefix> <member…|admins|off>]  /vouch"
             )
+            "members" -> describeMembers()
+            "invite", "invites", "uninvite", "key", "changekey" -> joiningFromChat(cmd.lowercase(), rest)
+            "rules" -> describeRules()
+            "rule" -> ruleFromChat(rest.split(Regex("\\s+")).filter { it.isNotEmpty() })
+            "private" -> privateFromChat(rest.split(Regex("\\s+")).filter { it.isNotEmpty() })
+            "vouch" -> try {
+                system(vouch().describe())
+            } catch (e: IllegalStateException) {
+                system("nothing was signed: ${e.message}")
+            }
+            "approve", "remove" -> {
+                val (member, role) = split2(rest)
+                decideFromChat(cmd.lowercase(), member, role)
+            }
             "nick" -> if (rest.isEmpty()) system("usage: /nick <name>") else renameSelf(rest)
             "me" -> if (rest.isEmpty()) system("usage: /me <text>") else sendAction(rest)
             "msg", "dm" -> {
@@ -1029,7 +1470,7 @@ class NodeEngine(
             }
             "get" -> {
                 if (rest.isEmpty()) system("usage: /get <key>")
-                else store[rest]?.let { system("$rest = $it") } ?: system("$rest is not set")
+                else system(store.entry(rest)?.let { "$rest = ${it.shown()}" } ?: "$rest is not set")
             }
             "set" -> {
                 val (key, value) = split2(rest)
@@ -1063,6 +1504,22 @@ class NodeEngine(
                 if (key.isEmpty() || element.isEmpty()) system("usage: /srem <key> <element>")
                 else reportOperated(key, removeElement(key, element))
             }
+            "hset" -> {
+                val (key, more) = split2(rest)
+                val (name, value) = split2(more)
+                if (key.isEmpty() || name.isEmpty()) system("usage: /hset <key> <field> <value>")
+                else reportOperated(key, setField(key, name, value))
+            }
+            "hdel" -> {
+                val (key, name) = split2(rest)
+                if (key.isEmpty() || name.isEmpty()) system("usage: /hdel <key> <field>")
+                else reportOperated(key, removeField(key, name))
+            }
+            "confirm" -> if (rest.isEmpty()) system("usage: /confirm <key>") else scope.launch(Dispatchers.IO) {
+                // It waits for peers, and nothing else should.
+                system(confirm(rest)?.let { "${preview(rest)}: ${it.describe()}" } ?: "${preview(rest)} is not set")
+            }
+            "search" -> if (rest.isEmpty()) system("usage: /search <text>") else searchChat(rest)
             "del", "delete" -> {
                 if (rest.isEmpty()) system("usage: /del <key>") else {
                     if (delete(rest) != null) system("deleted $rest")
@@ -1073,12 +1530,28 @@ class NodeEngine(
         }
     }
 
-    /** Answers a command that operated on a counter or a set. */
+    private fun searchChat(text: String) {
+        val found = ArrayList<ChatEntry>()
+        var before = ""
+        do {
+            val page = talk.page(before, text, 200)
+            page.lines.asReversed().filterTo(found) { it.kind != ChatKind.SYSTEM }
+            before = page.next
+        } while (before.isNotEmpty() && found.size <= SEARCH_LINES)
+        if (found.isEmpty()) return system("nothing here holds \"${preview(text)}\"")
+        system("lines with \"${preview(text)}\"${if (found.size > SEARCH_LINES) ", the newest $SEARCH_LINES" else ""}:")
+        val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+        for (e in found.take(SEARCH_LINES).reversed()) {
+            system("${stamp.format(java.util.Date(e.ts * 1000))} <${e.nick.ifEmpty { e.sender }}> ${e.text}")
+        }
+    }
+
+    /** Answers a command that operated on a counter or the like. */
     private fun reportOperated(key: String, result: Operated) = system(
         when {
-            result.refusal != null -> "${preview(key)} was not changed: ${result.refusal.explain()}"
+            result.refusal != null -> "${preview(key)} was not changed: ${explain(result.refusal, key)}"
             result.entry == null -> "$key is not set"
-            else -> "$key = ${result.entry.value}"
+            else -> "$key = ${result.entry.shown()}"
         },
     )
 
@@ -1096,27 +1569,13 @@ class NodeEngine(
      * second from one author are separated by their sequence.
      */
     private fun insertChat(entry: ChatEntry) {
-        synchronized(lock) {
-            var i = chatLog.size
-            while (i > 0) {
-                val prev = chatLog[i - 1]
-                val older = prev.ts < entry.ts ||
-                    (prev.ts == entry.ts && !(prev.sender == entry.sender && prev.seq > entry.seq))
-                if (older) break
-                i--
-            }
-            chatLog.add(i, entry)
-            while (chatLog.size > CHAT_RING) chatLog.removeAt(0)
-        }
+        talk.insert(entry)
         persist()
         publishChat()
     }
 
     private fun appendChat(entry: ChatEntry) {
-        synchronized(lock) {
-            chatLog.add(entry)
-            while (chatLog.size > CHAT_RING) chatLog.removeAt(0)
-        }
+        talk.add(entry)
         persist()
         publishChat()
     }
@@ -1128,7 +1587,7 @@ class NodeEngine(
             activityLog.add("$stamp $text")
             while (activityLog.size > ACTIVITY_RING) activityLog.removeAt(0)
         }
-        _activity.value = synchronized(lock) { activityLog.toList() }
+        synchronized(lock) { _activity.value = activityLog.toList() }
     }
 
     private fun announceJoin(peerAddr: String, peerNick: String) =
@@ -1144,24 +1603,63 @@ class NodeEngine(
         val frame = try {
             codec.decode(packet.data)
         } catch (e: DecodeException) {
-            when (e.reason) {
-                DecodeError.BAD_MAC -> metrics.authFailures
-                DecodeError.REPLAY -> metrics.replayDrops
-                DecodeError.CLOCK_SKEW -> metrics.skewDrops
-                else -> metrics.malformedDrops
-            }.incrementAndGet()
-            // Attributed to the socket source: a rejected frame is exactly the case
-            // where the sender's claim about who it is cannot be trusted.
-            metrics.rejectedFrom(source)
+            reject(e, source)
             return
         }
+        // A chat line names its author, who may not be the peer that sent it.
+        val sender = senderOf(frame.body)
+        val claimed = if (frame.kind == Kind.CHAT) "" else sender.orEmpty()
+        codec.heard(claimed.ifEmpty { source }, frame)
         metrics.received(frame.kind, packet.data.size)
         metrics.receivedFrom(source, packet.data.size)
         // A roster only ever comes from a rendezvous service, which is not a peer
         // and never will be. Remember where it came from so the diagnostics stop
         // reporting the configured seed as an unknown source.
         if (frame.kind == Kind.BOOTSTRAP_ROSTER) synchronized(lock) { rendezvousAddrs.add(source) }
+        if (frame.kind == Kind.RENDEZVOUS) {
+            synchronized(lock) { rendezvousAddrs.add(source) }
+            runCatching { handleRendezvous(source, frame, WireJson.decodeFromString<Rendezvous>(String(frame.body))) }
+                .onFailure { metrics.malformedDrops.incrementAndGet() }
+            return
+        }
+        if (!admit(frame, sender)) return
         dispatch(frame.kind, String(frame.body))
+    }
+
+    /** Counts a packet that could not be opened. [source] is empty for a stream. */
+    private fun reject(e: DecodeException, source: String = "") {
+        when (e.reason) {
+            DecodeError.OLD_SESSION -> { // the next hello tells its sender this node's new key
+                metrics.oldSessionDrops.incrementAndGet()
+                return
+            }
+            DecodeError.TWIN -> return // the message arrived; this is its other form
+            DecodeError.UNENCRYPTED -> {
+                // Genuine, so the body can say who needs upgrading.
+                metrics.unencryptedDrops.incrementAndGet()
+                e.frame?.let { codec.heard(senderOf(it.body).orEmpty().ifEmpty { source }, it) }
+                return
+            }
+            DecodeError.BAD_MAC -> metrics.authFailures
+            DecodeError.REPLAY -> metrics.replayDrops
+            DecodeError.CLOCK_SKEW -> metrics.skewDrops
+            else -> metrics.malformedDrops
+        }.incrementAndGet()
+        // Attributed to the socket source: a rejected frame is exactly the case
+        // where the sender's claim about who it is cannot be trusted.
+        if (source.isNotEmpty()) metrics.rejectedFrom(source)
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class Sender(val from: String = "", val sender: String = "")
+
+    /**
+     * The address a body says it comes from, which is the one the cluster knows
+     * the peer by. "" when it names none, and null when that cannot be read.
+     */
+    private fun senderOf(body: ByteArray): String? {
+        val s = runCatching { WireJson.decodeFromString<Sender>(String(body)) }.getOrNull() ?: return null
+        return s.from.ifEmpty { s.sender }.let { if (it.isEmpty()) "" else normalizeAddr(it) }
     }
 
     private fun dispatch(kind: Byte, body: String) {
@@ -1191,6 +1689,8 @@ class NodeEngine(
                     touchPeer(WireJson.decodeFromString<FingerprintReply>(body).from)
                 Kind.CHAT_PULL -> handleChatPull(WireJson.decodeFromString<ChatPull>(body))
                 Kind.CHAT_BACKLOG -> handleChatBacklog(WireJson.decodeFromString<ChatBacklog>(body))
+                Kind.MEMBERS -> handleMembers(WireJson.decodeFromString<Members>(body))
+                Kind.KEYS -> handleKeys(WireJson.decodeFromString<Keys>(body))
                 Kind.BOOTSTRAP_ROSTER -> applyRoster(WireJson.decodeFromString<BootstrapRoster>(body))
                 else -> metrics.malformedDrops.incrementAndGet()
             }
@@ -1205,12 +1705,13 @@ class NodeEngine(
      * is invisible without the activity feed, which is when replication bugs hide.
      */
     private fun applyRemote(u: KVUpdate): Boolean {
-        val outcome = store.applyWithReason(u)
+        val outcome = merge(u)
         if (outcome.applied) {
             metrics.kvApplied.incrementAndGet()
+            noticeKey(u)
             val who = writerName(u.version.node)
             if (u.deleted) logActivity("$who deleted ${preview(u.key)} (v${u.version.counter})")
-            else logActivity("$who set ${preview(u.key)} = ${preview(Typed.render(u.type, u.value))} (v${u.version.counter})")
+            else logActivity("$who set ${preview(u.key)} = ${preview(describeValue(Typed.render(u.type, u.value)))} (v${u.version.counter})")
             return true
         }
         // "Stale" and "refused" are not the same event and must not share a
@@ -1220,7 +1721,7 @@ class NodeEngine(
         // not converge was the one claiming nothing was wrong.
         val refusal = outcome.refusal
         if (refusal != null) {
-            metrics.kvRefused.incrementAndGet()
+            if (refusal != Refusal.UNPROVEN && refusal != Refusal.BARRED) metrics.kvRefused.incrementAndGet()
             logActivity(
                 "refused ${u.action} for ${u.key} (v${u.version.counter} from " +
                     "${writerName(u.version.node)}): ${refusal.explain()}"
@@ -1232,11 +1733,18 @@ class NodeEngine(
         return false
     }
 
+    /** Reports a change somebody else made. */
+    private fun noticeKey(u: KVUpdate) {
+        if (u.version.node == nodeId) return // from before a restart
+        _notices.tryEmit(Notice.Key(u.key, u.deleted, writerName(u.version.node)))
+    }
+
     private fun handleKv(u: KVUpdate) {
         if (applyRemote(u)) publishEntries()
     }
 
     private fun handleChat(m: ChatMessage) {
+        if (!authentic(m)) return
         touchPeer(m.sender)
         if (m.nick.isNotEmpty()) setNick(m.sender, m.nick)
         if (!acceptChat(m)) return
@@ -1253,68 +1761,71 @@ class NodeEngine(
         appendChat(
             ChatEntry(ts = m.ts, sender = m.sender, nick = m.nick, text = m.text, kind = ChatKind.DIRECT, to = addr)
         )
+        _notices.tryEmit(Notice.Message(m.sender, m.nick.ifEmpty { nickOf(m.sender) }, m.text))
     }
 
     private fun handleStateRequest(req: StateRequest) {
         touchPeer(req.from)
+        if (!maySend(req.from, Kind.STATE_RESPONSE)) return
         metrics.stateSyncOut.incrementAndGet()
-        send(req.from, Kind.STATE_RESPONSE, stateResponse(DATAGRAM_SYNC_LIMIT))
+        if (req.session.isNotEmpty()) codec.learnSession(normalizeAddr(req.from), req.session)
+        send(req.from, Kind.STATE_RESPONSE, stateResponse(req.have, DATAGRAM_SYNC_LIMIT))
     }
 
-    private fun mergeState(resp: StateResponse) {
-        metrics.stateSyncIn.incrementAndGet()
+    /** What came of one answer to a state request, over all its parts. */
+    private class Tally(var parts: Int = 0, var entries: Int = 0, var unproven: Int = 0, var changed: Boolean = false)
+
+    /** Merges an answer as if a peer had sent it. */
+    internal fun applyState(resp: StateResponse) = mergeState(resp)
+
+    /** From when on chat would be asked for. */
+    internal fun wantedSince(): Long = talk.wanted().second
+
+    private fun mergeState(resp: StateResponse) = Tally().let { got ->
+        takeState(resp, got)
+        finishState(got)
+    }
+
+    private fun finishState(got: Tally) {
+        if (got.parts > 0) metrics.stateSyncIn.incrementAndGet()
+        if (got.unproven > 0) logActivity("state sync: refused ${got.unproven} entries that no member who may write there signed")
+        if (got.changed) logActivity("state sync merged ${got.entries} entries")
+    }
+
+    /** Merges one part of an answer, adding to the tally of the whole. */
+    private fun takeState(resp: StateResponse, got: Tally) {
         var changed = false
+        got.parts++
+        got.entries += resp.kv.size + resp.typed.size
         for (u in resp.kv + resp.typed) {
-            val outcome = store.applyWithReason(u)
+            val outcome = merge(u)
             when {
                 outcome.applied -> {
+                    if (!newcomer) noticeKey(u) // it happened while this node was away
                     metrics.kvApplied.incrementAndGet()
                     changed = true
                 }
+                outcome.refusal == Refusal.UNPROVEN || outcome.refusal == Refusal.BARRED -> got.unproven++
                 outcome.refusal != null -> metrics.kvRefused.incrementAndGet()
                 else -> metrics.kvRejectedStale.incrementAndGet()
             }
         }
-        if (resp.chat.isNotEmpty()) {
-            // A snapshot carries history this node may already hold. Appending it
-            // wholesale duplicated every line on the second sync, and a joiner that
-            // syncs from two peers saw the same conversation two or three times.
-            //
-            // Counted, not a set. Two identical lines are two things that were
-            // said: nothing in a chat entry distinguishes them, so a set keeps
-            // one — and because this one rebuilt the log from that set, saying
-            // "ok" twice in the same second deleted one of them on the next
-            // state sync, from the screen and from the persisted log.
-            val grew = synchronized(lock) {
-                val held = HashMap<ChatEntry, Int>(chatLog.size)
-                for (e in chatLog) held[e] = (held[e] ?: 0) + 1
-                val offered = HashMap<ChatEntry, Int>(resp.chat.size)
-                for (e in resp.chat) offered[e] = (offered[e] ?: 0) + 1
-
-                val merged = ArrayList(chatLog)
-                for (e in resp.chat) {
-                    val have = held[e] ?: 0
-                    if ((offered[e] ?: 0) <= have) continue // already hold as many as offered
-                    held[e] = have + 1
-                    merged.add(e)
-                }
-                if (merged.size == chatLog.size) return@synchronized false
-                val ordered = merged.sortedBy { it.ts }
-                chatLog.clear()
-                chatLog.addAll(ordered.takeLast(CHAT_RING))
-                true
-            }
+        val chat = if (members.managed) resp.chat.filter { provenLine(it) } else resp.chat
+        if (chat.isNotEmpty()) {
+            // A snapshot carries history this node may already hold.
+            val grew = talk.merge(chat)
             // A snapshot delivers history in bulk rather than line by line, so
             // the tracker has to be told what it holds — otherwise this node
             // keeps asking the author for lines it now has.
-            chatGaps.seed(resp.chat)
+            chatGaps.seed(chat)
+            checkChatSeq(chat)
             if (grew) {
                 persist()
                 publishChat()
             }
         }
         if (changed) {
-            logActivity("state sync merged ${resp.kv.size} entries")
+            got.changed = true
             publishEntries()
         }
     }
@@ -1341,8 +1852,12 @@ class NodeEngine(
     }
 
     private fun handleHello(h: Hello) {
+        peerLists[h.from] = h.members
         if(h.limits != null) peerLimits[h.from] = h.limits else peerLimits.remove(h.from)
-        if (CAP_TREE in h.caps) peerTrees.add(h.from) else peerTrees.remove(h.from)
+        peerCaps[h.from] = h.caps.toSet()
+        if (CAP_SEALED in h.caps) codec.understands(normalizeAddr(h.from))
+        if (CAP_SIGNED in h.caps) codec.understandsSigned(normalizeAddr(h.from))
+        if (members.managed) greetedWithKey(h)
         touchPeer(h.from)
         if (h.nick.isNotEmpty()) setNick(h.from, h.nick)
         if (h.id.isNotEmpty()) setNodeId(h.id, h.from)
@@ -1356,6 +1871,9 @@ class NodeEngine(
             setNick(h.from, h.nick)
             announceJoin(h.from, h.nick)
         }
+        offerMembers(h)
+        // Until it has this node's, what it sends is only as safe as the shared key.
+        if (codec.learnSession(normalizeAddr(h.from), h.session)) send(h.from, Kind.HELLO, helloMessage())
     }
 
     /** Keeps the sender's advertised peer list, which is what makes a cluster-wide graph possible. */
@@ -1373,11 +1891,721 @@ class NodeEngine(
     }
 
     private fun handleGoodbye(g: Goodbye) {
+        codec.learnSession(normalizeAddr(g.from), "") // its key is gone with it
         val known = synchronized(lock) { peers.containsKey(g.from) }
         if (!known) return
         val peerNick = g.nick.ifEmpty { nickOf(g.from) }
         removePeer(g.from)
         announceLeave(g.from, peerNick)
+    }
+
+    // ---- members ---------------------------------------------------------
+
+    /**
+     * Decides whether an opened frame is acted on. What a member passes on for
+     * others (repairs, state, chat history) is taken on that member's word; what
+     * they send as their own has to be their own. [claimed] is the address the
+     * body gives, null when that could not be read.
+     */
+    private fun admit(frame: Frame, claimed: String?): Boolean {
+        val kind = frame.kind
+        val member = frame.member
+        members.learn(member, frame.public)
+        if (kind == Kind.MEMBERS || kind in Kind.BOOTSTRAP_REGISTER..Kind.BOOTSTRAP_ROSTER) return true // proves itself, or is from a rendezvous
+        if (!members.managed) {
+            if (member.isNotEmpty() && kind != Kind.CHAT && !claimed.isNullOrEmpty()) members.at(claimed, member) // only to show who is where
+            return true
+        }
+        fun refuse(): Boolean {
+            metrics.memberDrops.incrementAndGet()
+            return false
+        }
+        fun impostor(why: String): Boolean {
+            metrics.memberImpostors.incrementAndGet()
+            logActivity("refused a ${Kind.name(kind)} from ${preview(claimed.orEmpty())}: member $member $why")
+            return refuse()
+        }
+        try {
+            val body by lazy(LazyThreadSafetyMode.NONE) { String(frame.body) }
+            if (member.isEmpty() || !members.belongs(member)) {
+                if (kind == Kind.HELLO) meet(frame, WireJson.decodeFromString<Hello>(body))
+                return refuse()
+            }
+            // Who sent it is known. What it says about that has to agree.
+            if (claimed == null) return refuse()
+            if (kind != Kind.CHAT && claimed.isNotEmpty() && !members.at(claimed, member)) {
+                return impostor("claims the address of another")
+            }
+            val id = when (kind) {
+                Kind.HELLO -> WireJson.decodeFromString<Hello>(body).id
+                Kind.PEER_GOSSIP -> WireJson.decodeFromString<PeerGossip>(body).id
+                Kind.KV -> WireJson.decodeFromString<KVUpdate>(body).version.node
+                else -> ""
+            }
+            if (!members.claim(id, member)) {
+                return impostor(if (kind == Kind.KV) "writes as another" else "claims the node id of another")
+            }
+        } catch (_: IllegalArgumentException) { // not the message its kind says
+            metrics.malformedDrops.incrementAndGet()
+            return false
+        }
+        return when (kind) {
+            Kind.KV, Kind.KV_BATCH, Kind.TYPED, Kind.STATE_RESPONSE -> members.mayWrite(member) || refuse()
+            else -> true
+        }
+    }
+
+    /**
+     * Whether a chat line is by the member whose node id it bears. It may have
+     * come through others.
+     */
+    private fun authentic(m: ChatMessage): Boolean {
+        if (!members.managed) return true
+        val author = Identity.chatAuthor(m)
+        if (author.isNotEmpty() && members.belongs(author) && m.node.isNotEmpty() && members.claim(m.node, author)) return true
+        metrics.memberDrops.incrementAndGet()
+        return false
+    }
+
+    /** Answers a greeting from somebody who does not belong, or not yet. */
+    private fun meet(frame: Frame, h: Hello) {
+        val member = frame.member
+        if (h.from.isEmpty()) return
+        if (member.isEmpty()) {
+            // It does not sign because it does not know that this node reads that.
+            if (CAP_SIGNED in h.caps) send(h.from, Kind.HELLO, helloMessage())
+            return
+        }
+        // A key that was changed to keep somebody out is no introduction.
+        if (members.role(member).isEmpty() && codec.replaced(frame.key)) return
+        if (members.role(member).isEmpty() && members.wait(Waiting(member, h.nick, h.id, h.from))) {
+            logActivity("${preview(h.nick)} (${h.from}) asks to join: member $member")
+            publishMembers()
+            if (members.isAdmin) _notices.tryEmit(Notice.Join(h.nick, member))
+        }
+        offerMembers(h)
+    }
+
+    private fun memberList() = members.passedOn().copy(from = addr)
+
+    /** Sends the list to a peer that has another. */
+    private fun offerMembers(h: Hello) {
+        members.offer(normalizeAddr(h.from), h)?.let { send(h.from, Kind.MEMBERS, it.copy(from = addr)) }
+    }
+
+    private fun handleMembers(m: Members) {
+        val before = members.selfRole
+        val hash = members.hash
+        try {
+            members.merge(m.records)
+        } catch (e: Exception) {
+            logActivity("the member list could not be saved: ${e.message}")
+        }
+        if (!members.managed) publishMembers()
+        val ruled = try {
+            members.mergeRules(m.rules)
+        } catch (e: Exception) {
+            logActivity("the write rules could not be saved: ${e.message}")
+            true
+        }
+        if (ruled) {
+            rulesChanged()
+            logActivity("the write rules changed")
+        }
+        val secret = try {
+            members.mergePrivate(m.privates)
+        } catch (e: Exception) {
+            logActivity("who can read private values could not be saved: ${e.message}")
+            true
+        }
+        if (secret) {
+            logActivity("who can read private values changed")
+            publishEntries() // some can be read now, or no longer
+        }
+        if (members.hash == hash) {
+            if (ruled || secret) shareRules()
+            return
+        }
+        membersChanged(before)
+        if (m.from.isNotEmpty()) send(m.from, Kind.HELLO, helloMessage()) // it may be nobody's peer yet
+    }
+
+    /** Has the store go by the write rules as they are now. */
+    private fun rulesChanged() =
+        store.setBar(if (members.ruled) { u -> !members.mayChange(u.key, Identity.namedSigner(u)) } else null)
+
+    private fun shareRules() {
+        broadcast(Kind.MEMBERS, memberList())
+        helloAllPeers()
+        publishMembers()
+    }
+
+    /** [adopted] values that others wrote were signed as this node's, so that they still count. */
+    data class Ruled(val rule: WriteRule, val adopted: Int) {
+        fun describe() = if (adopted == 0) "" else "$adopted value(s) that others wrote there were signed as this node's, so that they still count"
+    }
+
+    /**
+     * Decides who may change the keys under a prefix; see [MemberList.setRule].
+     * Values that others wrote there before would stop counting, so this node
+     * signs those it holds as its own. Sends, so callers must be off the main
+     * thread.
+     */
+    fun setRule(prefix: String, writers: List<String>, off: Boolean = false): Ruled {
+        val rule = members.setRule(prefix, writers, off)
+        logActivity(
+            if (off) "no write rule for ${preview(prefix)} any more"
+            else "only ${members.writersOf(rule)} may change ${RuleView.describePrefix(preview(prefix))}",
+        )
+        rulesChanged()
+        shareRules()
+        val keys = store.barred().filter { it.startsWith(prefix) }
+        return Ruled(rule, if (keys.isEmpty()) 0 else vouch(keys).signed)
+    }
+
+    /** Peers whose version does not know write rules, while there are any. They take and pass on what others refuse. */
+    internal fun unruled(): List<String> =
+        if (!members.ruled) emptyList() else peerAddrs().filter { peerCaps[it]?.contains(CAP_RULES) == false }.sorted()
+
+    private fun describeRules() {
+        val rules = members.overview().rules
+        if (rules.isEmpty()) system("no write rules: every writer may change every key")
+        for (r in rules) system("${RuleView.describePrefix(preview(r.prefix))}: ${r.who}")
+    }
+
+    private fun ruleFromChat(words: List<String>) {
+        val to = MemberList.parseWriters(words.drop(1))
+        if (to == null) {
+            system("usage: /rule <prefix> <member…|anyone|admins|off>; the prefix * is every key")
+            return
+        }
+        try {
+            val done = setRule(if (words[0] == "*") "" else words[0], to.first, to.second)
+            if (done.adopted > 0) system(done.describe())
+        } catch (e: Exception) {
+            system("nothing was changed: ${e.message}")
+            return
+        }
+        describeRules()
+    }
+
+    // ---- private values: Go's pkg/discovery/node/private.go ---------------
+
+    /** What choosing readers did to the values that were there. [typed] are counters and the like, which cannot be private. */
+    data class Readers(val rule: PrivateRule, val rewritten: Int, val typed: Int, val failed: Int, val failure: String) {
+        fun describe(): String = buildString {
+            append(if (rule.off) "\"${rule.prefix}\" is not private any more: $rewritten value(s) decrypted" else "\"${rule.prefix}\" is private: $rewritten value(s) encrypted")
+            if (typed > 0) append("; $typed counter(s), sets or maps there stay readable for everybody")
+            if (failed > 0) append("; $failed value(s) stay as they were, first $failure")
+        }
+    }
+
+    /**
+     * Decides who can read the values under a prefix; see [MemberList.setReaders]. It
+     * rewrites those that are there, so that the decision holds for them too. What
+     * somebody read or kept before, nobody can take back. Sends, so callers must be off
+     * the main thread.
+     */
+    fun setReaders(prefix: String, readers: List<String>, off: Boolean = false): Readers {
+        val rule = members.setReaders(prefix, readers, off)
+        logActivity(
+            if (off) "values under ${preview(prefix)} are not private any more"
+            else "only ${members.readersOf(rule)} can read values under ${preview(prefix)}",
+        )
+        return privateChanged(rule)
+    }
+
+    /** Tells the others of a rule made here and rewrites the values. */
+    private fun privateChanged(rule: PrivateRule): Readers {
+        shareRules() // first: a reader could not read the values without it
+        val done = ArrayList<String>()
+        var typed = 0
+        var failed = 0
+        var failure = ""
+        for ((key, type) in store.under(rule.prefix)) {
+            if (type.isNotEmpty()) {
+                if (members.isPrivate(key)) typed++
+                continue
+            }
+            val op = store.reseal(key) ?: continue
+            if (op.update != null) done += key
+            else if (failed++ == 0) failure = "${preview(key)}: ${op.refusal?.explain().orEmpty()}"
+        }
+        if (done.isNotEmpty()) {
+            metrics.kvLocalWrites.addAndGet(done.size.toLong())
+            for (peer in peerAddrs()) queueRepairs(peer, done)
+        }
+        publishEntries()
+        publishMembers()
+        return Readers(rule, done.size, typed, failed, failure)
+    }
+
+    /** Takes a removed member out of the readers. */
+    private fun dropReader(member: String) {
+        val dropped = members.readersWithout(member)
+        if (dropped.error.isNotEmpty()) logActivity("$member can still read some private values: ${dropped.error}")
+        for (prefix in dropped.prefixes) {
+            val rule = members.sortedPrivate().find { it.prefix == prefix } ?: continue
+            val r = privateChanged(rule)
+            if (r.failed > 0) logActivity("${r.failed} value(s) under ${preview(prefix)} could not be encrypted anew, first ${r.failure}")
+        }
+    }
+
+    /** Peers whose version encrypts nothing, while something is private. */
+    internal fun unprivate(): List<String> =
+        if (!members.secretive) emptyList() else peerAddrs().filter { peerCaps[it]?.contains(CAP_PRIVATE) == false }.sorted()
+
+    private fun privateFromChat(words: List<String>) {
+        if (words.isNotEmpty()) {
+            val to = PrivateValues.parseReaders(words.drop(1))
+            system(
+                if (to == null) "usage: /private <prefix> <member…|admins|off>"
+                else try {
+                    setReaders(words[0], to.first, to.second).describe()
+                } catch (e: Exception) {
+                    "nothing was changed: ${e.message}"
+                },
+            )
+            return
+        }
+        val rules = members.listPrivate()
+        if (rules.isEmpty()) system("nothing is private: every member can read every value")
+        for (r in rules) system("values under ${preview(r.prefix)}: only ${r.who} can read them")
+    }
+
+    /** Acts on a new list and passes it on. */
+    private fun membersChanged(before: String) {
+        for (peer in peerAddrs()) {
+            val member = members.memberAt(normalizeAddr(peer))
+            if (member.isEmpty() || members.role(member) != Role.REMOVED) continue
+            val peerNick = nickOf(peer)
+            send(peer, Kind.MEMBERS, Members(from = addr, records = members.only(member)))
+            removePeer(peer)
+            announceLeave(peer, peerNick)
+        }
+        broadcast(Kind.MEMBERS, memberList())
+        val role = members.selfRole
+        if (role != before) when (role) {
+            Role.REMOVED -> system("an administrator removed this node from the cluster")
+            Role.READER -> system("this node is a read-only member of the cluster")
+            Role.WRITER -> system("this node is a member of the cluster")
+        }
+        publishMembers()
+        helloAllPeers()
+        // It dials peers, and this may be the packet loop.
+        if (before.isEmpty() || before == Role.REMOVED) scope.launch(Dispatchers.IO) { requestStateFromPeers() }
+    }
+
+    // ---- invitations and the pre-shared key ------------------------------
+    //
+    // Go's pkg/discovery/node/joining.go.
+
+    /** Lets this node into the cluster of an invitation, before it is started. It asks over the network. */
+    fun useInvitation(v: Invitation) {
+        if (locked.isNotEmpty()) throw LockedException(locked)
+        check(membersError.isEmpty()) { membersError }
+        check(!isRunning) { "stop the node first" }
+        members.useInvitation(v, Join(nick = nick, node = nodeId))
+        useKeys()
+        codec.alwaysSign = members.managed
+        if (config.seeds.isEmpty()) config = config.copy(seeds = members.joined?.seeds.orEmpty())
+        // It is in the member list as what it is now, so that has to stay.
+        persistDirty.set(true)
+        flushPersistence()
+        prepareKeys()
+    }
+
+    /** Finds the cluster again without a rendezvous. */
+    private fun lookUpContacts() {
+        if (peerAddrs().isEmpty()) members.contacts.forEach(::addPeer)
+    }
+
+    /** Makes an invitation for one device. [addrs] are where it can reach this node, if not at the address it advertises. */
+    fun invite(role: String = Role.WRITER, seconds: Long = Invitations.DEFAULT_INVITE_SEC, addrs: List<String> = emptyList()): Invited {
+        val at = addrs.ifEmpty { listOf(addr) }
+        for (a in at) require(validPeerAddr(a) && hostOf(a) !in setOf("", "0.0.0.0", "::")) { "\"$a\" is not an address like 192.168.1.5:3137" }
+        check(synchronized(lock) { transport }?.streamsAvailable != false) { "this node cannot be asked, as it has no TCP port" }
+        val self = members.self.member
+        Invitation(config.cluster, self, at, ByteArray(Invitation.SECRET_LEN), 0).code() // before anything is kept
+        val (made, secret) = members.invite(role, seconds)
+        val code = Invitation(config.cluster, self, at, secret, made.expires).code()
+        logActivity("made invitation ${made.id} for a ${made.role}, good until ${moment(made.expires)}")
+        publishMembers()
+        return Invited(made.id, made.role, made.expires, code, at, Qr.rows(code))
+    }
+
+    fun cancelInvite(id: String) {
+        members.cancelInvite(id)
+        logActivity("cancelled invitation $id")
+        publishMembers()
+    }
+
+    /** Answers a frame that is sealed for an invitation; false when it is none. */
+    private fun serveInvitation(conn: Socket, raw: ByteArray): Boolean {
+        val before = members.selfRole
+        val done = try {
+            members.answerInvitation(raw, sharedSeeds(), gossipPeers() + addr) ?: return false
+        } catch (e: Exception) {
+            reject(e as? DecodeException ?: DecodeException(DecodeError.MALFORMED))
+            return true
+        }
+        writeFrame(conn.getOutputStream(), done.answer)
+        done.joined?.let {
+            logActivity("${preview(it.nick.ifEmpty { "a device" })} joined with an invitation: member ${it.member}, ${it.role}")
+            membersChanged(before)
+        }
+        return true
+    }
+
+    /** This node's seeds as another device can use them. */
+    private fun sharedSeeds(): List<String> = config.seeds.filter(::validPeerAddr).map { seed ->
+        val host = hostOf(seed)
+        val local = host.isEmpty() || host == "localhost" || host == "0.0.0.0" || host.startsWith("127.")
+        joinHostPort(if (local) hostOf(addr) else host, seed.substringAfterLast(':').toInt())
+    }
+
+    /** Has the codec go by the keys as they stand. */
+    private fun useKeys() {
+        val keys = members.keys
+        // Without proof of who sent it, a replaced key says nothing.
+        val older = if (members.managed) keys.older else emptyList()
+        if (keys.seq > 0 || older.isNotEmpty() || keys.current != config.psk) codec.setKeys(keys.current, older, config.acceptPsks)
+        keySeq = keys.seq
+    }
+
+    /** Names this node's key for the others, once it was changed. */
+    private fun keyState() = if (keySeq == 0L) null else KeyState(keySeq, codec.fingerprint)
+
+    /**
+     * Makes a new pre-shared key, which the members get by themselves. Only an
+     * administrator's node can. It takes a while and sends, so callers must be off
+     * the main thread.
+     */
+    fun changeKey(): KeyStatus {
+        members.changeKey()
+        logActivity("changed the pre-shared key; members get the new one by themselves")
+        keyChanged()
+        return keyStatus()
+    }
+
+    /** Goes by a key that was changed. Working it out takes a while, and until then the old one goes on. */
+    private fun keyChanged() = synchronized(keyLock) {
+        Codec.deriveKey(members.keys.current, config.cluster)
+        useKeys()
+        onKeys(members.keys)
+        helloAllPeers()
+        registerWithBootstrap()
+        publishMembers()
+    }
+
+    /** Compares keys with a member that greeted, and asks for a newer one. */
+    private fun greetedWithKey(h: Hello) {
+        // One that does not know them would not know what to do with a key.
+        compareKeys(h.from, members.memberAt(normalizeAddr(h.from)), h.key, if (CAP_KEYS in h.caps) h.session else "")
+        if ((h.key?.seq ?: 0) > keySeq) send(h.from, Kind.HELLO, helloMessage())
+    }
+
+    /**
+     * Looks at which key a peer says it has, and gives it the newer ones. [session]
+     * is the temporary key from the same greeting: a member that was only just heard
+     * at an address must not be answered with one from before.
+     */
+    private fun compareKeys(addr: String, member: String, theirs: KeyState?, session: String) {
+        val at = normalizeAddr(addr)
+        val t = theirs ?: KeyState()
+        val ours = keyState() ?: KeyState()
+        val had = codec.keyOf(at)
+        codec.saysKey(at, t.id)
+        if (keySeq > 0 && codec.keyOf(at) != had) publishMembers()
+        val role = members.role(member)
+        if (t == ours || t.seq > ours.seq || role.isEmpty() || role == Role.REMOVED) return
+        val keys = Keys(from = this.addr, records = synchronized(members) { members.ring.changes })
+        codec.message(Kind.KEYS, keys).toSession(at, session)?.let { sendPacket(addr, Kind.KEYS, it) }
+    }
+
+    private fun handleKeys(k: Keys) {
+        val changed = try {
+            members.mergeKeys(k.records)
+        } catch (e: Exception) {
+            logActivity("the new pre-shared key could not be saved: ${e.message}")
+            true
+        }
+        if (!changed) return
+        logActivity("an administrator changed the pre-shared key; this node has the new one")
+        scope.launch(Dispatchers.IO) { keyChanged() }
+    }
+
+    /** What a rendezvous that checks members says about itself. */
+    private fun handleRendezvous(source: String, frame: Frame, r: Rendezvous) {
+        if (!members.managed || frame.member.isEmpty()) return
+        val from = if (r.seed in config.seeds) r.seed else source
+        val at = normalizeAddr(from)
+        codec.heard(at, frame)
+        members.at(at, frame.member)
+        if (members.role(frame.member).isEmpty() && !codec.replaced(frame.key) &&
+            members.wait(Waiting(frame.member, "rendezvous", addr = from, rendezvous = true))
+        ) {
+            logActivity("the rendezvous $from asks to join: member ${frame.member}")
+            publishMembers()
+        }
+        members.offer(at, Hello(members = r.members, rules = members.ruleHash))
+            ?.let { send(from, Kind.MEMBERS, Members(from = addr, records = it.records)) }
+        compareKeys(from, frame.member, r.key, r.session)
+    }
+
+    /** How far a change of the key has come. */
+    fun keyStatus(): KeyStatus {
+        if (!codec.ready) return KeyStatus() // that takes a while, and this may be the main thread
+        val keys = members.keys
+        val id = codec.fingerprint
+        if (keys.seq == 0L) return KeyStatus(id)
+        val here = hashSetOf(members.self.member)
+        val behind = ArrayList<KeyBehind>()
+        for (peer in peerAddrs()) {
+            val at = normalizeAddr(peer)
+            here += members.memberAt(at)
+            val has = codec.keyOf(at)
+            if (has.isNotEmpty() && has != id) behind += KeyBehind(peer, nickOf(peer), old = peerCaps[peer]?.contains(CAP_KEYS) == false)
+        }
+        var unnamed = false // a rendezvous that has not said which member it is
+        for (seed in config.seeds) {
+            val at = normalizeAddr(seed)
+            val who = members.memberAt(at)
+            here += who
+            if (who.isEmpty()) unnamed = true
+            if (codec.keyOf(at) != id) behind += KeyBehind(seed, rendezvous = true)
+        }
+        val away = members.overview().members.filter {
+            it.role != Role.REMOVED && it.member !in here && !(unnamed && it.role == Role.RENDEZVOUS)
+        }.map { it.nick.ifEmpty { it.member } }
+        return KeyStatus(id, keys.seq, keys.at, behind.sortedBy { it.addr }, away)
+    }
+
+    /** Shuts a member out, and with [changeKey] changes the key it knows. */
+    fun removeMember(member: String, changeKey: Boolean = false): MemberRecord {
+        val r = setMember(member, Role.REMOVED)
+        if (changeKey) changeKey()
+        return r
+    }
+
+    /** The chat commands about invitations and the key. */
+    private fun joiningFromChat(cmd: String, rest: String) {
+        try {
+            when (cmd) {
+                "invite" -> {
+                    val i = invite(rest.lowercase().ifEmpty { Role.WRITER })
+                    // Not here: other members are given these lines with the chat history.
+                    logActivity("the code of invitation ${i.id}: ${i.code}")
+                    system("invitation ${i.id} lets in one ${i.role}, once, until ${moment(i.expires)}; its code is in the activity feed")
+                }
+                "invites" -> members.listInvites().let { list ->
+                    if (list.isEmpty()) system("no invitations")
+                    list.forEach { system("${it.id}  ${it.role}  ${preview(it.describe())}") }
+                }
+                "uninvite" -> {
+                    cancelInvite(rest)
+                    system("invitation $rest cannot be used any more")
+                }
+                "changekey" -> changeKey().describe().forEach(::system)
+                else -> keyStatus().describe().forEach(::system)
+            }
+        } catch (e: Exception) {
+            system("nothing was changed: ${e.message}")
+        }
+    }
+
+    /**
+     * Gives a member a role. Only an administrator's node can, and other nodes
+     * follow within seconds. Sends, so callers must be off the main thread.
+     */
+    fun setMember(member: String, role: String): MemberRecord {
+        val waiting = members.overview().waiting
+        val before = members.selfRole
+        val r = members.decide(member, role)
+        logActivity("${preview(r.nick.ifEmpty { "member" })} ${r.member} is now: ${r.role}")
+        membersChanged(before)
+        if (r.role == Role.REMOVED) dropReader(r.member) // now that it is nobody's peer any more
+        waiting.firstOrNull { it.member == r.member }?.let {
+            // It is nobody's peer yet, and hears of this now instead of at its next hello.
+            send(it.addr, Kind.MEMBERS, memberList())
+            send(it.addr, Kind.HELLO, helloMessage())
+        }
+        return r
+    }
+
+    /**
+     * Keeps what the cluster holds from addresses no member was heard at.
+     * Requests may go out: the answer says who gave it.
+     */
+    internal fun maySend(addr: String, kind: Byte): Boolean {
+        if (!members.managed) return true
+        return when (kind) {
+            Kind.HELLO, Kind.GOODBYE, Kind.MEMBERS, Kind.STATE_REQUEST, Kind.FINGERPRINT,
+            Kind.BOOTSTRAP_REGISTER, Kind.BOOTSTRAP_DISCOVER -> true
+            // Everybody would refuse a read-only node's.
+            Kind.KV, Kind.KV_BATCH, Kind.TYPED, Kind.STATE_RESPONSE -> members.writable && members.trusted(normalizeAddr(addr))
+            else -> members.trusted(normalizeAddr(addr))
+        }
+    }
+
+    // ---- signed values --------------------------------------------------
+    //
+    // With administrators, a value has to prove who it is from, whoever passes it
+    // on. Without them nothing is checked, but values are signed all the same, so
+    // that they can prove themselves once there are. Go's
+    // pkg/discovery/node/proof.go.
+
+    /** Applies an update that came from elsewhere, if it proves itself. */
+    internal fun merge(u: KVUpdate): KvStore.ApplyOutcome {
+        if (members.managed && store.wants(u)) {
+            val signer = provenSigner(u)
+            if (signer.isEmpty()) {
+                metrics.kvUnproven.incrementAndGet()
+                return KvStore.ApplyOutcome(false, Refusal.UNPROVEN)
+            }
+            if (!members.mayChange(u.key, signer)) {
+                metrics.kvBarred.incrementAndGet()
+                return KvStore.ApplyOutcome(false, Refusal.BARRED)
+            }
+        }
+        return store.applyWithReason(u)
+    }
+
+    /**
+     * The node id a value's signer has to own. The version of a counter or a set
+     * is that of its latest operation, which need not be the signer's.
+     */
+    private fun writtenAs(u: KVUpdate) = if (u.type.isEmpty()) u.version.node else ""
+
+    /** The member an update is shown to be from, if they may write the key, or "". */
+    internal fun proven(u: KVUpdate): String = provenSigner(u).let { if (members.mayChange(u.key, it)) it else "" }
+
+    private fun provenSigner(u: KVUpdate): String {
+        // It says that it has expired, and has not.
+        if (u.deleted && u.expiresAt > System.currentTimeMillis() / 1000 + EXPIRY_SLACK_SEC) return ""
+        if (u.type.isNotEmpty()) {
+            // What is stored is the canonical form.
+            val canonical = try { Typed.normalize(u.type, u.value) } catch (_: Typed.BadState) { return "" }
+            if (canonical != u.value) return ""
+        }
+        val member = Identity.valueSigner(config.cluster, u)
+        if (!members.wrote(writtenAs(u), member)) return ""
+        members.claim(writtenAs(u), member)
+        return member
+    }
+
+    /** [proven] without the arithmetic, for what this node holds: that was checked when it came, or is from before. */
+    private fun likelyProven(u: KVUpdate) = Identity.namedSigner(u).let { members.wrote(writtenAs(u), it) && members.mayChange(u.key, it) }
+
+    /** Leaves out what every other node would refuse. */
+    internal fun provable(updates: List<KVUpdate>) = if (members.managed) updates.filter(::likelyProven) else updates
+
+    /** The keys that [provable] leaves out, except because of a write rule. */
+    internal fun unproven(): List<String> =
+        if (members.managed) store.unlike { likelyProven(it) || !members.mayChange(it.key, Identity.namedSigner(it)) } else emptyList()
+
+    private fun membersOverview() = members.overview().copy(unproven = unproven().size, key = keyStatus())
+
+    /** Whether a line of somebody's history is by its author. */
+    private fun provenLine(e: ChatEntry) = e.node.isNotEmpty() &&
+        (e.kind == ChatKind.MESSAGE || e.kind == ChatKind.ACTION) && members.wrote(e.node, Identity.chatAuthor(e.message()))
+
+    /**
+     * Who a stored value is from. [member] is empty when nobody signed it, [barred]
+     * says that a write rule does not let them change the key, and [writers] who
+     * may, if a rule holds. [readers] can read its values, if they are private.
+     */
+    data class SignedBy(
+        val member: String, val nick: String, val proven: Boolean, val barred: Boolean = false, val writers: String = "",
+        val readers: String = "",
+    ) {
+        fun describe(): String = signedBy() + (if (writers.isEmpty()) "" else " Only $writers may change this key.") +
+            if (readers.isEmpty()) "" else " Only $readers can read its values."
+
+        private fun signedBy() = when {
+            member.isEmpty() -> "The current version is not signed."
+            barred -> "The current version is signed by ${nick.ifEmpty { "a member" }} (member $member), who may not " +
+                "change this key, so other nodes do not take it."
+            !proven -> "The current version is signed by $member, who is not a known member."
+            else -> "The current version is signed by ${nick.ifEmpty { "a member" }} (member $member)."
+        }
+    }
+
+    /** Who a stored key is from, or null when there is no such key. */
+    fun signature(key: String): SignedBy? {
+        val u = store.updatesFor(listOf(key)).firstOrNull() ?: return null
+        val member = Identity.valueSigner(config.cluster, u)
+        return SignedBy(
+            member, members.nickOf(member),
+            proven = member.isNotEmpty() && members.managed && proven(u).isNotEmpty(),
+            barred = member.isNotEmpty() && members.managed && !members.mayChange(key, member),
+            writers = members.ruleFor(key)?.let(members::writersOf).orEmpty(),
+            readers = members.privateFor(key)?.let(members::readersOf).orEmpty(),
+        )
+    }
+
+    data class Vouched(val signed: Int, val refused: Int) {
+        fun describe() = "signed $signed key(s) as this node's" +
+            if (refused > 0) "; $refused refused, by a write rule or because the version counter is exhausted" else ""
+    }
+
+    /**
+     * Signs what this node holds and no member is shown to have written, under
+     * new versions, so that other nodes take it. That says this node's owner
+     * believes the values, and nothing about where they came from.
+     */
+    fun vouch(keys: List<String>? = null): Vouched {
+        writeRefusal()?.let { error(it.explain()) }
+        fun mine(key: String) = !members.managed || members.mayChange(key, members.self.member)
+        val signed = mutableListOf<String>()
+        var refused = 0
+        for (key in (keys ?: store.unlike { !mine(it.key) }).distinct()) {
+            val u = store.updatesFor(listOf(key)).firstOrNull() ?: continue
+            val by = if (members.managed) proven(u) else Identity.valueSigner(config.cluster, u)
+            if (by.isNotEmpty()) continue
+            if (!mine(key)) {
+                refused++
+                continue
+            }
+            val op = store.vouch(key, u.version)
+            // One that somebody wrote meanwhile needs no vouching.
+            if (op.update != null) signed += key else if (op.refusal != Refusal.VERSION_MISMATCH) refused++
+        }
+        val result = Vouched(signed.size, refused)
+        if (signed.isNotEmpty()) {
+            metrics.kvLocalWrites.addAndGet(signed.size.toLong())
+            logActivity(result.describe())
+            for (peer in peerAddrs()) queueRepairs(peer, signed)
+            publishEntries()
+            publishMembers()
+        }
+        return result
+    }
+
+    /** Members that have no administrators set. They take part, and let in whoever has the pre-shared key. */
+    internal fun unchecking(): List<String> =
+        if (!members.managed) emptyList() else peerAddrs().filter { peerLists[it] == "" }.sorted()
+
+    private fun describeMembers() {
+        val o = members.overview()
+        system("this node is member ${o.self}")
+        if (!o.managed) system("no administrator is set, so everybody with the pre-shared key belongs")
+        for (m in o.members) system("${m.member}  ${m.role}  ${preview(m.nick)}")
+        for (w in o.waiting) system("${w.member}  waiting  ${preview(w.nick)} (${w.addr})")
+    }
+
+    private fun decideFromChat(cmd: String, member: String, given: String) {
+        val role = if (cmd == "remove") Role.REMOVED else given.ifEmpty { Role.WRITER }
+        if (member.isEmpty() || (cmd == "approve" && role == Role.REMOVED) || (cmd == "remove" && given !in setOf("", "key"))) {
+            system("usage: /approve <member> [reader], or /remove <member> [key] (key also changes the pre-shared key)")
+            return
+        }
+        try {
+            val r = if (role == Role.REMOVED) removeMember(member, given == "key") else setMember(member, role)
+            system("${preview(r.nick)} ${r.member} is now: ${r.role}")
+        } catch (e: Exception) {
+            system("nothing was changed: ${e.message}")
+        }
     }
 
     // ---- anti-entropy ---------------------------------------------------
@@ -1392,7 +2620,7 @@ class NodeEngine(
      */
     fun antiEntropyRound(target: String) {
         if (target.isEmpty()) return
-        if (target in peerTrees) {
+        if (peerCaps[target]?.contains(CAP_TREE) == true) {
             metrics.aeRounds.incrementAndGet()
             send(target, Kind.TREE, TreeDigest(from = addr, nodes = listOfNotNull(store.treeNode(""))))
             return
@@ -1433,11 +2661,12 @@ class NodeEngine(
     }
 
     /** Sends a peer what it lacks and asks for what this node does. */
-    private fun exchange(peer: String, push: List<KVUpdate>, pull: List<String>) {
+    private fun exchange(peer: String, found: List<KVUpdate>, pull: List<String>) {
+        val push = provable(found)
         if (push.isNotEmpty()) {
             metrics.aePushed.addAndGet(push.size.toLong())
             logActivity("anti-entropy: pushing ${push.size} entries to ${nickOf(peer).ifEmpty { peer }}")
-            sendUpdates(peer, push)
+            queueRepairs(peer, push.map { it.key })
         }
         if (pull.isNotEmpty()) {
             metrics.aePulled.addAndGet(pull.size.toLong())
@@ -1448,78 +2677,95 @@ class NodeEngine(
 
     private fun handlePull(req: PullRequest) {
         touchPeer(req.from)
-        val updates = store.updatesFor(req.keys)
-        if (updates.isNotEmpty()) sendUpdates(req.from, updates)
+        queueRepairs(req.from, req.keys)
     }
 
-    /** Ships updates as batches, split on a byte budget so a repair of large values still fits a datagram. */
-    private fun sendUpdates(target: String, updates: List<KVUpdate>) {
-        if (!repairSlots.tryAcquire()) { logActivity("Repair capacity busy; retry on next anti-entropy round"); return }
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) { try { sendRepair(target, updates) } finally { repairSlots.release() } }
-    }
-
-    /** Typed values travel under a kind of their own; see [Kind.TYPED]. */
-    private fun sendRepair(target: String, updates: List<KVUpdate>) {
-        val (plain, typed) = updates.partition { it.type.isEmpty() }
-        sendBatches(target, Kind.KV_BATCH, plain)
-        sendBatches(target, Kind.TYPED, typed)
-    }
-
-    private fun sendBatches(target: String, kind: Byte, updates: List<KVUpdate>) {
-        val remote = peerLimits[target]
-        var batch = mutableListOf<KVUpdate>()
-        var size = 0
-        fun flush() {
-            if (batch.isEmpty()) return
-            send(target, kind, KVBatch(batch))
-            batch = mutableListOf()
-            size = 0
-        }
-        for (u in updates) {
-            if (u.action == KVAction.SET && (remote?.maxValueBytes ?: 0) > 0 && u.value.toByteArray(Charsets.UTF_8).size > remote!!.maxValueBytes) continue
-            val entrySize = WireJson.encodeToString(u).toByteArray(Charsets.UTF_8).size + 1
-            if (batch.isNotEmpty() && (size + entrySize > BATCH_BYTES || batch.size >= BATCH_ENTRIES)) flush()
-            batch.add(u)
-            size += entrySize
-        }
-        flush()
+    private fun queueRepairs(peer: String, keys: List<String>) {
+        if (isRunning) repairs.add(peer, keys)
     }
 
     // ---- state sync & bootstrap ----------------------------------------
 
-    private fun stateResponse(limit: Int): StateResponse {
-        val updates = store.updates().let { if (limit > 0 && it.size > limit) it.take(limit) else it }
+    /** A snapshot for a joining peer, without what its summary shows it has. A limit of 0 means all of it. */
+    private fun stateResponse(have: String, limit: Int): StateResponse {
+        val updates = provable(store.updates(have)).let { if (limit > 0 && it.size > limit) it.take(limit) else it }
         // Direct messages are stripped: handing a joining node someone else's
         // private conversation because it asked for history would be a quiet leak.
-        val history = synchronized(lock) {
-            chatLog.filter { it.kind != ChatKind.DIRECT }.takeLast(STATE_SYNC_CHAT_LINES)
-        }
+        return stateOf(updates, talk.recent().filter { it.kind != ChatKind.DIRECT }.takeLast(STATE_SYNC_CHAT_LINES))
+    }
+
+    private fun stateOf(updates: List<KVUpdate>, chat: List<ChatEntry>, more: Boolean = false): StateResponse {
         val (plain, typed) = updates.partition { it.type.isEmpty() }
-        return StateResponse(kv = plain, chat = history, typed = typed)
+        return StateResponse(kv = plain, chat = chat, typed = typed, more = more)
+    }
+
+    /**
+     * Answers a state request on a stream. A joiner that reads parts gets parts;
+     * to any other the whole store has to go in one frame.
+     */
+    private fun serveState(req: StateRequest, reply: (StateResponse) -> Unit) {
+        if (!req.chunks) return reply(stateResponse(req.have, 0))
+        val keys = store.keysBeyond(req.have)
+        val chat = talk.shared(req.chatSince, req.chatLines.coerceIn(0, MAX_CHAT_HISTORY))
+        var at = 0
+        var said = 0
+        while (true) {
+            val (updates, next) = store.updatesFrom(keys, at, STATE_CHUNK_ENTRIES, STATE_CHUNK_BYTES)
+            at = next
+            val sent = provable(updates)
+            val lines = ArrayList<ChatEntry>()
+            if (at == keys.size) {
+                var size = 0
+                while (said < chat.size && lines.size < STATE_CHUNK_ENTRIES && size < STATE_CHUNK_BYTES) {
+                    size += chat[said].text.toByteArray().size + 300
+                    lines.add(chat[said++])
+                }
+            }
+            val more = at < keys.size || said < chat.size
+            if (!more || sent.isNotEmpty() || lines.isNotEmpty()) reply(stateOf(sent, lines, more)) // else none of these can be passed on
+            if (!more) return
+        }
     }
 
     private fun serveStream(conn: Socket) {
         val frame = try {
-            codec.decode(readFrame(conn.getInputStream()))
+            val raw = readFrame(conn.getInputStream())
+            if (serveInvitation(conn, raw)) return
+            codec.decode(raw)
+        } catch (e: DecodeException) {
+            reject(e)
+            return
         } catch (e: Exception) {
             metrics.streamErrors.incrementAndGet()
             return
         }
+        val sender = senderOf(frame.body)
+        if (frame.kind != Kind.CHAT) codec.heard(sender.orEmpty(), frame)
         metrics.received(frame.kind, frame.body.size)
+        if (!admit(frame, sender)) return
         if (frame.kind == Kind.STATE_REQUEST) {
             val req = WireJson.decodeFromString<StateRequest>(String(frame.body))
             touchPeer(req.from)
+            codec.answerTo(frame, req.session)
+            if (!maySend(req.from, Kind.STATE_RESPONSE)) return // a read-only node's copy is nobody's source
             metrics.stateSyncOut.incrementAndGet()
-            // A stream has no datagram ceiling: send the whole store.
-            val pkt = codec.encode(Kind.STATE_RESPONSE, stateResponse(0))
+            serveState(req) {
+                val pkt = codec.message(Kind.STATE_RESPONSE, it).reply(frame)
+                writeAll(conn, pkt)
+                metrics.sent(Kind.STATE_RESPONSE, pkt.size)
+            }
+        } else if (frame.kind == Kind.CONFIRM) {
+            val req = WireJson.decodeFromString<Confirm>(String(frame.body))
+            touchPeer(req.from)
+            val pkt = codec.message(Kind.CONFIRMED, confirmFor(req, frame.member)).reply(frame)
             writeFrame(conn.getOutputStream(), pkt)
-            metrics.sent(Kind.STATE_RESPONSE, pkt.size)
+            metrics.sent(Kind.CONFIRMED, pkt.size)
         } else if (frame.kind == Kind.FINGERPRINT) {
             val req = WireJson.decodeFromString<Fingerprint>(String(frame.body))
             touchPeer(req.from)
             // A stream has no datagram ceiling, so this is where a request
             // that named buckets gets the keys in them answered.
-            val pkt = codec.encode(Kind.FINGERPRINT_REPLY, fingerprintReply(req.buckets, req.digestVersion))
+            val pkt = codec.message(Kind.FINGERPRINT_REPLY, fingerprintReply(req.buckets, req.digestVersion)).reply(frame)
             writeFrame(conn.getOutputStream(), pkt)
             metrics.sent(Kind.FINGERPRINT_REPLY, pkt.size)
         } else {
@@ -1713,30 +2959,16 @@ class NodeEngine(
         return diffs.sortedBy { it.key }
     }
 
-    /**
-     * One framed round trip that hands the answer back, rather than dispatching
-     * it like [exchangeStream] does. A consistency check needs the reply, not a
-     * side effect.
-     */
+    /** Asks a peer for its summary. A consistency check needs the reply itself, not a side effect. */
     private fun requestFingerprint(peer: String, buckets: List<Int> = emptyList()): FingerprintReply? {
-        val tr = synchronized(lock) { transport } ?: return null
-        val conn = tr.dial(peer) ?: return null
+        val request = Fingerprint(from = addr, buckets = buckets, digestVersion = 2)
+        val frame = roundTrip(peer, codec.message(Kind.FINGERPRINT, request)) ?: return null
+        if (frame.kind != Kind.FINGERPRINT_REPLY) return null
         return try {
-            val pkt = codec.encode(Kind.FINGERPRINT, Fingerprint(from = addr, buckets = buckets, digestVersion = 2))
-            writeFrame(conn.getOutputStream(), pkt)
-            metrics.sent(Kind.FINGERPRINT, pkt.size)
-            val frame = codec.decode(readFrame(conn.getInputStream()))
-            metrics.received(frame.kind, frame.body.size)
-            if (frame.kind != Kind.FINGERPRINT_REPLY) null
-            else WireJson.decodeFromString<FingerprintReply>(String(frame.body))
+            WireJson.decodeFromString<FingerprintReply>(String(frame.body))
         } catch (e: Exception) {
             metrics.streamErrors.incrementAndGet()
             null
-        } finally {
-            try {
-                conn.close()
-            } catch (_: Exception) {
-            }
         }
     }
 
@@ -1777,53 +3009,137 @@ class NodeEngine(
     }
 
     /** One framed request/response round trip. Returns false when the stream path is unavailable. */
-    private inline fun <reified T> exchangeStream(peer: String, kind: Byte, value: T): Boolean {
-        val tr = synchronized(lock) { transport } ?: return false
-        val conn = tr.dial(peer) ?: return false
-        return try {
-            val pkt = codec.encode(kind, value)
-            writeFrame(conn.getOutputStream(), pkt)
-            metrics.sent(kind, pkt.size)
-            val frame = codec.decode(readFrame(conn.getInputStream()))
-            metrics.received(frame.kind, frame.body.size)
-            dispatch(frame.kind, String(frame.body))
-            true
-        } catch (e: Exception) {
-            metrics.streamErrors.incrementAndGet()
-            false
-        } finally {
-            try {
-                conn.close()
-            } catch (_: Exception) {
-            }
-        }
+    private inline fun <reified T : Any> exchangeStream(peer: String, kind: Byte, value: T): Boolean {
+        val frame = roundTrip(peer, codec.message(kind, value)) ?: return false
+        dispatch(frame.kind, String(frame.body))
+        return true
     }
 
-    fun requestStateFrom(peer: String) {
-        val req = StateRequest(from = addr)
-        if (!exchangeStream(peer, Kind.STATE_REQUEST, req)) send(peer, Kind.STATE_REQUEST, req)
+    /**
+     * Sends a request over a stream and returns the answer. A peer that may be
+     * from before encryption hangs up on an encrypted request, and is then asked
+     * again in the form it knows. [next] is given each frame of the answer, and
+     * says whether another follows; [problem] is told what went wrong.
+     */
+    internal fun roundTrip(
+        peer: String, request: Codec.Message, timeoutMs: Int = 0, next: (Frame) -> Boolean = { false }, problem: (String) -> Unit = {},
+    ): Frame? {
+        val from = normalizeAddr(peer)
+        var failed = false
+        for (pkt in framesFor(from, request)) {
+            val conn = synchronized(lock) { transport }?.dial(peer)
+            if (conn == null) {
+                problem("it could not be connected to")
+                return null
+            }
+            if (timeoutMs > 0) conn.soTimeout = timeoutMs
+            var answer: Frame? = null
+            try {
+                writeFrame(conn.getOutputStream(), pkt)
+                metrics.sent(request.kind, pkt.size)
+                do {
+                    val raw = readFrame(conn.getInputStream())
+                    failed = false
+                    val frame = codec.decode(raw)
+                    codec.heard(from, frame)
+                    metrics.received(frame.kind, frame.body.size)
+                    if (!admit(frame, "")) {
+                        problem("the answer is not from a member")
+                        return null
+                    }
+                    answer = frame
+                } while (next(frame))
+                return answer
+            } catch (e: DecodeException) {
+                reject(e)
+                problem(e.message ?: e.reason.name)
+                if (answer != null) return answer
+            } catch (e: Exception) {
+                failed = true
+                problem(e.message ?: e.javaClass.simpleName)
+                if (answer != null) {
+                    metrics.streamErrors.incrementAndGet()
+                    return answer
+                }
+            } finally {
+                runCatching { conn.close() }
+            }
+        }
+        if (failed) metrics.streamErrors.incrementAndGet()
+        return null
+    }
+
+    /** Pulls what a peer has over this node. [progress] is told of every part that arrives. */
+    fun requestStateFrom(peer: String, progress: () -> Unit = {}) {
+        val (lines, since) = talk.wanted()
+        val request = StateRequest(addr, store.treeSummary(), chunks = true, chatLines = lines, chatSince = since, session = codec.sessionKey())
+        val got = Tally()
+        var broken = ""
+        var more = false
+        val answer = roundTrip(peer, codec.message(Kind.STATE_REQUEST, request), next = { frame ->
+            more = false
+            broken = ""
+            if (frame.kind != Kind.STATE_RESPONSE) {
+                dispatch(frame.kind, String(frame.body))
+            } else {
+                val resp = WireJson.decodeFromString<StateResponse>(String(frame.body))
+                takeState(resp, got)
+                progress()
+                // An empty part that is not the last would let a peer keep this up.
+                more = resp.more && resp.kv.size + resp.typed.size + resp.chat.size > 0
+            }
+            more
+        }) { broken = it }
+        finishState(got)
+        if (got.parts > 0) {
+            // What a broken transfer brought is kept, and the next request, to
+            // this peer or another, says so.
+            if (broken.isEmpty() && !more) talk.full = true
+            else logActivity("state sync from ${nickOf(peer).ifEmpty { peer }} broke off after ${got.entries} entries: ${broken.ifEmpty { "stopped" }}")
+            return
+        }
+        if (answer != null) return
+        // Deeper than two levels would not fit a datagram.
+        send(peer, Kind.STATE_REQUEST, StateRequest(addr, store.treeSummary(2), session = codec.sessionKey()))
     }
 
     /**
      * Pulls the snapshots of a few random peers and merges them. One peer's
      * snapshot carries that peer's gaps; what several hold between them carries
-     * far fewer, and merging is safe in any order. The pulls run at once, so a
-     * peer that does not answer costs only its own timeout.
+     * far fewer, and merging is safe in any order.
+     *
+     * They are asked in turn, because each request says what the joiner holds by
+     * then: the first peer sends the store and the others only what it lacked.
+     * One from which nothing has come for [STATE_SYNC_STAGGER_MS] holds up the
+     * next no longer.
      */
     internal fun requestStateFromPeers() = kotlinx.coroutines.runBlocking {
-        for (peer in peerAddrs().shuffled().take(STATE_SYNC_PEERS)) launch(Dispatchers.IO) { requestStateFrom(peer) }
+        for (peer in peerAddrs().shuffled().take(STATE_SYNC_PEERS)) {
+            val heard = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            val pull = launch(Dispatchers.IO) { requestStateFrom(peer) { heard.set(System.nanoTime()) } }
+            while (pull.isActive) {
+                val left = STATE_SYNC_STAGGER_MS - (System.nanoTime() - heard.get()) / 1_000_000
+                if (left <= 0) break
+                withTimeoutOrNull(left) { pull.join() }
+            }
+        }
     }
 
-    private fun join() {
+    internal fun join() {
         registerWithBootstrap()
         discoverFromBootstrap()
+        lookUpContacts()
         helloAllPeers()
         requestStateFromPeers()
     }
 
     private fun registerWithBootstrap() {
-        val reg = BootstrapRegister(from = addr, nick = nick)
-        for (seed in config.seeds) if (seed.isNotEmpty()) send(seed, Kind.BOOTSTRAP_REGISTER, reg)
+        val reg = BootstrapRegister(from = addr, nick = nick).let {
+            if (members.managed) it.copy(members = members.hash, key = keyState()) else it
+        }
+        for (seed in config.seeds) if (seed.isNotEmpty()) {
+            send(seed, Kind.BOOTSTRAP_REGISTER, if (members.managed) reg.copy(seed = seed) else reg)
+        }
     }
 
     /**
@@ -1850,6 +3166,7 @@ class NodeEngine(
      */
     private fun applyRoster(roster: BootstrapRoster) {
         if (roster.seenAt.isNotEmpty()) seenAt = roster.seenAt
+        rosterRefused = roster.refused
         var learned = false
         for (p in roster.peers) {
             val isNew = addPeer(p.addr)
@@ -1894,9 +3211,14 @@ class NodeEngine(
         while (scope.isActive) {
             delay(config.heartbeatIntervalMs)
             registerWithBootstrap()
-            if (peerAddrs().isEmpty()) discoverFromBootstrap()
+            if (peerAddrs().isEmpty()) {
+                discoverFromBootstrap()
+                lookUpContacts()
+            }
             helloAllPeers()
+            members.flush()
             publishStatus()
+            publishMembers()
         }
     }
 
@@ -2021,7 +3343,7 @@ class NodeEngine(
                 nodeId = nodeId,
                 clock = clock,
                 entries = entries,
-                chat = chatLog.toList(),
+                chat = talk.recent(),
                 chatSeq = chatSeq,
             )
         }
@@ -2034,15 +3356,20 @@ class NodeEngine(
         publishChat()
         publishStatus()
         publishMetrics()
+        publishMembers()
+    }
+
+    private fun publishMembers() {
+        _membersFlow.value = membersOverview()
     }
 
     private fun publishEntries() {
-        _entries.value = store.entries()
+        synchronized(entriesLock) { _entries.value = store.entries() }
         publishStatus()
     }
 
     private fun publishPeers() {
-        _peerList.value = synchronized(lock) { peers.values.sortedBy { it.addr } }
+        synchronized(lock) { _peerList.value = peers.values.sortedBy { it.addr } }
         publishStatus()
         publishTopology()
     }
@@ -2059,7 +3386,7 @@ class NodeEngine(
     }
 
     private fun publishChat() {
-        _chat.value = synchronized(lock) { chatLog.toList() }
+        synchronized(lock) { _chat.value = talk.recent() }
     }
 
     private fun publishMetrics() {
@@ -2157,8 +3484,20 @@ class NodeEngine(
             nick = nick,
             nodeId = nodeId,
             cluster = config.cluster,
-            keyFingerprint = Codec.keyFingerprint(config.psk, config.cluster),
-            pskSet = config.psk.isNotEmpty(),
+            keyFingerprint = codec.fingerprint,
+            pskSet = members.keys.current.isNotEmpty(),
+            key = keyStatus(),
+            rosterRefused = rosterRefused,
+            allowUnencrypted = config.allowUnencrypted,
+            acceptedKeys = codec.acceptedKeys(),
+            links = codec.links(),
+            members = membersOverview(),
+            unchecking = unchecking(),
+            unproven = unproven(),
+            barred = store.barred(),
+            unruled = unruled(),
+            exposed = if (members.secretive) store.exposed() else emptyList(),
+            unprivate = unprivate(),
             configuredPort = config.port,
             boundPort = tr?.port ?: 0,
             streamListener = tr?.streamsAvailable ?: false,
@@ -2167,6 +3506,9 @@ class NodeEngine(
             advertiseMismatch = advertiseMismatch(),
             dataFile = dataFile?.path ?: "",
             loadError = persister?.loadError ?: "",
+            chatError = chatError,
+            locked = locked,
+            plainFiles = if (vault.seals && dataFile != null) Profiles.plainLeftovers(dataFile) else emptyList(),
             persistence = persister?.health ?: PersistenceHealth(enabled = false),
             running = tr != null,
             startedAtMs = startedAtMs,
@@ -2179,13 +3521,15 @@ class NodeEngine(
             seeds = config.seeds,
             peers = peerRows,
             strangers = strangers,
+            repairs = repairs.stats(),
+            repairRate = config.repairRate,
             chatGaps = chatGapStats(),
             idConflicts = idConflicts(),
             impostors = impostors(),
             store = store.stats().copy(digestCursor = sweepSummary()),
             metrics = snapshot,
             topology = _topology.value,
-            chatLines = synchronized(lock) { chatLog.size },
+            chatLines = talk.size,
             activityLines = synchronized(lock) { activityLog.size },
         )
     }

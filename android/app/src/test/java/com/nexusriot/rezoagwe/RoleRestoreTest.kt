@@ -53,6 +53,25 @@ class RoleRestoreTest {
         )
     }
 
+    /**
+     * Android 15 lets no dataSync service start at boot, and ends one after six
+     * hours a day. The type and its permission go together: without the
+     * permission the service crashes as it starts.
+     */
+    @Test
+    fun theServiceMayStartAtBootAndRunOn() {
+        val manifest = source("AndroidManifest.xml")
+        for (part in listOf(
+            "android:foregroundServiceType=\"specialUse\"", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+            "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE", "android.permission.RECEIVE_BOOT_COMPLETED",
+            "android:name=\".service.BootReceiver\"", "android.intent.action.BOOT_COMPLETED",
+        )) assertTrue(part, manifest.contains(part))
+        assertTrue(source("java/com/nexusriot/rezoagwe/service/BootReceiver.kt").contains("Runtime.startsAtBoot(context)"))
+    }
+
+    private fun source(path: String): String =
+        listOf(File("src/main/$path"), File("app/src/main/$path")).first { it.exists() }.readText()
+
     private fun mainActivity(): String {
         val file = generateSequence(File(".").absoluteFile) { it.parentFile }
             .map { File(it, "app/src/main/java/com/nexusriot/rezoagwe/MainActivity.kt") }

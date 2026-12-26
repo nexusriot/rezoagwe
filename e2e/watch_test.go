@@ -3,6 +3,7 @@ package e2e
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -23,9 +24,17 @@ type sseEvent struct {
 // openWatch starts a watch stream against a node and returns a reader over it.
 func openWatch(t *testing.T, n node, query string) (*bufio.Reader, func()) {
 	t.Helper()
+	return openWatchFrom(t, n, query, "")
+}
+
+func openWatchFrom(t *testing.T, n node, query, cursor string) (*bufio.Reader, func()) {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, n.url+"/kv?watch=1"+query, nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
+	}
+	if cursor != "" {
+		req.Header.Set("Last-Event-ID", cursor)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -232,5 +241,106 @@ func TestGossipTimingsAreExported(t *testing.T) {
 	// member, and it is only meaningful if it is quiet when things are fine.
 	if late := a.metric(t, `rezoagwe_gossip_lateness_seconds_max`); late > 5 {
 		t.Errorf("worst gossip lateness = %vs on a healthy cluster", late)
+	}
+}
+
+// The node at the other end is killed and started again. Nothing it holds may
+// go unheard, and the watcher has to be told that its picture was replaced.
+func TestAReconnectingWatchOutlivesTheNode(t *testing.T) {
+	heard := func(what string, match func(line string) bool) {
+		t.Helper()
+		eventually(t, "the watcher to hear "+what, settle, func() (bool, string) {
+			lines := watcher.chat(t)
+			for _, e := range lines {
+				if match(e.Text) {
+					return true, ""
+				}
+			}
+			return false, fmt.Sprintf("%d lines without it", len(lines))
+		})
+	}
+	stamp := fmt.Sprint(time.Now().UnixNano())
+	awaitCrash(t)
+	disk.put(t, "watched/key", "before "+stamp)
+	heard("a write", func(l string) bool { return strings.Contains(l, "before "+stamp) })
+
+	awaitCrash(t)
+	disk.put(t, "watched/key", "after "+stamp)
+	heard("a write to the new process", func(l string) bool { return strings.Contains(l, "after "+stamp) })
+	heard("that its baseline was replaced", func(l string) bool {
+		return strings.Contains(l, `"reset":true`) && strings.Contains(l, stamp)
+	})
+}
+
+// leftWatch is where a watch of node-restart stood just before it went down, and
+// what was written after that.
+type leftWatch struct{ cursor, value string }
+
+var beforeRestart leftWatch
+
+const restartWatched = "restart-watch/"
+
+// note takes both down again each time it is called, as nobody knows which time is
+// the last.
+func (l *leftWatch) note(n node, up int64) {
+	req, err := http.NewRequest(http.MethodGet, n.url+"/kv?watch=1&prefix="+restartWatched, nil)
+	if err != nil {
+		return
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	cursor, ok := strings.CutPrefix(strings.TrimSpace(line), "id: ")
+	if err != nil || !ok {
+		return
+	}
+	value := fmt.Sprint(up)
+	if post(http.MethodPut, n.url+"/kv/"+restartWatched+"k", value) == nil {
+		*l = leftWatch{cursor, value}
+	}
+}
+
+// Whoever watched a node that was stopped and started goes on where they were.
+func TestAWatchGoesOnAfterARestart(t *testing.T) {
+	ensureRestarted(t, restart, envSeconds("E2E_RESTART_SEC", 30)+settle)
+	if beforeRestart.cursor == "" {
+		t.Fatal("nothing was watched before the restart")
+	}
+	br, closeStream := openWatchFrom(t, restart, "&prefix="+restartWatched, beforeRestart.cursor)
+	defer closeStream()
+	ev := nextEvent(t, br, converge)
+	if ev.name != "kv" || !strings.Contains(ev.data, fmt.Sprintf(`"value":%q`, beforeRestart.value)) {
+		t.Errorf("first came %s %s, want the write from before the restart, %q", ev.name, ev.data, beforeRestart.value)
+	}
+	for ev.name == "kv" {
+		ev = nextEvent(t, br, converge)
+	}
+	if ev.name != "ready" {
+		t.Errorf("after what was missed came %q, want ready", ev.name)
+	}
+}
+
+// node-restart runs a command and calls node-solo for keys under hooked/.
+func TestHooksRunWhenAnotherNodeWrites(t *testing.T) {
+	ensureRestarted(t, restart, envSeconds("E2E_RESTART_SEC", 30)+settle)
+	a.put(t, "hooked/x", "written on a")
+	eventually(t, "the command to copy the value", converge, func() (bool, string) {
+		v, _, ok := a.get(t, "copy/hooked/x")
+		return ok && v == "written on a", fmt.Sprintf("it holds %q", v)
+	})
+	eventually(t, "node-solo to be called", converge, func() (bool, string) {
+		for _, line := range chatTexts(solo.chat(t)) {
+			if strings.Contains(line, `"hook":"tell"`) && strings.Contains(line, `"key":"hooked/x"`) && strings.Contains(line, "written on a") {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprint(chatTexts(solo.chat(t)))
+	})
+	_, _, body := restart.do(t, http.MethodGet, "/hooks", "", nil)
+	if !strings.Contains(body, `"name":"copy"`) || strings.Contains(body, `"error"`) {
+		t.Errorf("the hooks say %s", body)
 	}
 }

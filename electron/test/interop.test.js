@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 
 const { NodeEngine } = require('../src/core/node-engine');
+const { fromBytes } = require('../src/proto/value');
 
 /**
  * The only test that proves this client can actually join a rezoagwe cluster.
@@ -178,11 +179,16 @@ test('the Electron client joins a real Go cluster and replicates both ways', { s
     'this client accepted a value that cannot reach a peer intact');
   assert.equal(engine.store.get('corner/lone'), undefined, 'a refused value was stored anyway');
 
-  // And the Go node refuses the same thing through its gateway, with a status
-  // a client can act on rather than a silent success.
-  const goRefusal = await http('PUT', '/kv/corner/lone', Buffer.from('lone-\xed\xa0\x80-end', 'binary'));
-  assert.equal(goRefusal.status, 422, `the Go node answered ${goRefusal.status} for an unrepresentable value`);
-  assert.equal((await http('GET', '/kv/corner/lone')).status, 404, 'the Go node stored it anyway');
+  // Bytes that are not text do travel, as base64 beside a marker, and stay the
+  // same bytes on the way there and back.
+  const bytes = Buffer.from([0x00, 0xff, 0xed, 0xa0, 0x80, 0x31]);
+  assert.equal((await http('PUT', '/kv/corner/bytes', bytes)).status, 204);
+  await waitFor('the binary value to reach this client', async () => engine.store.get('corner/bytes') === fromBytes(bytes));
+  await engine.seedPlain({ key: 'corner/back', value: fromBytes(bytes), expiresAt: 0 }, 0);
+  await waitFor('a binary value to reach the Go node', async () => {
+    const res = await fetch(`http://${GO_HTTP}/kv/corner/back`);
+    return res.status === 200 && Buffer.from(await res.arrayBuffer()).equals(bytes);
+  });
 
   // Everything that *can* cross the wire still must, byte for byte: the
   // refusal is about bytes that cannot arrive as they left, not unusual ones.
@@ -256,6 +262,13 @@ test('the Electron client joins a real Go cluster and replicates both ways', { s
     return engine.store.get('visits') === '7' && (await http('GET', '/kv/visits')).text === '7'
       && engine.store.get('tags') === wanted && (await http('GET', '/kv/tags')).text === wanted;
   });
+
+  // 7c. A state request says what this client already holds, and the Go node
+  // sends only the rest: of two equal stores, nothing.
+  await waitFor('equal stores', async () => (await engine.checkConsistency()).converged);
+  const repeated = engine.metrics.kvRejectedStale;
+  await engine.requestStateFrom(GO_NODE);
+  assert.equal(engine.metrics.kvRejectedStale, repeated, 'the Go node sent entries this client holds');
 
   // 8. A value too large for a datagram, both ways, over real sockets.
   //
@@ -355,6 +368,205 @@ test('a client on another cluster cannot read this one', { skip: !ENABLED }, asy
   assert.equal(stranger.peerAddrs().length, 0, 'and the roster reply must not authenticate either');
 });
 
+test('Go and this client go by each other\u2019s administrators', { skip: !ENABLED }, async (t) => {
+  const goBin = fs.mkdtempSync(path.join(os.tmpdir(), 'rezoagwe-go-'));
+  const built = spawnSync('go', ['build', '-o', path.join(goBin, 'discovery'), './cmd/discovery'], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const processes = [];
+  const engines = [];
+  t.after(async () => {
+    for (const e of engines) await e.stop().catch(() => {});
+    for (const child of processes) child.kill('SIGTERM');
+    await sleep(300);
+    fs.rmSync(goBin, { recursive: true, force: true });
+  });
+  const golang = async (cluster, admin) => {
+    const addr = `127.0.0.1:${await freePort()}`;
+    const http = `127.0.0.1:${await freePort()}`;
+    processes.push(spawn(path.join(goBin, 'discovery'), ['-headless', `-node=${addr}`, '-bootstrap=', `-psk=${PSK}`,
+      `-cluster=${cluster}`, '-nick=golang', `-http=${http}`, '-data=-', `-admin=${admin}`], { stdio: 'ignore' }));
+    await waitFor('the Go gateway', () => ourGateway(http, cluster));
+    const call = async (method, urlPath, body) => {
+      const res = await fetch(`http://${http}${urlPath}`, { method, body });
+      return { status: res.status, text: await res.text() };
+    };
+    return { addr, http, call, members: async () => JSON.parse((await call('GET', '/members')).text) };
+  };
+  const js = async (cluster, admin) => {
+    const e = new NodeEngine({
+      advertiseHost: '127.0.0.1', port: await freePort(), nick: 'electron', psk: PSK, cluster, admins: [admin],
+      gossipIntervalMs: 500, heartbeatIntervalMs: 500,
+    }, null);
+    engines.push(e);
+    await e.start();
+    return e;
+  };
+
+  // The administrator is a Go node.
+  const go = await golang('go-admin', 'self');
+  const goId = (await go.members()).self;
+  await go.call('PUT', '/kv/secret', 's');
+  const engine = await js('go-admin', goId);
+  const me = engine.members.self.member;
+  engine.addPeer(go.addr);
+  await waitFor('the request to join', async () => (await go.members()).waiting.some((w) => w.member === me));
+  assert.equal(engine.store.get('secret'), undefined);
+  assert.equal((await go.call('POST', `/members/${me.slice(0, 8)}`, '{"role":"writer"}')).status, 200);
+  await waitFor('the store', () => engine.store.get('secret') === 's');
+  await engine.set('from-js', 'v');
+  await engine.sendChat('signed here');
+  await waitFor('the write', async () => (await go.call('GET', '/kv/from-js')).text === 'v');
+  await waitFor('the line', async () => (await go.call('GET', '/chat')).text.includes('signed here'));
+  await go.call('POST', '/chat', 'signed there');
+  await waitFor('the Go line', () => engine.chat().some((e) => e.text === 'signed there'));
+  // Each side judges what the other one signed.
+  const signedBy = async (key) => JSON.parse((await go.call('GET', `/signature/${key}`)).text);
+  assert.deepEqual([(await signedBy('from-js')).member, (await signedBy('from-js')).proven], [me, true]);
+  assert.deepEqual([engine.signature('secret').member, engine.signature('secret').proven], [goId, true]);
+  await engine.increment('n', 2);
+  await go.call('POST', '/counter/n?by=3');
+  await waitFor('the sum', async () => engine.store.get('n') === '5' && (await go.call('GET', '/kv/n')).text === '5');
+  await go.call('PUT', '/kv/gone', 'x');
+  await waitFor('a key to delete', () => engine.store.get('gone') === 'x');
+  await engine.delete('gone');
+  await waitFor('the delete', async () => (await go.call('GET', '/kv/gone')).status === 404);
+  assert.ok((await signedBy('n')).proven && engine.signature('n').proven && (await signedBy('gone')).proven);
+  assert.equal(engine.metrics.kvUnproven, 0);
+
+  // Write rules of a Go administrator, and temporary keys both ways.
+  const ruling = JSON.parse((await go.call('POST', '/rules', '{"prefix":"","writers":["*"]}')).text);
+  assert.equal(ruling.adopted, 0);
+  const held = JSON.parse((await go.call('POST', '/rules', '{"prefix":"from-","writers":[]}')).text);
+  assert.equal(held.adopted, 1, 'what this client wrote there is signed anew');
+  await waitFor('the rules', () => engine.members.inForce.size === 2 && engine.signature('from-js').member === goId);
+  await assert.rejects(engine.set('from-js', 'mine'), /only administrators may change/);
+  await go.call('PUT', '/kv/from-js', 'theirs');
+  await waitFor('the administrator\u2019s value', () => engine.store.get('from-js') === 'theirs');
+  await go.call('POST', '/rules', JSON.stringify({ prefix: 'from-', writers: [me] }));
+  await waitFor('the changed rule', () => engine.members.ruleFor('from-js')?.writers.length === 1);
+  await engine.set('from-js', 'mine');
+  await waitFor('the write a rule allows', async () => (await go.call('GET', '/kv/from-js')).text === 'mine');
+  assert.deepEqual(engine.codec.linkStates().map((l) => l.temporary), [true]);
+  const { snapshot: seen } = JSON.parse((await go.call('GET', '/diagnostics')).text);
+  assert.deepEqual([seen.links.map((l) => l.temporary), seen.barred ?? [], seen.unruled ?? []], [[true], [], []]);
+
+  // Values only some can read, with a Go administrator's rule, both ways.
+  const secrecy = (key) => { const e = engine.store.entry(key); return e && [e.value, e.private]; };
+  await go.call('PUT', '/kv/secret/a', 'from go');
+  await waitFor('the value', () => engine.store.get('secret/a') === 'from go');
+  assert.equal(JSON.parse((await go.call('POST', '/private', '{"prefix":"secret/","readers":[]}')).text).rewritten, 1);
+  await waitFor('the value to be locked', () => secrecy('secret/a')[1] === 'locked');
+  await engine.set('secret/b', 'from js');
+  await waitFor('a write by one who cannot read', async () => (await go.call('GET', '/kv/secret/b')).text === 'from js');
+  assert.deepEqual(secrecy('secret/b'), ['', 'locked']);
+  await go.call('POST', '/private', JSON.stringify({ prefix: 'secret/', readers: [me] }));
+  await waitFor('the values to open', () => engine.store.get('secret/a') === 'from go' && engine.store.get('secret/b') === 'from js');
+
+  await go.call('POST', `/members/${me}`, '{"role":"reader"}');
+  await waitFor('the demotion', () => engine.members.selfRole === 'reader');
+  await assert.rejects(engine.set('k', 'v'), /read-only/);
+  await go.call('PUT', '/kv/more', 'm');
+  await waitFor('reading on', () => engine.store.get('more') === 'm');
+  await go.call('POST', `/members/${me}`, '{"role":"removed"}');
+  await waitFor('the removal', () => engine.members.selfRole === 'removed');
+  await go.call('PUT', '/kv/after', 'x');
+  await sleep(1500);
+  assert.equal(engine.store.get('after'), undefined);
+
+  // The administrator is this client.
+  const admin = await js('js-admin', 'self');
+  const member = await golang('js-admin', admin.members.self.member);
+  assert.equal((await member.call('PUT', '/kv/k', 'v')).status, 403);
+  admin.addPeer(member.addr);
+  const memberId = (await member.members()).self;
+  await waitFor('the Go node to ask', () => admin.members.waiting.has(memberId));
+  await admin.setMember(memberId, 'writer');
+  await waitFor('the approval', async () => (await member.call('PUT', '/kv/k', 'v')).status < 300);
+  await waitFor('its write', () => admin.store.get('k') === 'v');
+  assert.equal((await admin.setRule('k', [])).adopted, 1);
+  await waitFor('the rule', async () => (await member.call('PUT', '/kv/k', 'w')).status === 403);
+  assert.equal((await member.call('PUT', '/kv/other', 'w')).status, 204);
+  await waitFor('the value signed anew', async () => JSON.parse((await member.call('GET', '/signature/k')).text).member === admin.members.self.member);
+
+  // This client's rule, kept by a Go node.
+  const shown = async (key) => { const r = await fetch(`http://${member.http}/kv/${key}`); return [await r.text(), r.headers.get('x-rezoagwe-private')]; };
+  await admin.set('secret/a', 'v');
+  await admin.setReaders('secret/', []);
+  await waitFor('the value to be locked', async () => (await shown('secret/a'))[1] === 'locked');
+  assert.equal((await member.call('PUT', '/kv/secret/b', 'from go')).status, 204);
+  await waitFor('a write by one who cannot read', () => admin.store.get('secret/b') === 'from go');
+  await admin.setReaders('secret/', [memberId]);
+  for (const [key, value] of [['secret/a', 'v'], ['secret/b', 'from go']]) {
+    await waitFor(`${key} to open`, async () => String(await shown(key)) === `${value},open`);
+  }
+  assert.equal(admin.metrics.memberImpostors, 0);
+});
+
+test('Go and this client confirm writes, share maps, long chats and stores sent in parts', { skip: !ENABLED }, async (t) => {
+  const goBin = fs.mkdtempSync(path.join(os.tmpdir(), 'rezoagwe-go-'));
+  const built = spawnSync('go', ['build', '-o', path.join(goBin, 'discovery'), './cmd/discovery'], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const addr = `127.0.0.1:${await freePort()}`;
+  const http = `127.0.0.1:${await freePort()}`;
+  const child = spawn(path.join(goBin, 'discovery'), ['-headless', `-node=${addr}`, '-bootstrap=', `-psk=${PSK}`, '-cluster=suite',
+    '-nick=golang', `-http=${http}`, `-data=${path.join(goBin, 'node.json')}`, '-durability=journal-sync'], { stdio: 'ignore' });
+  const engines = [];
+  t.after(async () => {
+    for (const e of engines) await e.stop().catch(() => {});
+    child.kill('SIGTERM');
+    await sleep(300);
+    fs.rmSync(goBin, { recursive: true, force: true });
+  });
+  await waitFor('the Go gateway', () => ourGateway(http, 'suite'));
+  const call = async (method, urlPath, body) => {
+    const res = await fetch(`http://${http}${urlPath}`, { method, body });
+    return { status: res.status, text: await res.text() };
+  };
+  const js = async (name) => {
+    const e = new NodeEngine({
+      advertiseHost: '127.0.0.1', port: await freePort(), nick: name, psk: PSK, cluster: 'suite', chatHistory: 5000,
+      durability: 'journal', gossipIntervalMs: 500, heartbeatIntervalMs: 500,
+    }, path.join(goBin, `${name}.json`));
+    engines.push(e);
+    await e.start();
+    e.addPeer(addr);
+    return e;
+  };
+
+  // More keys than one part holds, and more chat than the recent lines.
+  const a = await js('one');
+  await waitFor('each other', async () => a.peerCaps.has(addr) && (await call('GET', '/peers')).text.includes(a.addr));
+  for (let i = 0; i < 2500; i++) a.store.write(`bulk/${String(i).padStart(4, '0')}`, `v${i}`);
+  for (let i = 0; i < 600; i++) await a.sendChat(`line ${i}`);
+  await waitFor('the store on the Go side', async () => JSON.parse((await call('GET', '/health')).text).keys === 2500, 30_000);
+
+  // Confirmed, both ways.
+  await a.set('mine', 'v');
+  const mine = await a.confirmKey('mine', { copies: 1, synced: true });
+  assert.deepEqual([mine.ok, mine.peers[0].state], [true, 'synced']);
+  assert.equal((await call('PUT', '/kv/theirs', 'v')).status < 300, true);
+  const theirs = await call('POST', '/confirm/theirs?copies=1');
+  assert.deepEqual([theirs.status, JSON.parse(theirs.text).peers[0].state], [200, 'saved'], theirs.text);
+  const strict = await call('POST', '/confirm/theirs?copies=1&synced=true&timeout=1s');
+  assert.equal(strict.status, 503, 'this client does not sync, and must not say so');
+
+  // Two people change two fields at once.
+  await Promise.all([a.setField('map', '10', 'js'), call('POST', '/map/map?field=9', 'go')]);
+  await waitFor('one map', async () => a.store.get('map') === '{"10":"js","9":"go"}' && (await call('GET', '/kv/map')).text === '{"10":"js","9":"go"}');
+  await call('POST', '/map/map?field=10&op=remove');
+  await waitFor('the removal', () => a.store.get('map') === '{"9":"go"}');
+
+  // With its author gone, a newcomer gets all of it from the Go node.
+  await waitFor('the last line', async () => (await call('GET', '/chat?limit=1')).text.includes('line 599'), 60_000);
+  await a.stop();
+  const b = await js('two');
+  await waitFor('the store in parts', () => b.store.keys().length === 2503, 60_000);
+  await waitFor('the long chat', () => b.chatPage({ query: 'line ', limit: 1000 }).lines.length === 600, 60_000);
+  const { lines } = b.chatPage({ query: 'line ', limit: 1000 });
+  assert.deepEqual(lines.map((l) => l.text), Array.from({ length: 600 }, (_, i) => `line ${i}`));
+  assert.equal(b.metrics.malformedDrops + b.metrics.streamErrors, 0);
+});
+
 /**
  * A real Go node joining *this* client's rendezvous.
  *
@@ -419,4 +631,87 @@ test('a Go node learns from this client’s rendezvous where it is seen from', {
     'and `auto` has to resolve to that host with the port the node binds, not to the wildcard',
   );
   assert.doesNotMatch(report, /advertising 0\.0\.0\.0/, 'the wildcard is an address no peer can dial');
+});
+
+test('Go and this client join each other with a code, and hand each other a changed key', { skip: !ENABLED }, async (t) => {
+  const { parseInvitation } = require('../src/proto/invite');
+  const { BootstrapServer } = require('../src/core/bootstrap-server');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rezoagwe-go-'));
+  const built = spawnSync('go', ['build', '-o', dir, './cmd/discovery', './cmd/bootstrap'], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const processes = [];
+  const parts = [];
+  t.after(async () => {
+    for (const p of parts) await p.stop().catch(() => {});
+    for (const child of processes) child.kill('SIGTERM');
+    await sleep(300);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const run = (bin, args) => processes.push(spawn(path.join(dir, bin), ['-headless', ...args], { stdio: 'ignore' }));
+  const golang = async (cluster, name, args) => {
+    const addr = `127.0.0.1:${await freePort()}`;
+    const http = `127.0.0.1:${await freePort()}`;
+    run('discovery', [`-node=${addr}`, `-nick=${name}`, `-http=${http}`, `-data=${path.join(dir, `${name}.json`)}`, ...args]);
+    await waitFor('the Go gateway', () => ourGateway(http, cluster));
+    const call = async (method, urlPath, body) => {
+      const res = await fetch(`http://${http}${urlPath}`, { method, body });
+      assert.ok(res.ok, `${method} ${urlPath}: ${res.status}`);
+      const text = await res.text();
+      return text.startsWith('{') ? JSON.parse(text) : text;
+    };
+    return { addr, call };
+  };
+  const js = async (config) => {
+    const port = await freePort();
+    const e = new NodeEngine({ advertiseHost: '127.0.0.1', port, nick: 'electron', gossipIntervalMs: 500, heartbeatIntervalMs: 500, ...config },
+      path.join(dir, `js-${port}.json`));
+    parts.push(e);
+    return e;
+  };
+
+  // A Go administrator, a Go rendezvous that joins with a code, and this client.
+  const boot = `127.0.0.1:${await freePort()}`;
+  const go = await golang('a', 'go-admin', [`-psk=${PSK}`, '-cluster=a', '-admin=self', `-bootstrap=${boot}`]);
+  await go.call('PUT', '/kv/k', 'v');
+  run('bootstrap', [`-port=${boot.split(':')[1]}`, `-data=${path.join(dir, 'roster.json')}`,
+    `-join=${(await go.call('POST', '/invites', '{"role":"rendezvous"}')).code}`]);
+  await waitFor('the rendezvous to join', async () => (await go.call('GET', '/members')).members.some((m) => m.role === 'rendezvous'));
+  const guest = await js({ cluster: 'a' });
+  await guest.useInvitation(parseInvitation((await go.call('POST', '/invites', '{}')).code));
+  assert.deepEqual(guest.config.seeds, [boot]);
+  await guest.start();
+  await waitFor('the store', () => guest.store.get('k') === 'v');
+  let key = await go.call('POST', '/key', '{}');
+  await waitFor('the changed key', () => guest.codec.fingerprint === key.id);
+  await waitFor('everybody to have it', async () => {
+    const k = await go.call('GET', '/key');
+    return !k.behind.length && !k.away.length;
+  });
+  await guest.set('back', '1');
+  await waitFor('a write under it', async () => (await go.call('GET', '/kv/back')) === 1 || String(await go.call('GET', '/kv/back')) === '1');
+  await go.call('POST', `/members/${guest.members.self.member}`, '{"role":"removed","change_key":true}');
+  await waitFor('the removal', () => guest.members.selfRole === 'removed');
+  await sleep(1500);
+  assert.equal(guest.codec.fingerprint, key.id, 'a removed member was given the next key');
+
+  // An administrator here, with the rendezvous of this app, and a Go node.
+  const port = await freePort();
+  const admin = await js({ cluster: 'b', psk: PSK, admins: ['self'], seeds: [`127.0.0.1:${port}`] });
+  await admin.start();
+  const server = new BootstrapServer({ port, psk: PSK, cluster: 'b', membersOnly: true, admins: [admin.members.self.member] }, null);
+  parts.push(server);
+  await server.start();
+  await waitFor('the rendezvous to ask', () => admin.members.overview().waiting.length === 1);
+  await admin.setMember(server.members.self.member, 'rendezvous');
+  const member = await golang('b', 'go-guest', [`-join=${admin.invite().code}`]);
+  await waitFor('the Go member', () => admin.peers.has(member.addr));
+  key = await admin.changeKey();
+  await waitFor('the Go member to have the key', async () => (await member.call('GET', '/key')).id === key.id);
+  await waitFor('everybody to have it', () => {
+    const k = admin.keyStatus();
+    return !k.behind.length && !k.away.length;
+  });
+  await member.call('PUT', '/kv/from-go', 'x');
+  await waitFor('a write under it', () => admin.store.get('from-go') === 'x');
+  assert.deepEqual([server.members.keys.seq, server.nodes.size], [1, 2]);
 });

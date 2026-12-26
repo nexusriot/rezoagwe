@@ -8,15 +8,20 @@
 package diagnostics
 
 import (
+	"cmp"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/topology"
+	"github.com/nexusriot/rezoagwe/pkg/hooks"
+	"github.com/nexusriot/rezoagwe/pkg/members"
 	"github.com/nexusriot/rezoagwe/pkg/metrics"
+	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 )
 
 // Severity is how much attention a finding deserves.
@@ -71,6 +76,26 @@ type ChatGap struct {
 	Recovered   uint64 `json:"recovered"`
 }
 
+// Repair is what waits to be sent to one peer, and how sending has gone.
+type Repair struct {
+	Addr   string `json:"addr"`
+	Queued int    `json:"queued"`
+	// OldestSec is how long the entry next in line has been waiting.
+	OldestSec int64 `json:"oldest_sec"`
+	// Bytes is all that was sent, BytesPerSec the rate of the current run, or of
+	// the last one.
+	Bytes       uint64 `json:"bytes"`
+	BytesPerSec uint64 `json:"bytes_per_sec"`
+	// Deferred entries found the queue full, Failed ones could not be sent. A
+	// later round finds both again.
+	Deferred uint64 `json:"deferred"`
+	Failed   uint64 `json:"failed"`
+}
+
+// RepairWaitWarn is how long an entry may wait in a repair queue before that is
+// reported.
+const RepairWaitWarn = 60 * time.Second
+
 // IDConflictFlips is how often one node id must change hands before it is
 // reported. A node that genuinely moved address rebinds once and stays; two
 // nodes sharing an identity rebind on every heartbeat either one sends.
@@ -106,9 +131,20 @@ type Snapshot struct {
 	Cluster             string                  `json:"cluster"`
 	KeyFingerprint      string                  `json:"key_fingerprint"`
 	PSKSet              bool                    `json:"psk_set"`
-	Version             string                  `json:"version,omitempty"`
-	UptimeSec           int64                   `json:"uptime_sec"`
-	StreamListener      bool                    `json:"stream_listener"`
+	// Key is how far a change of the pre-shared key has come.
+	Key KeyChange `json:"key"`
+	// RosterRefused is why the rendezvous gave no list of nodes (pb.RosterUnsigned
+	// and so on).
+	RosterRefused string `json:"roster_refused,omitempty"`
+	// AllowUnencrypted is on while a cluster is being upgraded, and AcceptedKeys
+	// are the fingerprints of the keys accepted beside this node's own. Links
+	// say how each node was heard in the last half minute.
+	AllowUnencrypted bool      `json:"allow_unencrypted,omitempty"`
+	AcceptedKeys     []string  `json:"accepted_keys,omitempty"`
+	Links            []pb.Link `json:"links"`
+	Version          string    `json:"version,omitempty"`
+	UptimeSec        int64     `json:"uptime_sec"`
+	StreamListener   bool      `json:"stream_listener"`
 	// MDNS reports whether LAN discovery is running, which changes what "no
 	// peers" means and therefore what to do about it.
 	MDNS bool `json:"mdns,omitempty"`
@@ -121,12 +157,34 @@ type Snapshot struct {
 	// DataPath is the state file, and LoadError why it could not be read.
 	// A node that cannot read its state file starts empty and with a new
 	// identity, then overwrites the file that was the evidence.
-	DataPath  string     `json:"data_path,omitempty"`
-	LoadError string     `json:"load_error,omitempty"`
-	Seeds     []string   `json:"seeds"`
-	Peers     []Peer     `json:"peers"`
-	ChatGaps  []ChatGap  `json:"chat_gaps,omitempty"`
-	Strangers []Stranger `json:"strangers"`
+	DataPath  string `json:"data_path,omitempty"`
+	LoadError string `json:"load_error,omitempty"`
+	// ChatError is why some of the older chat could not be read.
+	ChatError string `json:"chat_error,omitempty"`
+	// PlainFiles are files from before this node encrypted what it stores.
+	PlainFiles []string `json:"plain_files,omitempty"`
+	// Members is who belongs to the cluster, and Unchecking the members that let
+	// in anybody with the pre-shared key.
+	Members    members.Overview `json:"members"`
+	Unchecking []string         `json:"unchecking,omitempty"`
+	// Unproven are keys whose entry here no member signed, with administrators.
+	Unproven []string `json:"unproven,omitempty"`
+	// Barred are keys whose entry here was written by somebody a write rule does not
+	// let change them, and Unruled the peers whose version knows no rules.
+	Barred  []string `json:"barred,omitempty"`
+	Unruled []string `json:"unruled,omitempty"`
+	// Exposed are the keys that should be private and are not, and Unprivate the
+	// peers whose version encrypts nothing.
+	Exposed   []string       `json:"exposed,omitempty"`
+	Unprivate []string       `json:"unprivate,omitempty"`
+	Hooks     []hooks.Status `json:"hooks,omitempty"`
+	Seeds     []string       `json:"seeds"`
+	Peers     []Peer         `json:"peers"`
+	ChatGaps  []ChatGap      `json:"chat_gaps,omitempty"`
+	Repairs   []Repair       `json:"repairs,omitempty"`
+	// RepairRate is the configured limit in bytes a second, 0 for none.
+	RepairRate int        `json:"repair_rate,omitempty"`
+	Strangers  []Stranger `json:"strangers"`
 	// IDConflicts are node ids seen claimed by more than one address, and
 	// Impostors peer addresses seen claiming this node's own id.
 	IDConflicts []IDConflict     `json:"id_conflicts,omitempty"`
@@ -161,6 +219,31 @@ func Checks(d Snapshot, now time.Time) []Check {
 			add(SeverityOK, "State saved", detail)
 		}
 	}
+	if d.Persistence.Damaged != "" {
+		add(SeverityWarn, "Part of the stored state was damaged",
+			fmt.Sprintf("Records that could not be read were left out when this node started, so some "+
+				"keys may be missing or older than they were. Peers send back what they hold. The storage "+
+				"as it was is in %s; `rezoagwectl inspect` shows what was damaged.", d.Persistence.Damaged))
+	}
+	if len(d.PlainFiles) > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d older file(s) are not encrypted", len(d.PlainFiles)),
+			fmt.Sprintf("They are from before -storage-key-file was set, or were set aside, and this node does "+
+				"not use them any more: %s. Delete them once you are sure that nothing in them is needed.",
+				strings.Join(d.PlainFiles, ", ")))
+	}
+	for _, r := range d.Repairs {
+		if r.OldestSec < int64(RepairWaitWarn/time.Second) {
+			continue
+		}
+		why := "The connection to it is slow or stalled. Other peers are not held up."
+		if d.RepairRate > 0 {
+			why = fmt.Sprintf("Repairs to all peers together are limited to %d bytes a second (-repair-rate). "+
+				"If other peers are repaired quickly, the connection to this one is slow.", d.RepairRate)
+		}
+		add(SeverityWarn, fmt.Sprintf("Repairs to %s are backing up", r.Addr),
+			fmt.Sprintf("%d entries it lacks are waiting, one of them for %ds, and %d bytes a second get through. %s",
+				r.Queued, r.OldestSec, r.BytesPerSec, why))
+	}
 	m := d.Metrics
 
 	// Reported before anything else that could be a *consequence* of it: a node
@@ -172,6 +255,10 @@ func Checks(d Snapshot, now time.Time) []Check {
 				"are outranked until anti-entropy refills it from a peer, and every chat line it has "+
 				"said before now reads as coming from a different author. Without -logfile the only "+
 				"other trace of this was a discarded log line.", d.DataPath, d.LoadError))
+	}
+
+	if d.ChatError != "" {
+		add(SeverityWarn, "Some older chat could not be read", d.ChatError+". Everything else was loaded.")
 	}
 
 	if m.AuthFailures > 0 {
@@ -372,7 +459,8 @@ func Checks(d Snapshot, now time.Time) []Check {
 		} else {
 			add(SeverityWarn, fmt.Sprintf("No peers learned from %d seed(s)", len(d.Seeds)),
 				fmt.Sprintf("The seeds %s answered nothing. Check the bootstrap is running, that this "+
-					"machine is on the same network, and that the cluster name and key match.",
+					"machine is on the same network, that the cluster name and key match, and that it is "+
+					"not a version from before encryption.",
 					strings.Join(d.Seeds, ", ")))
 		}
 	}
@@ -503,11 +591,10 @@ func Checks(d Snapshot, now time.Time) []Check {
 				"from, or leave GC off and let tombstones accumulate.", d.TombstoneTTL))
 	}
 
-	if !d.PSKSet {
-		add(SeverityInfo, "No pre-shared key",
-			"The framing key comes from the cluster name alone. That keeps two clusters on one "+
-				"network apart but provides no secrecy: anyone on the network can read and write.")
-	}
+	encryptionChecks(d, add)
+	memberChecks(d, add)
+	hookChecks(d, add)
+	joiningChecks(d, now, add)
 
 	// A healthy node should say so plainly, but only when nothing above
 	// contradicts it.
@@ -527,6 +614,216 @@ func Checks(d Snapshot, now time.Time) []Check {
 		}}, out...)
 	}
 	return out
+}
+
+// KeyChange is a change of the pre-shared key, all addresses but Away, which are names.
+type KeyChange struct {
+	Seq        uint64   `json:"seq"`
+	At         int64    `json:"at,omitempty"`
+	Behind     []string `json:"behind,omitempty"`
+	Old        []string `json:"old,omitempty"`
+	Rendezvous []string `json:"rendezvous,omitempty"`
+	Away       []string `json:"away,omitempty"`
+}
+
+func joiningChecks(d Snapshot, now time.Time, add func(Severity, string, string)) {
+	switch d.RosterRefused {
+	case pb.RosterUnsigned:
+		add(SeverityError, "The rendezvous only serves members",
+			"It goes by administrators and this node by none, so it is given no list of nodes. Join with an invitation (-join), "+
+				"or start this node with the same -admin.")
+	case pb.RosterRemoved:
+		add(SeverityError, "The rendezvous does not serve this node", "An administrator removed it from the cluster.")
+	}
+	if d.Key.Seq == 0 {
+		return
+	}
+	if len(d.Key.Old) > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d member(s) cannot take the new pre-shared key", len(d.Key.Old)),
+			fmt.Sprintf("%s: an older version. They are still talked to with the old key, and what goes to them outside "+
+				"temporary keys can be read by whoever has that. Upgrade them.", join(d.Key.Old, 5)))
+	}
+	// The others take a few seconds, which is nothing to report.
+	if len(d.Key.Behind) > 0 && now.Unix()-d.Key.At > 60 {
+		add(SeverityWarn, fmt.Sprintf("%d member(s) do not have the new pre-shared key", len(d.Key.Behind)),
+			fmt.Sprintf("%s. They were offered it and still use the old one. If they go by another administrator (-admin) they do "+
+				"not take it.", join(d.Key.Behind, 5)))
+	}
+	if len(d.Key.Rendezvous) > 0 && now.Unix()-d.Key.At > 60 {
+		add(SeverityWarn, "A rendezvous does not have the new pre-shared key",
+			fmt.Sprintf("%s. Whoever has the old key can still ask it for the addresses of the nodes. Start it with -admin and "+
+				"approve it, or set it up with an invitation: rezoagwectl invite -rendezvous.", join(d.Key.Rendezvous, 5)))
+	}
+	if len(d.Key.Away) > 0 {
+		add(SeverityInfo, fmt.Sprintf("%d member(s) get the new pre-shared key when they return", len(d.Key.Away)),
+			join(d.Key.Away, 5)+". They prove who they are with their own key. Whoever is not coming back is better removed.")
+	}
+}
+
+func memberChecks(d Snapshot, add func(Severity, string, string)) {
+	m := d.Members
+	if m.LoadError != "" {
+		add(SeverityWarn, "This node's member key could not be read",
+			fmt.Sprintf("%s. It made a new one, so in a cluster with administrators it has to be approved again.", m.LoadError))
+	}
+	if m.SaveError != "" {
+		add(SeverityWarn, "This node's member key and list are not saved",
+			fmt.Sprintf("%s. It is tried again. After a restart before that works, this node could have a new key and have to be approved again.", m.SaveError))
+	}
+	if !m.Managed {
+		if m.Invited != "" {
+			add(SeverityError, "This cluster has administrators, and this node does not know them",
+				fmt.Sprintf("Other nodes only talk to members that an administrator approved. If %s is one you trust, "+
+					"start this node with -admin %s, and have it approve %s.", m.Invited, m.Invited, m.Self))
+		}
+		return
+	}
+	switch m.Role {
+	case "":
+		add(SeverityError, "This node is waiting to be approved",
+			fmt.Sprintf("Nothing is sent to it or taken from it until then. On an administrator's node: "+
+				"rezoagwectl approve %s", m.Self))
+	case pb.RoleRemoved:
+		add(SeverityError, "An administrator removed this node",
+			"The others no longer talk to it. What it had stored is still here, and it cannot write.")
+	case pb.RoleRendezvous:
+		add(SeverityError, "This node was approved as a rendezvous",
+			"So nothing is sent to it. On an administrator's node, approve it again.")
+	case pb.RoleReader:
+		add(SeverityInfo, "This node is read-only",
+			"An administrator approved it for reading and chat. Writes made here are refused.")
+	}
+	if len(m.Waiting) > 0 {
+		var who []string
+		for _, w := range m.Waiting {
+			who = append(who, fmt.Sprintf("%s (%s, member %s)", w.Nick, w.Addr, w.Member))
+		}
+		how := "Decide on an administrator's node."
+		if m.Admin {
+			how = "Compare the member id with what that node shows, then `rezoagwectl approve` it, or ignore it."
+		}
+		add(SeverityWarn, fmt.Sprintf("%d node(s) ask to join", len(who)), join(who, 5)+". "+how)
+	}
+	if len(d.Unchecking) > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d member(s) check nobody", len(d.Unchecking)),
+			fmt.Sprintf("%s: started without -admin, so they take writes from anybody with the pre-shared key and "+
+				"pass them on as members. Set the same -admin on every node.", join(d.Unchecking, 5)))
+	}
+	if n := len(d.Unproven); n > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d key(s) are not signed by a member", n),
+			fmt.Sprintf("%s. They were stored before members were checked, or by somebody who is no member now. They "+
+				"stay readable here and are not passed on. If the values are right, `rezoagwectl vouch` signs them "+
+				"as this node's.", join(d.Unproven, 5)))
+	}
+	if n := len(d.Barred); n > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d value(s) here are not by anybody who may write them", n),
+			fmt.Sprintf("%s. They were stored before a write rule for them came. No other node takes them, and they are "+
+				"replaced when one has another value. If they are right, an administrator or a member the rule names "+
+				"can write them again.", join(d.Barred, 5)))
+	}
+	if len(d.Unruled) > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d member(s) do not know write rules", len(d.Unruled)),
+			fmt.Sprintf("%s: an older version, which takes any member's writes. Other nodes still refuse what the rules "+
+				"do not allow, but these can hold different values until they are upgraded.", join(d.Unruled, 5)))
+	}
+	if n := len(d.Exposed); n > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d value(s) should be private and are not", n),
+			fmt.Sprintf("%s. A node wrote them that did not know the prefix is private. Every member can read them. "+
+				"Writing them again, or choosing the readers again on an administrator's node, encrypts them.", join(d.Exposed, 5)))
+	}
+	if len(d.Unprivate) > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d member(s) do not encrypt private values", len(d.Unprivate)),
+			fmt.Sprintf("%s: an older version. What they write under a private prefix can be read by every member. "+
+				"Upgrade them.", join(d.Unprivate, 5)))
+	}
+	for _, p := range d.Members.Private {
+		if d.Members.Admin && p.Readable && len(p.Without) > 0 {
+			add(SeverityWarn, fmt.Sprintf("%d administrator(s) cannot read the values under %q", len(p.Without), p.Prefix),
+				fmt.Sprintf("%s: this node had not heard them when the readers were chosen. Choose them again "+
+					"once they are connected.", join(p.Without, 5)))
+		}
+	}
+	if n := d.Metrics.KVBarred; n > 0 {
+		add(SeverityInfo, fmt.Sprintf("%d update(s) refused by a write rule", n),
+			"Their signer may not change those keys. A few are normal right after a rule is made; if it goes on, the activity feed names the keys.")
+	}
+	if n := d.Metrics.KVUnproven; n > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d update(s) refused because no member signed them", n),
+			"Somebody passed them on: a node without -admin, or one that made them up. Diagnostics there name the "+
+				"keys, if it holds them itself.")
+	}
+	if n := d.Metrics.MemberImpostors; n > 0 {
+		add(SeverityWarn, fmt.Sprintf("%d packet(s) claimed to be from another member", n),
+			"They were refused; the activity feed names who signed them. A node that got a new key while keeping its "+
+				"address causes a few of these for half a minute.")
+	}
+}
+
+func hookChecks(d Snapshot, add func(Severity, string, string)) {
+	for _, h := range d.Hooks {
+		switch {
+		case h.Failed+h.Dropped > 0:
+			why := h.Error
+			if why == "" {
+				why = "It works again now."
+			}
+			add(SeverityWarn, fmt.Sprintf("Hook %q missed %d change(s)", h.Name, h.Failed+h.Dropped),
+				why+" Those changes are not tried again.")
+		case h.Error != "":
+			add(SeverityWarn, fmt.Sprintf("Hook %q is failing", h.Name), h.Error+". It is tried again.")
+		}
+	}
+}
+
+func encryptionChecks(d Snapshot, add func(Severity, string, string)) {
+	var plain, otherKey, lasting []string
+	for _, l := range d.Links {
+		if l.Encrypted && !l.Temporary && slices.ContainsFunc(d.Peers, func(p Peer) bool { return p.Addr == l.Addr }) {
+			lasting = append(lasting, l.Addr)
+		}
+		if !l.Encrypted {
+			plain = append(plain, l.Addr)
+		} else if slices.Contains(d.AcceptedKeys, l.Key) {
+			otherKey = append(otherKey, l.Addr)
+		}
+	}
+	switch {
+	case d.AllowUnencrypted && len(plain) > 0:
+		add(SeverityWarn, fmt.Sprintf("%d node(s) do not encrypt yet", len(plain)),
+			fmt.Sprintf("%s: a version from before encryption. What is sent to and from them can be read "+
+				"on the network. Upgrade them, then turn off -allow-unencrypted everywhere.", join(plain, 5)))
+	case d.AllowUnencrypted:
+		add(SeverityWarn, "Unencrypted packets are still allowed",
+			"Every node heard in the last half minute encrypts. If no other node is waiting to be "+
+				"upgraded, turn off -allow-unencrypted: until then packets to a node not heard from yet "+
+				"can be read on the network, and binary values are refused.")
+	case len(plain) > 0:
+		add(SeverityWarn, fmt.Sprintf("%d node(s) refused because they do not encrypt", len(plain)),
+			fmt.Sprintf("%s: a version from before encryption, or one still running with -allow-unencrypted "+
+				"that has not heard this node. Upgrade them, or start this node with -allow-unencrypted "+
+				"until they are.", join(plain, 5)))
+	}
+	if len(lasting) > 0 {
+		add(SeverityInfo, fmt.Sprintf("%d node(s) use no temporary keys", len(lasting)),
+			fmt.Sprintf("%s: an older version. What is sent to them can be read by anybody who records it now and learns "+
+				"the pre-shared key one day.", join(lasting, 5)))
+	}
+	switch {
+	case len(otherKey) > 0:
+		add(SeverityInfo, fmt.Sprintf("%d node(s) use another accepted key", len(otherKey)),
+			fmt.Sprintf("%s. This node sends with key %s. While the cluster moves to a new key, keep "+
+				"accepting the old one until this is gone.", join(otherKey, 5), d.KeyFingerprint))
+	case len(d.AcceptedKeys) > 0:
+		add(SeverityInfo, "No node uses the other accepted key",
+			fmt.Sprintf("Key %s is accepted beside this node's own, %s, and nobody heard in the last half "+
+				"minute used it. If the move to a new key is finished, remove -psk-accept.",
+				strings.Join(d.AcceptedKeys, ", "), d.KeyFingerprint))
+	}
+	if !d.PSKSet {
+		add(SeverityInfo, "No pre-shared key",
+			"The key comes from the cluster name alone. That keeps two clusters on one network apart "+
+				"but provides no secrecy: anyone who knows the name can read and write.")
+	}
 }
 
 // Report renders the snapshot and its findings as text, for pasting into a bug
@@ -550,6 +847,32 @@ func Report(d Snapshot, now time.Time) string {
 		psk = "psk set"
 	}
 	fmt.Fprintf(&b, "cluster         %s (key %s, %s)\n", d.Cluster, d.KeyFingerprint, psk)
+	encryption := "required"
+	if d.AllowUnencrypted {
+		encryption = "not required (-allow-unencrypted)"
+	}
+	if len(d.AcceptedKeys) > 0 {
+		encryption += ", also accepting key " + strings.Join(d.AcceptedKeys, ", ")
+	}
+	fmt.Fprintf(&b, "encryption      %s\n", encryption)
+	if d.Key.Seq > 0 {
+		missing := len(d.Key.Behind) + len(d.Key.Old) + len(d.Key.Rendezvous)
+		fmt.Fprintf(&b, "key changes     %d, last %s; %d here without it, %d away\n", d.Key.Seq,
+			time.Unix(d.Key.At, 0).Format("2006-01-02 15:04"), missing, len(d.Key.Away))
+	}
+	membership := "not checked (-admin)"
+	if d.Members.Managed {
+		membership = fmt.Sprintf("%d member(s), %d waiting; this node: %s", len(d.Members.Members), len(d.Members.Waiting),
+			cmp.Or(d.Members.Role, "waiting"))
+	}
+	fmt.Fprintf(&b, "members         %s, %s\n", membership, d.Members.Self)
+	storage := "nothing is stored"
+	if d.Persistence.Enabled && d.Persistence.Encrypted {
+		storage = "encrypted"
+	} else if d.Persistence.Enabled {
+		storage = "not encrypted (-storage-key-file)"
+	}
+	fmt.Fprintf(&b, "stored data     %s\n", storage)
 	fmt.Fprintf(&b, "uptime          %ds\n", d.UptimeSec)
 	// "(none)" here read as "advertising nothing", when a node with no
 	// -advertise is advertising the address it bound.
@@ -567,10 +890,14 @@ func Report(d Snapshot, now time.Time) string {
 		d.Gauges.Keys, d.Gauges.Tombstones, d.Gauges.ValueBytes, d.Gauges.Clock)
 	fmt.Fprintf(&b, "traffic         %d sent / %d received, %dB / %dB\n",
 		m.PacketsSent, m.PacketsRecv, m.BytesSent, m.BytesRecv)
-	fmt.Fprintf(&b, "drops           auth %d, replay %d, skew %d, malformed %d\n",
-		m.AuthFailures, m.ReplayDrops, m.SkewDrops, m.MalformedDrops)
+	fmt.Fprintf(&b, "drops           auth %d, replay %d, skew %d, malformed %d, unencrypted %d, not allowed %d\n",
+		m.AuthFailures, m.ReplayDrops, m.SkewDrops, m.MalformedDrops, m.UnencryptedDrops, m.MemberDrops)
 	fmt.Fprintf(&b, "anti-entropy    %d rounds, %d pushed, %d pulled\n",
 		m.AERounds, m.AEPushed, m.AEPulled)
+	for _, r := range d.Repairs {
+		fmt.Fprintf(&b, "repairs         %s: %d queued (oldest %ds), %dB sent, %dB/s, %d deferred, %d failed\n",
+			r.Addr, r.Queued, r.OldestSec, r.Bytes, r.BytesPerSec, r.Deferred, r.Failed)
+	}
 	if m.GossipRound.Count > 0 {
 		fmt.Fprintf(&b, "timings         gossip round p50 %s / max %s, late max %s",
 			secs(m.GossipRound.Quantile(0.5)), secs(m.GossipRound.Max), secs(m.GossipLate.Max))

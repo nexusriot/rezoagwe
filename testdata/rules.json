@@ -1,0 +1,372 @@
+{
+  "cluster": "home",
+  "admin": "2a8c1b06c9754e150d810f00b73ee315",
+  "good": [
+    {
+      "prefix": "config/",
+      "writers": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+    },
+    {
+      "prefix": "config/open/",
+      "writers": [
+        "*"
+      ],
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "KFJIut5NQ3pC+fCfrXdR4PlHaeQxO8kRn30HyVQQ97aW3sJlWEup2B9nu3KIdbsRRPjHp6kad6ESwQajHCXPIg=="
+    },
+    {
+      "prefix": "config/closed/",
+      "writers": [],
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "zKCY/ryDfzY42XZ6yU1Z6P9KoTvaXalbEsQzUbQE8VD0QQA497bodTF//Lyc2dwMw3QZMmU9+rUDYMnRunQ92w=="
+    },
+    {
+      "prefix": "config/was/",
+      "writers": [],
+      "off": true,
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "bLathbgiXFeTDVg+SExUWLyjYX0O6V42ppG+gmL5FLFLx2dYKqlzknKhM1fl9LfZjs8NkLQne5meMukI/O2nRQ=="
+    },
+    {
+      "prefix": "é𝄞",
+      "writers": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "FtYvojIMDt2WjhA/+Ot5F8Bv22eqGPW2aMXOyUtlHAMFOkjUFhx2Fk5EzQAISJ9z2hUbe+B23rfVqHNg1EpzRQ=="
+    },
+    {
+      "prefix": "￿",
+      "writers": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "seq": 9007199254740991,
+      "at": 1767225600,
+      "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+      "sig": "v86a941xyoqRLblVrvvTGuCflloEEeCJgcH6/X1onsOKsyVvd4L5HGxtP4pIRjFCHnsGGaRU6zC4riJjV/5GtQ=="
+    }
+  ],
+  "bad": [
+    {
+      "why": "another prefix",
+      "rule": {
+        "prefix": "conf",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "another member",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "one member more",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "taken away",
+      "rule": {
+        "prefix": "config/",
+        "writers": [],
+        "off": true,
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "a higher number",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740990,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "another time",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225601,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "jAYCarsgrjMI5ekY3p4Ua7dRgyrg/lKpbcDBgtMVZoE4ybje/dszZSWVhmdPPpXNtBo/M4sR9e0aRp6q4tdpgQ=="
+      }
+    },
+    {
+      "why": "not signed",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "",
+        "sig": ""
+      }
+    },
+    {
+      "why": "members out of order",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "Gdw54OaMKqtjMVzSz/kdfQkksUJWxqMrdbDvU54kZx2G2o4H1le4bchPbcg1riR4IS8EVX1MHX4zgWqis+8Vdw=="
+      }
+    },
+    {
+      "why": "a member twice",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "B4j5ypNLPGlrFw7Nn7bhUp3MB0vGyma7HQwZi3ZY2tWQ+Czl8SwDnfhW4GdcyPLO294Vnj7WWW1DpCkmL0H3qQ=="
+      }
+    },
+    {
+      "why": "anyone beside a member",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "*",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "yf63Jx0dnrQdWW3HAevYMEjS9M5hVcfOoiAkhBWw1UqZ2MjR3SPN9wWm4C6DEpjpbQl4Zz0qe5yL2Nt7b+XtSQ=="
+      }
+    },
+    {
+      "why": "the start of a member id",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "kobfKcXwW0e+FnvQhRnCDBv7tNdT2LHOdrkfDDx5dV2jFse5BSLCwvicTU0OQkmqhIxRjYL4q+Tm2d2PdMsj/w=="
+      }
+    },
+    {
+      "why": "two ids in one",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "e9KSGX4VbBeYwaQvuDm9sJpR+Ar1NqvlaEMAeUlA8+15v926vCP+iUXBVYiU5NHu3vvJ5ZkJG2lfmezVp9cR8A=="
+      }
+    },
+    {
+      "why": "a member id in capitals",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "xOTmlMtOfev9nsYaoBxsoSvmLosHW5xMgHy5R8P/PDlEB9DuzWbBYLYoxXIOiqrMuHNjnQ5u38WDxX3fFSBVfQ=="
+      }
+    },
+    {
+      "why": "off, and naming somebody",
+      "rule": {
+        "prefix": "config/",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "off": true,
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "KrL8OLXlXrixC1HxBqZfF8dkjOoVRUmHMPcXKM384lX1RduxwZE/D7DlOcVWVmx2g0Qv0A8djXatxfLdzmPdPg=="
+      }
+    },
+    {
+      "why": "a prefix too long",
+      "rule": {
+        "prefix": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééx",
+        "writers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "seq": 9007199254740991,
+        "at": 1767225600,
+        "by": "gcU/yMAKCe96uNyYSHPirSp8cm4rN+QeVqfD8uJQM2lbp4aBtiJWIkASYwW7a3HA44Tkix5rUWzXcbCKawnspg==",
+        "sig": "QEO3ygb1MvxjUdeP5TuoVx1nNF+NGpBIXRiLb72EXN7EdDNtyLktmu/HbssxWmlPWZjIElCvCcrCrB8wpNrF8w=="
+      }
+    }
+  ],
+  "hash": "d9e9afdee3af32cf6aa1220cdcc94d51",
+  "writers": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "2a8c1b06c9754e150d810f00b73ee315"
+  ],
+  "holds": [
+    {
+      "key": "config/a",
+      "prefix": "config/",
+      "may": [
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "key": "config/",
+      "prefix": "config/",
+      "may": [
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "key": "config/open/x",
+      "prefix": "config/open/",
+      "may": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "config/closed/x",
+      "prefix": "config/closed/",
+      "may": [
+        false,
+        false,
+        true
+      ]
+    },
+    {
+      "key": "config/was/x",
+      "prefix": "config/",
+      "may": [
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "key": "é𝄞x",
+      "prefix": "é𝄞",
+      "may": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "￿￿",
+      "prefix": "￿",
+      "may": [
+        false,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "config",
+      "prefix": null,
+      "may": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "Config/a",
+      "prefix": null,
+      "may": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "",
+      "prefix": null,
+      "may": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "key": "é",
+      "prefix": null,
+      "may": [
+        true,
+        true,
+        true
+      ]
+    }
+  ]
+}

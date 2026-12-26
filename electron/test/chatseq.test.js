@@ -12,6 +12,9 @@ const { MAX_CHAT_PULL } = require('../src/proto/wire');
  * mirror `chatseq_test.go` and `ChatSeqTest.kt` case for case.
  */
 
+/** With a peer list that has everybody and nobody else to ask. */
+const plansOf = (tr) => tr.pullPlans().plans;
+
 const msg = (node, seq, text = 'x') => ({ sender: '10.0.0.2:3137', node, text, seq });
 
 test('numbering in order is all accepted and claims nothing', () => {
@@ -28,7 +31,7 @@ test('a line that never arrives is named', () => {
   tr.observe(msg('a', 4));
 
   assert.equal(tr.outstanding(), 2);
-  const plans = tr.pullPlans();
+  const plans = plansOf(tr);
   assert.equal(plans.length, 1);
   assert.equal(plans[0].addr, '10.0.0.2:3137');
   assert.deepEqual(plans[0].seqs, [2, 3]);
@@ -81,7 +84,7 @@ test('an author that moves address is still one author', () => {
   assert.equal(tr.outstanding(), 0);
 
   tr.observe({ sender: '10.0.0.2:4000', node: 'a', seq: 4 });
-  assert.equal(tr.pullPlans()[0].addr, '10.0.0.2:4000');
+  assert.equal(plansOf(tr)[0].addr, '10.0.0.2:4000');
 });
 
 test('an unsequenced sender is never gap-checked', () => {
@@ -90,7 +93,7 @@ test('an unsequenced sender is never gap-checked', () => {
     assert.equal(tr.observe({ sender: '10.0.0.9:3137', text: 'legacy' }), ChatOutcome.ACCEPT);
   }
   assert.equal(tr.outstanding(), 0);
-  assert.deepEqual(tr.pullPlans(), []);
+  assert.deepEqual(plansOf(tr), []);
 });
 
 // "Gone" and "still waiting" are different answers.
@@ -100,8 +103,8 @@ test('asking stops once the author says the line is gone', () => {
   tr.observe(msg('a', 4));
 
   tr.markUnavailable('10.0.0.2:3137', [2, 3]);
+  assert.deepEqual(tr.pullPlans(), { plans: [], lost: 2 });
   assert.equal(tr.outstanding(), 0);
-  assert.deepEqual(tr.pullPlans(), []);
   assert.equal(tr.stats()[0].lost, 2);
 });
 
@@ -111,9 +114,9 @@ test('an author that never answers is eventually given up on', () => {
   tr.observe(msg('a', 3));
 
   for (let round = 0; round < MAX_PULL_ATTEMPTS; round++) {
-    assert.equal(tr.pullPlans().length, 1, `round ${round}`);
+    assert.equal(plansOf(tr).length, 1, `round ${round}`);
   }
-  assert.deepEqual(tr.pullPlans(), []);
+  assert.deepEqual(plansOf(tr), []);
   assert.equal(tr.stats()[0].lost, 1);
 });
 
@@ -122,7 +125,7 @@ test('one request is one datagram', () => {
   tr.observe(msg('a', 1));
   tr.observe(msg('a', MAX_CHAT_PULL * 3));
 
-  const plan = tr.pullPlans()[0];
+  const plan = plansOf(tr)[0];
   assert.equal(plan.seqs.length, MAX_CHAT_PULL);
   assert.equal(plan.seqs[0], 2);
 });
@@ -150,7 +153,7 @@ test('seeding from the stored log survives a restart', () => {
   // Line 6 was said while this node was down; 7 arrives once it is back.
   tr.observe({ sender: '10.0.0.1:3137', node: 'alice', seq: 7 });
   assert.equal(tr.outstanding(), 1);
-  assert.deepEqual(tr.pullPlans()[0].seqs, [6]);
+  assert.deepEqual(plansOf(tr)[0].seqs, [6]);
 });
 
 // A snapshot is a bounded slice of someone else's ring.
@@ -158,7 +161,7 @@ test('seeding never invents a gap', () => {
   const tr = new ChatTracker();
   tr.seed([entry('alice', 40), entry('alice', 44)]);
   assert.equal(tr.outstanding(), 0);
-  assert.deepEqual(tr.pullPlans(), []);
+  assert.deepEqual(plansOf(tr), []);
 
   tr.observe({ sender: '10.0.0.1:3137', node: 'alice', seq: 45 });
   assert.equal(tr.outstanding(), 0, 'the baseline was not raised to 44');
@@ -202,7 +205,7 @@ test('an announcement sets the baseline on meeting', () => {
   // We go away; bob says three more. The heartbeat alone reveals it.
   tr.announce('bob', '10.0.0.2:3137', 8);
   assert.equal(tr.outstanding(), 3);
-  assert.deepEqual(tr.pullPlans()[0].seqs, [6, 7, 8]);
+  assert.deepEqual(plansOf(tr)[0].seqs, [6, 7, 8]);
 });
 
 test('lines from an author never heard before are still noticed', () => {
@@ -287,4 +290,51 @@ test('the gap cap keeps the newest gaps, same as before', () => {
   t.observe(msg('a', 3 + MAX_TRACKED_GAPS + 10)); // gaps 4..524
   assert.equal(t.outstanding(), MAX_TRACKED_GAPS);
   assert.equal(t.stats()[0].lost, 10); // 4..12 plus 2
+});
+
+test('a new run after a loss claims only its own lines', () => {
+  const start = 1_800_000_000_000 * 1024;
+  const at = '10.0.0.2:3137';
+  const line = (seq) => ({ sender: at, node: 'a', seq, text: 'x' });
+  for (const [want, hit] of [
+    [1, (tr) => tr.announce('a', at, start)],
+    [2, (tr) => { tr.announce('a', at, start); tr.observe(line(start + 2)); }],
+    [1, (tr) => tr.observe(line(start + 1))],
+    [3, (tr) => tr.observe(line(start + 3))],
+    [3, (tr) => tr.announce('a', at, start + 2)],
+  ]) {
+    const tr = new ChatTracker();
+    tr.observe(line(1));
+    tr.observe(line(3)); // still waiting for 2
+    hit(tr);
+    assert.equal(tr.outstanding(), want, String(hit));
+    assert.equal(tr.stats()[0].lost, 0, 'the numbers skipped were never used');
+  }
+});
+
+test('others are asked once the author has not answered, or cannot', () => {
+  const others = () => true;
+  const gap = () => {
+    const tr = new ChatTracker();
+    tr.observe(msg('a', 1));
+    tr.observe(msg('a', 3));
+    return tr;
+  };
+  const ask = (tr, isPeer, canAsk) => tr.pullPlans(isPeer, canAsk).plans.map(({ seqs, others: o }) => [seqs, o]);
+
+  let tr = gap();
+  assert.deepEqual(ask(tr, others, others), [[[2], []]]);
+  assert.deepEqual(ask(tr, others, others), [[[2], [2]]], 'the author did not answer');
+
+  tr = gap();
+  assert.deepEqual(ask(tr, () => false, others), [[[], [2]]], 'the author is no peer');
+  assert.deepEqual(ask(tr, () => false, () => false), [], 'nobody to ask');
+  assert.equal(tr.outstanding(), 1, 'a gap nobody can be asked about waits');
+
+  tr = gap();
+  tr.markUnavailable('10.0.0.2:3137', [2]);
+  assert.deepEqual(ask(tr, others, others), [[[], [2]]], 'the author no longer has it');
+  assert.equal(tr.waiting('a', 2), true);
+  assert.equal(tr.observe(msg('a', 2)), ChatOutcome.FILLED_GAP);
+  assert.equal(tr.waiting('a', 2), false);
 });

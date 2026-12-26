@@ -179,10 +179,10 @@ func (n *Node) RepairPlanPage(id string, offset, limit int) RepairPlan {
 	return p
 }
 
-func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
-	report := RepairReport{From: n.Addr(), Keys: make([]RepairOutcome, 0, len(plan.Items))}
-	// A deliberately chosen older source must still win against versions we
-	// have observed on peers. Otherwise repair reports a rewrite peers ignore.
+// repairFloor is the counter a deliberate rewrite must exceed: the highest this
+// node or a reachable peer has observed. Otherwise a repair from an older source
+// would report rewrites that peers ignore.
+func (n *Node) repairFloor() uint64 {
 	before := n.CheckConsistency()
 	floor := before.Clock
 	for _, peer := range before.Peers {
@@ -192,52 +192,64 @@ func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
 			floor = peer.Clock
 		}
 	}
+	return floor
+}
+
+// applyRepairItem writes one candidate, if the key still reads as it did in the
+// preview, and replicates it.
+func (n *Node) applyRepairItem(plan RepairPlan, item RepairCandidate, floor uint64) RepairOutcome {
+	if plan.NodeID != n.Model.NodeID || plan.From != n.Addr() {
+		return RepairOutcome{Key: item.Key, Status: RepairRefused, Error: "preview belongs to another node"}
+	}
+	if item.Current == nil && item.Desired == nil {
+		return RepairOutcome{Key: item.Key, Status: RepairAbsent}
+	}
+	current := pb.KVUpdate{Key: item.Key}
+	if item.Current != nil {
+		current = *item.Current
+	}
+	desired := current
+	if item.Desired != nil {
+		desired = *item.Desired
+	}
+	if current.Key != item.Key || desired.Key != item.Key {
+		return RepairOutcome{Key: item.Key, Status: RepairRefused, Error: "preview key mismatch"}
+	}
+	opt := model.WriteOptions{ExpiresAt: desired.ExpiresAt, ExpectUpdate: item.Current, ExpectMissing: item.Current == nil, AfterCounter: floor, Type: desired.Type, Replace: true}
+	var u pb.KVUpdate
+	var err error
+	if desired.Action == pb.KVDelete {
+		u, err = n.Model.Store.Remove(item.Key, opt)
+	} else {
+		u, err = n.Model.Store.Write(item.Key, desired.Value, opt)
+	}
+	if err != nil {
+		status := RepairRefused
+		if errors.Is(err, model.ErrVersionMismatch) {
+			status = RepairChanged
+		}
+		return RepairOutcome{Key: item.Key, Status: status, Error: err.Error()}
+	}
+	n.published(u)
+	return RepairOutcome{Key: item.Key, Status: RepairRewritten, Version: formatVersion(u.Version)}
+}
+
+func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
+	report := RepairReport{From: n.Addr(), Keys: make([]RepairOutcome, 0, len(plan.Items))}
+	floor := n.repairFloor()
 	for _, item := range plan.Items {
-		if plan.NodeID != n.Model.NodeID || plan.From != n.Addr() {
-			report.Refused++
-			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairRefused, Error: "preview belongs to another node"})
-			continue
-		}
-		if item.Current == nil && item.Desired == nil {
+		outcome := n.applyRepairItem(plan, item, floor)
+		report.Keys = append(report.Keys, outcome)
+		switch outcome.Status {
+		case RepairRewritten:
+			report.Rewritten++
+		case RepairAbsent:
 			report.Absent++
-			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairAbsent})
-			continue
-		}
-		current := pb.KVUpdate{Key: item.Key}
-		if item.Current != nil {
-			current = *item.Current
-		}
-		desired := current
-		if item.Desired != nil {
-			desired = *item.Desired
-		}
-		if current.Key != item.Key || desired.Key != item.Key {
+		case RepairChanged:
+			report.Changed++
+		default:
 			report.Refused++
-			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairRefused, Error: "preview key mismatch"})
-			continue
 		}
-		opt := model.WriteOptions{ExpiresAt: desired.ExpiresAt, ExpectUpdate: item.Current, ExpectMissing: item.Current == nil, AfterCounter: floor, Type: desired.Type, Replace: true}
-		var u pb.KVUpdate
-		var err error
-		if desired.Action == pb.KVDelete {
-			u, err = n.Model.Store.Remove(item.Key, opt)
-		} else {
-			u, err = n.Model.Store.Write(item.Key, desired.Value, opt)
-		}
-		if err != nil {
-			status := RepairRefused
-			if errors.Is(err, model.ErrVersionMismatch) {
-				status = RepairChanged
-				report.Changed++
-			} else {
-				report.Refused++
-			}
-			report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: status, Error: err.Error()})
-			continue
-		}
-		n.published(u)
-		report.Rewritten++
-		report.Keys = append(report.Keys, RepairOutcome{Key: item.Key, Status: RepairRewritten, Version: formatVersion(u.Version)})
 	}
 	report.Remaining = report.Absent + report.Refused + report.Changed
 	if plan.Next >= 0 {
@@ -247,7 +259,11 @@ func (n *Node) ApplyRepairPlan(plan RepairPlan) RepairReport {
 	report.After = &after
 	report.Complete = report.Remaining == 0 && after.Converged && after.Unreachable == 0
 	if report.Rewritten > 0 {
-		n.logActivity("repaired %d key(s) from this node's copy", report.Rewritten)
+		if plan.Kind == "restore" {
+			n.logActivity("restored %d key(s) from a backup", report.Rewritten)
+		} else {
+			n.logActivity("repaired %d key(s) from this node's copy", report.Rewritten)
+		}
 	}
 	return report
 }

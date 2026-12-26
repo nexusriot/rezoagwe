@@ -167,6 +167,12 @@ fun DiagnosticsScreen(node: NodeEngine, rendezvous: BootstrapServer) {
             Line("node id", diagnostics.nodeId)
             Line("cluster", diagnostics.cluster)
             Line("key fingerprint", diagnostics.keyFingerprint + if (diagnostics.pskSet) " (psk set)" else " (no psk)")
+            Line("encryption", if (diagnostics.allowUnencrypted) "not required while upgrading" else "required")
+            Line("member id", diagnostics.members.self)
+            Line("members", if (diagnostics.members.managed) {
+                "${diagnostics.members.members.size}, this node: ${diagnostics.members.role.ifEmpty { "waiting" }}"
+            } else "not checked")
+            if (diagnostics.acceptedKeys.isNotEmpty()) Line("also accepting", diagnostics.acceptedKeys.joinToString(", "))
             Text(
                 text = "Two nodes talk only when this fingerprint matches. Compare it with another " +
                     "device before suspecting the network.",
@@ -247,9 +253,16 @@ fun DiagnosticsScreen(node: NodeEngine, rendezvous: BootstrapServer) {
             Line("errors", "${m.sendErrors} send · ${m.streamErrors} stream")
             Line(
                 "dropped",
-                "${m.authFailures} auth · ${m.replayDrops} replay · ${m.skewDrops} skew · ${m.malformedDrops} malformed",
+                "${m.authFailures} auth · ${m.replayDrops} replay · ${m.skewDrops} skew · ${m.malformedDrops} malformed · ${m.unencryptedDrops} unencrypted · ${m.memberDrops} not allowed",
             )
             Line("anti-entropy", "${m.aeRounds} rounds · ${m.aePushed} pushed · ${m.aePulled} pulled")
+            diagnostics.repairs.filter { it.queued > 0 || it.failed > 0 || it.deferred > 0 }.forEach { r ->
+                Line(
+                    "repairs to ${r.addr}",
+                    "${r.queued} queued · oldest ${r.oldestSec}s · ${formatBytes(r.bytesPerSec)}/s · " +
+                        "${r.deferred} deferred · ${r.failed} failed",
+                )
+            }
             Line("state sync", "${m.stateSyncOut} served · ${m.stateSyncIn} received")
             if (m.kinds.isNotEmpty()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))

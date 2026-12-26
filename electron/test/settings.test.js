@@ -53,8 +53,9 @@ test('the settings map onto the two role configs', () => {
   const s = sanitize({ ...DEFAULTS, nick: 'me', port: 4000, seeds: 'a:1,b:2', psk: 'k', cluster: 'home', bootstrapPort: 9000 });
   assert.deepEqual(toNodeConfig(s), {
     advertiseHost: '', port: 4000, nick: 'me', seeds: ['a:1', 'b:2'], psk: 'k', cluster: 'home', tombstoneTtlSec: 0,
+    acceptPsks: [], allowUnencrypted: false, admins: [], chatHistory: 5000,
   });
-  assert.deepEqual(toBootstrapConfig(s), { port: 9000, psk: 'k', cluster: 'home' });
+  assert.deepEqual(toBootstrapConfig(s), { port: 9000, membersOnly: false, psk: 'k', cluster: 'home', acceptPsks: [], allowUnencrypted: false });
 });
 
 test('only the settings baked into a socket or a codec force a restart', () => {
@@ -71,6 +72,7 @@ test('only the settings baked into a socket or a codec force a restart', () => {
 
   assert.ok(bootstrapNeedsRestart(base, sanitize({ ...base, bootstrapPort: 9001 }, base)));
   assert.ok(bootstrapNeedsRestart(base, sanitize({ ...base, psk: 'x' }, base)));
+  assert.ok(bootstrapNeedsRestart(base, sanitize({ ...base, bootstrapMembersOnly: true }, base)));
   assert.ok(!bootstrapNeedsRestart(base, sanitize({ ...base, nick: 'x' }, base)));
 });
 

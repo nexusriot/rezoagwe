@@ -230,7 +230,7 @@ func TestStateSyncOverStreamCarriesOversizedStore(t *testing.T) {
 	// A fresh joiner pulls the whole snapshot in one exchange.
 	c := newTestNode(t, net, "10.0.0.3:3137")
 	c.Model.AddPeer(a.Addr())
-	c.requestStateFrom(a.Addr())
+	c.requestStateFrom(a.Addr(), nil)
 
 	waitFor(t, "the joiner to receive the whole store", func() bool {
 		return c.Model.Store.Len() == keys

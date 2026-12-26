@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -37,6 +39,10 @@ type kvEntry struct {
 	Type        string `json:"type,omitempty"`
 	BaseCounter uint64 `json:"base_counter,omitempty"`
 	BaseNode    string `json:"base_node,omitempty"`
+	// By, Sig and Was are those of pb.KVUpdate too.
+	By  string `json:"by,omitempty"`
+	Sig string `json:"sig,omitempty"`
+	Was string `json:"was,omitempty"`
 
 	// sum is sha256 of Value, kept so that a hash of the entry never needs the
 	// value itself; zero for an empty one.
@@ -45,6 +51,34 @@ type kvEntry struct {
 	// record is out of date and Value is the only copy of the current one.
 	ref   valueRef
 	stale bool
+}
+
+type plainEntry kvEntry
+
+type fileEntry struct {
+	plainEntry
+	Enc string `json:"enc,omitempty"`
+}
+
+// MarshalJSON writes a value that is not text in base64, as pb.KVUpdate does.
+func (e kvEntry) MarshalJSON() ([]byte, error) {
+	f := fileEntry{plainEntry: plainEntry(e)}
+	f.Value, f.Enc = pb.EncodeValue(e.Value)
+	return json.Marshal(f)
+}
+
+func (e *kvEntry) UnmarshalJSON(data []byte) error {
+	var f fileEntry
+	if err := json.Unmarshal(data, &f); err != nil {
+		return err
+	}
+	value, err := pb.DecodeValue(f.Value, f.Enc)
+	if err != nil {
+		return err
+	}
+	*e = kvEntry(f.plainEntry)
+	e.Value = value
+	return nil
 }
 
 // persisted is the entry without what is derived from it or says where it is.
@@ -174,9 +208,12 @@ type Entry struct {
 	Version   pb.Version
 	Deleted   bool
 	ExpiresAt int64
-	// Type is empty for an ordinary value, or "counter" or "set", in which case
+	// Type is empty for an ordinary value, or "counter", "set" or "map", in which case
 	// Value is the total or the elements rather than the replicated state.
 	Type string
+	// Private says whether the value is stored encrypted, and if this node cannot
+	// read it. The value is empty then.
+	Private PrivateState
 	// Rev tells states of a typed value apart. Merging a peer's state can change
 	// the value and leave the version, which is only the newer of the two.
 	Rev string
@@ -188,6 +225,7 @@ type HistoryEntry struct {
 	Value   string
 	Deleted bool
 	Type    string
+	Private PrivateState
 	// Local distinguishes a write made on this node from one merged in from a
 	// peer, which is the first thing you want to know when a value surprises
 	// you.
@@ -220,12 +258,12 @@ var (
 	ErrVersionMismatch = errors.New("key does not hold the expected version")
 	ErrClockExhausted  = errors.New("version counter exhausted")
 	// ErrWrongType refuses an operation on a key that holds another type of
-	// value. A plain write over a live counter or set is refused too: it would
+	// value. A plain write over a live counter, set or map is refused too: it would
 	// discard what every other replica has added, which is what the type is
 	// there to prevent. Deleting the key first says that is meant.
 	ErrWrongType = errors.New("key holds a value of another type; delete it first")
-	// ErrTypedTTL refuses an expiry on a counter or a set.
-	ErrTypedTTL = errors.New("a counter or a set cannot expire")
+	// ErrTypedTTL refuses an expiry on a counter, a set or a map.
+	ErrTypedTTL = errors.New("a counter, a set or a map cannot expire")
 	// ErrImplausibleVersion refuses a remote update whose counter is past
 	// MaxVersionCounter. See that constant.
 	ErrImplausibleVersion = errors.New("version counter beyond the protocol maximum")
@@ -236,44 +274,27 @@ var (
 	// reporting success, and leaving it on one replica forever with nothing
 	// able to repair it. Refusing the write is the only honest answer.
 	ErrUnshippable = errors.New("value is too large to replicate to any peer")
-	// ErrNotRepresentable is the same fact about a different limit of the
-	// wire. Bodies are JSON, and every JSON encoder replaces a byte that is
-	// not valid UTF-8 with U+FFFD — silently, with no error to notice.
-	//
-	// So a value of arbitrary bytes is held intact here and mangled on every
-	// replica, under the *same version*: anti-entropy compares versions, finds
-	// them equal, and is right to do nothing, which makes this the one kind of
-	// divergence no repair path can reach. The consistency check does see it,
-	// because the fingerprint folds a hash of the value, and then has nothing
-	// to offer. Persistence marshals the same way, so a restart destroys the
-	// last intact copy.
-	//
-	// A key is worse still. It is mangled the same way and the result is a
-	// *different key*: the entry exists under one name here and another
-	// everywhere else, and a later delete tombstones only one of them.
-	//
-	// Refusing is the honest answer for exactly the reason ErrUnshippable
-	// refuses: storing it, reporting success and leaving the cluster
-	// permanently split is the alternative. Callers with bytes to store
-	// encode them — base64 — which is a decision for the caller to make
-	// knowingly rather than for the encoder to make silently.
+	// ErrNotRepresentable refuses a key, or an element of a set, that is not
+	// valid UTF-8. Every JSON encoder replaces such bytes with U+FFFD, so the
+	// entry would exist under one name here and another on every other replica,
+	// and a later delete would tombstone only one of them. A value may hold any
+	// bytes: it is written in base64 when it has to be (pb.EncodeValue).
 	ErrNotRepresentable = errors.New("not valid UTF-8, so it cannot survive the wire intact")
+	// ErrBinaryNotYet refuses a local write of a value that is not text while
+	// this node still talks to nodes from before encryption, which would never
+	// be sent it.
+	ErrBinaryNotYet = errors.New("a binary value cannot be stored while unencrypted nodes are allowed: they could not read it")
 )
 
-// representable reports whether a key and value can cross the wire unchanged.
+// representable reports whether a key can cross the wire unchanged.
 //
-// It is checked on every path, including deletes, because a delete carries a
-// key and a mangled key tombstones something else. Remote updates are checked
-// too, although a JSON decoder cannot produce an invalid string: that makes
-// this an invariant of the store rather than of whoever remembered to call it,
-// and the in-memory paths — imports, tests, a future transport — go through
-// the same door.
-func representable(key, value string, checkValue bool) error {
+// It is checked on every path, including deletes, because a mangled key
+// tombstones something else. Remote updates are checked too, although a JSON
+// decoder cannot produce an invalid string: that makes this an invariant of
+// the store rather than of whoever remembered to call it.
+func representable(key string) error {
 	if !utf8.ValidString(key) {
 		return fmt.Errorf("key is %w", ErrNotRepresentable)
-	}
-	if checkValue && !utf8.ValidString(value) {
-		return fmt.Errorf("value is %w", ErrNotRepresentable)
 	}
 	return nil
 }
@@ -322,6 +343,9 @@ type KVEvent struct {
 	Update pb.KVUpdate   `json:"update"`
 	// View is what a reader of a typed key sees; Update.Value is its state.
 	View string `json:"view,omitempty"`
+	// Private says that the value is stored encrypted. The store raises events with
+	// what it stores; a watcher gets the value, or none if this node cannot read it.
+	Private PrivateState `json:"private,omitempty"`
 }
 
 // KVStore is a version-aware KV store with last-write-wins merge. Every local
@@ -329,15 +353,37 @@ type KVEvent struct {
 // as tiebreak); an incoming update is applied only when its version is newer
 // than the one held.
 type KVStore struct {
+	// writer is what this store's own counts are recorded under in counters and
+	// sets. behind means this node may have published versions it no longer
+	// knows of, so the next one it issues has to skip past them; skipped, that
+	// it has done so. See writer.go.
+	writer  string
+	behind  bool
+	skipped bool
+
 	mu       sync.RWMutex
 	node     string // this node's stable id, used as the version tiebreaker
 	clock    uint64 // Lamport counter
 	store    map[string]kvEntry
 	tree     *keyTree
+	index    *keyIndex
 	history  map[string][]HistoryEntry
 	onChange func()
 	onMutate func([]KVEvent)
 	limits   Limits
+	textOnly bool
+	// guard refuses every local write when it returns an error.
+	guard func(key string) error
+	// bar decides which entries are barred, and barred names those that are. See
+	// barred.go.
+	bar    func(pb.KVUpdate) bool
+	barred map[string]struct{}
+	// sign signs what this node writes or merges, or is nil.
+	sign func(*pb.KVUpdate)
+	// privacy encrypts what is private, or is nil.
+	privacy Privacy
+	// signers holds each public key once: most entries share a few.
+	signers map[string]string
 
 	// pending holds events accepted but not yet delivered; guarded by mu.
 	pending []KVEvent
@@ -357,9 +403,12 @@ type KVStore struct {
 func NewKVStore(node string) *KVStore {
 	return &KVStore{
 		node:    node,
+		writer:  node,
 		store:   make(map[string]kvEntry),
 		tree:    &keyTree{},
+		index:   &keyIndex{},
 		history: make(map[string][]HistoryEntry),
+		signers: make(map[string]string),
 		now:     time.Now,
 	}
 }
@@ -369,6 +418,38 @@ func (kv *KVStore) SetLimits(l Limits) {
 	kv.mu.Lock()
 	kv.limits = l
 	kv.mu.Unlock()
+}
+
+// SetTextOnly refuses local writes of binary values (ErrBinaryNotYet).
+func (kv *KVStore) SetTextOnly(on bool) {
+	kv.mu.Lock()
+	kv.textOnly = on
+	kv.mu.Unlock()
+}
+
+// SetWriteGuard has f asked before every local write; its error refuses it. What
+// peers send is not a local write. It is called before the store is in use.
+func (kv *KVStore) SetWriteGuard(f func(key string) error) { kv.guard = f }
+
+// SetSigner has f sign every local write, and every merge of two signed states of
+// a counter or a set. It is called before the store is in use.
+func (kv *KVStore) SetSigner(f func(*pb.KVUpdate)) { kv.sign = f }
+
+func (kv *KVStore) signed(key string, e kvEntry) kvEntry {
+	e.By, e.Sig = "", ""
+	if kv.sign != nil {
+		u := entryUpdate(key, e)
+		kv.sign(&u)
+		e.By, e.Sig = u.By, u.Sig
+	}
+	return e
+}
+
+func (kv *KVStore) guarded(key string) error {
+	if kv.guard == nil {
+		return nil
+	}
+	return kv.guard(key)
 }
 
 // Limits reports the configured bounds.
@@ -393,12 +474,8 @@ func (kv *KVStore) admitLocked(key, value string, now int64) error {
 	// pinned by a test rather than trusted, because it is the encoder's number
 	// and not ours.
 	//
-	// EscapedLen counts the surrounding quotes; the ceiling is about the value
-	// itself, so that a run of plain text exactly MaxReplicableValueBytes long
-	// is accepted rather than refused for two characters it did not write.
-	// The reserve covers the quotes.
 	if len(value) > pb.MaxReplicableValueBytes/6 &&
-		pb.EscapedLen(value)-2 > pb.MaxReplicableValueBytes {
+		pb.EncodedLen(value) > pb.MaxReplicableValueBytes {
 		return ErrUnshippable
 	}
 	if kv.limits.MaxValueBytes > 0 && len(value) > kv.limits.MaxValueBytes {
@@ -492,6 +569,41 @@ func (kv *KVStore) NodeID() string {
 	return kv.node
 }
 
+// SetWriter names what this store's counts are recorded under (writer.go).
+// behind says that the loaded state may be older than what was published.
+func (kv *KVStore) SetWriter(id string, behind bool) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	kv.writer, kv.behind = id, behind
+}
+
+// Writer returns the writer id, whether the store may still be behind what it
+// published, and the clock as of the same moment.
+func (kv *KVStore) Writer() (id string, behind bool, clock uint64) {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	return kv.writer, kv.behind, kv.clock
+}
+
+// checkWriterLocked retires the writer id if a replica holds counts under it
+// that this one does not: they were lost here, and counting on from the older
+// number would repeat them.
+func (kv *KVStore) checkWriterLocked(in, cur kvEntry) {
+	if in.Type == "" || !strings.Contains(in.Value, kv.writer) {
+		return
+	}
+	mine := ""
+	if cur.Type == in.Type {
+		var ok bool
+		if mine, ok = kv.valueOf(cur); !ok {
+			return
+		}
+	}
+	if pb.TypedAhead(in.Type, in.Value, mine, kv.writer) {
+		kv.writer = newWriterID()
+	}
+}
+
 // LoadState installs a persisted state without firing onChange (used at
 // startup, before the persister is wired).
 func (kv *KVStore) LoadState(state PersistState) {
@@ -499,14 +611,27 @@ func (kv *KVStore) LoadState(state PersistState) {
 	defer kv.mu.Unlock()
 	kv.clock = state.Clock
 	kv.store = make(map[string]kvEntry, len(state.Entries))
-	kv.tree = &keyTree{}
+	kv.tree, kv.index, kv.barred = &keyTree{}, &keyIndex{}, nil
 	for k, e := range state.Entries {
 		if e.sum == ([sha256.Size]byte{}) {
 			e.sum = sumOf(e.Value)
 		}
+		e.By = kv.signerLocked(e.By)
 		kv.store[k] = e
 		kv.tree.add(k, e.treeHash(k))
+		kv.index.put(k)
 	}
+}
+
+func (kv *KVStore) signerLocked(by string) string {
+	if held, ok := kv.signers[by]; ok || by == "" {
+		return held
+	}
+	if len(kv.signers) >= 1024 {
+		clear(kv.signers) // only costs memory
+	}
+	kv.signers[by] = by
+	return by
 }
 
 func sumOf(value string) (sum [sha256.Size]byte) {
@@ -519,9 +644,11 @@ func sumOf(value string) (sum [sha256.Size]byte) {
 // putLocked installs an entry. Every change to the map goes through here or
 // dropLocked, so the tree and the disk log cannot miss one.
 func (kv *KVStore) putLocked(key string, e kvEntry) kvEntry {
-	e.sum = sumOf(e.Value)
+	e.sum, e.By = sumOf(e.Value), kv.signerLocked(e.By)
 	old, had := kv.store[key]
-	if had {
+	if !had {
+		kv.index.put(key)
+	} else if !kv.isBarred(key) {
 		kv.tree.remove(key, old.treeHash(key))
 	}
 	if kv.disk != nil {
@@ -529,7 +656,12 @@ func (kv *KVStore) putLocked(key string, e kvEntry) kvEntry {
 		kv.dirty[key] = struct{}{}
 	}
 	kv.store[key] = e
-	kv.tree.add(key, e.treeHash(key))
+	if kv.bar != nil && kv.bar(entryUpdate(key, e)) {
+		kv.barLocked(key)
+	} else {
+		delete(kv.barred, key)
+		kv.tree.add(key, e.treeHash(key))
+	}
 	return e
 }
 
@@ -538,7 +670,12 @@ func (kv *KVStore) dropLocked(key string) {
 	if !ok {
 		return
 	}
-	kv.tree.remove(key, e.treeHash(key))
+	if kv.isBarred(key) {
+		delete(kv.barred, key)
+	} else {
+		kv.tree.remove(key, e.treeHash(key))
+	}
+	kv.index.drop(key)
 	delete(kv.store, key)
 	kv.forgetHistoryLocked(key)
 	if kv.disk != nil {
@@ -568,7 +705,8 @@ func (kv *KVStore) updateOf(key string, e kvEntry) (pb.KVUpdate, bool) {
 // entryOf is the reader's view of an entry.
 func (kv *KVStore) entryOf(key string, e kvEntry) (Entry, bool) {
 	v, ok := kv.valueOf(e)
-	out := Entry{Key: key, Value: pb.RenderTyped(e.Type, v), Version: e.Version, ExpiresAt: e.ExpiresAt, Type: e.Type}
+	out := Entry{Key: key, Version: e.Version, ExpiresAt: e.ExpiresAt, Type: e.Type}
+	out.Value, out.Private = kv.Reveal(key, e.Type, v)
 	if e.Type != "" {
 		out.Rev = hex.EncodeToString(e.sum[:8])
 	}
@@ -660,10 +798,13 @@ func (kv *KVStore) Delete(key string) pb.KVUpdate {
 }
 
 func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.KVUpdate, error) {
+	if err := kv.guarded(key); err != nil {
+		return pb.KVUpdate{}, err
+	}
 	// Before the lock: this reads nothing the store owns, and a caller handing
 	// over bytes that cannot be replicated should not have to wait on writers
 	// to be told so.
-	if err := representable(key, value, !remove); err != nil {
+	if err := representable(key); err != nil {
 		return pb.KVUpdate{}, err
 	}
 	if opt.Type != "" && !remove {
@@ -675,6 +816,13 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 			return pb.KVUpdate{}, err
 		}
 		value = canonical
+	}
+	if !remove {
+		sealed, err := kv.seal(key, opt.Type, value)
+		if err != nil {
+			return pb.KVUpdate{}, err
+		}
+		value = sealed
 	}
 	kv.mu.Lock()
 	now := kv.now().Unix()
@@ -693,6 +841,10 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 		}
 	}
 	if !remove {
+		if kv.textOnly && pb.IsBinary(value) {
+			kv.mu.Unlock()
+			return pb.KVUpdate{}, ErrBinaryNotYet
+		}
 		if err := kv.admitLocked(key, value, now); err != nil {
 			kv.mu.Unlock()
 			return pb.KVUpdate{}, err
@@ -737,6 +889,10 @@ func (kv *KVStore) mutate(key, value string, remove bool, opt WriteOptions) (pb.
 // tickLocked issues the next local version, after floor if that is higher.
 func (kv *KVStore) tickLocked(floor uint64) (pb.Version, error) {
 	next := max(kv.clock, floor)
+	if kv.behind {
+		next = freshStart(next, kv.now())
+		kv.behind, kv.skipped = false, true
+	}
 	if next >= MaxVersionCounter {
 		return pb.Version{}, ErrClockExhausted
 	}
@@ -747,7 +903,7 @@ func (kv *KVStore) tickLocked(floor uint64) (pb.Version, error) {
 // commitLocal installs a local write and publishes it. It is entered holding
 // kv.mu and releases it.
 func (kv *KVStore) commitLocal(key string, e kvEntry) pb.KVUpdate {
-	e = kv.putLocked(key, e)
+	e = kv.putLocked(key, kv.signed(key, e))
 	kv.recordLocked(key, e, true)
 	u := entryUpdate(key, e)
 	kv.queueLocked(KVEvent{Source: KVSourceLocal, Update: u})
@@ -763,7 +919,7 @@ func (kv *KVStore) commitLocal(key string, e kvEntry) pb.KVUpdate {
 // Increment adds delta to a counter, creating it at zero.
 func (kv *KVStore) Increment(key string, delta int64) (pb.KVUpdate, error) {
 	return kv.operate(key, pb.TypeCounter, func(state string) (string, bool, error) {
-		next, err := pb.IncrementCounter(state, kv.node, delta)
+		next, err := pb.IncrementCounter(state, kv.writer, delta)
 		return next, true, err
 	})
 }
@@ -774,7 +930,7 @@ func (kv *KVStore) AddElement(key, elem string) (pb.KVUpdate, error) {
 		return pb.KVUpdate{}, fmt.Errorf("element is %w", ErrNotRepresentable)
 	}
 	return kv.operate(key, pb.TypeSet, func(state string) (string, bool, error) {
-		next, err := pb.AddToSet(state, kv.node, elem)
+		next, err := pb.AddToSet(state, kv.writer, elem)
 		return next, true, err
 	})
 }
@@ -787,10 +943,35 @@ func (kv *KVStore) RemoveElement(key, elem string) (pb.KVUpdate, error) {
 	})
 }
 
+// SetField gives one field of a map a value, creating the map empty.
+func (kv *KVStore) SetField(key, name, value string) (pb.KVUpdate, error) {
+	if !pb.ValidElement(name) || !pb.ValidElement(value) {
+		return pb.KVUpdate{}, fmt.Errorf("a field and its value are %w", ErrNotRepresentable)
+	}
+	return kv.operate(key, pb.TypeMap, func(state string) (string, bool, error) {
+		next, err := pb.SetField(state, kv.writer, name, value)
+		return next, true, err
+	})
+}
+
+// RemoveField removes one field. An update with no key means it was not there,
+// and nothing changed.
+func (kv *KVStore) RemoveField(key, name string) (pb.KVUpdate, error) {
+	return kv.operate(key, pb.TypeMap, func(state string) (string, bool, error) {
+		return pb.RemoveField(state, kv.writer, name)
+	})
+}
+
 // operate applies one operation to a typed value. The operation reports whether
 // it changed anything.
 func (kv *KVStore) operate(key, typ string, op func(state string) (string, bool, error)) (pb.KVUpdate, error) {
-	if err := representable(key, "", false); err != nil {
+	if err := kv.guarded(key); err != nil {
+		return pb.KVUpdate{}, err
+	}
+	if err := representable(key); err != nil {
+		return pb.KVUpdate{}, err
+	}
+	if _, err := kv.seal(key, typ, ""); err != nil {
 		return pb.KVUpdate{}, err
 	}
 	kv.mu.Lock()
@@ -862,7 +1043,7 @@ func (kv *KVStore) Apply(u pb.KVUpdate) bool {
 //
 // A nil error with applied=false is the genuinely-stale case.
 func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
-	if err := representable(u.Key, u.Value, u.Action != pb.KVDelete); err != nil {
+	if err := representable(u.Key); err != nil {
 		return false, err
 	}
 	if u.Version.Counter > MaxVersionCounter || u.BaseCounter > MaxVersionCounter {
@@ -880,6 +1061,12 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 	}
 	kv.mu.Lock()
 	if u.Version.Counter > kv.clock {
+		// Its own write, and one it does not know of. Once is enough: the skip
+		// clears whatever else is still to come back, and two nodes sharing an
+		// identity would set each other off without end.
+		if u.Version.Node == kv.node && !kv.skipped {
+			kv.behind = true
+		}
 		kv.clock = u.Version.Counter
 	}
 	// Staleness first: an update that lost the race would not have been stored
@@ -894,10 +1081,18 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 		Type:        u.Type,
 		BaseCounter: u.BaseCounter,
 		BaseNode:    u.BaseNode,
+		By:          u.By,
+		Sig:         u.Sig,
+		Was:         u.Was,
 	}
-	if cur, ok := kv.store[u.Key]; ok {
+	joined := false
+	if cur, ok := kv.store[u.Key]; ok && !kv.isBarred(u.Key) {
 		c := e.order(cur)
+		if c >= 0 {
+			kv.checkWriterLocked(e, cur)
+		}
 		if c == 0 && e.Type != "" {
+			in := e
 			var err error
 			if e, err = kv.mergeLocked(cur, e); err != nil {
 				kv.mu.Unlock()
@@ -905,12 +1100,20 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 			}
 			if !e.Version.Equal(cur.Version) || sumOf(e.Value) != cur.sum {
 				c = 1
+				if e.Value != in.Value || !e.Version.Equal(in.Version) {
+					// Nobody has signed this. If both parts were, this node does.
+					if e.By, e.Sig = "", ""; cur.Sig != "" && in.Sig != "" {
+						e, joined = kv.signed(u.Key, e), true
+					}
+				}
 			}
 		}
 		if c <= 0 {
 			kv.mu.Unlock()
 			return false, nil
 		}
+	} else {
+		kv.checkWriterLocked(e, kvEntry{})
 	}
 	if !e.Deleted {
 		if err := kv.admitLocked(u.Key, e.Value, kv.now().Unix()); err != nil {
@@ -922,6 +1125,11 @@ func (kv *KVStore) ApplyWithReason(u pb.KVUpdate) (bool, error) {
 		e.DeletedAt = kv.now().Unix()
 	}
 	e = kv.putLocked(u.Key, e)
+	if joined {
+		// Every node that may write the key makes the same of the same two parts,
+		// and signs that, so this one agrees with them although it may not.
+		kv.unbarLocked(u.Key)
+	}
 	kv.recordLocked(u.Key, e, false)
 	kv.queueLocked(KVEvent{Source: KVSourceRemote, Update: entryUpdate(u.Key, e)})
 	cb := kv.changed()
@@ -997,7 +1205,8 @@ func (kv *KVStore) Entries() []Entry {
 	defer kv.mu.RUnlock()
 	now := kv.now().Unix()
 	out := make([]Entry, 0, len(kv.store))
-	for k, e := range kv.store {
+	for _, k := range kv.index.keys() {
+		e := kv.store[k]
 		if !e.visible(now) {
 			continue
 		}
@@ -1005,7 +1214,6 @@ func (kv *KVStore) Entries() []Entry {
 			out = append(out, view)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
@@ -1015,13 +1223,40 @@ func (kv *KVStore) Updates() []pb.KVUpdate {
 	kv.mu.RLock()
 	defer kv.mu.RUnlock()
 	out := make([]pb.KVUpdate, 0, len(kv.store))
-	for k, e := range kv.store {
-		if u, ok := kv.updateOf(k, e); ok {
+	for _, k := range kv.index.keys() {
+		if u, ok := kv.updateOf(k, kv.store[k]); ok {
 			out = append(out, u)
 		}
 	}
+	return out
+}
+
+// UpdatesBeyond is Updates without the entries a joiner already holds, going by
+// its tree summary (TreeSummary). A summary it cannot read excludes nothing.
+func (kv *KVStore) UpdatesBeyond(summary string) []pb.KVUpdate {
+	theirs, depth, ok := parseTreeSummary(summary)
+	if !ok {
+		return kv.Updates()
+	}
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	var out []pb.KVUpdate
+	kv.beyondLocked(theirs, depth, func(k string) {
+		if u, ok := kv.updateOf(k, kv.store[k]); ok {
+			out = append(out, u)
+		}
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
+}
+
+// beyondLocked visits the keys under every branch that differs from a summary.
+func (kv *KVStore) beyondLocked(theirs []treeHash, depth int, f func(key string)) {
+	for pos, h := range theirs {
+		if kv.tree.hash[levelStart(depth)+pos] != h {
+			kv.tree.each(fmt.Sprintf("%0*x", depth, pos), f)
+		}
+	}
 }
 
 // UpdatesFor returns updates for the named keys that this node actually holds,
@@ -1056,7 +1291,116 @@ func entryUpdate(key string, e kvEntry) pb.KVUpdate {
 		Type:        e.Type,
 		BaseCounter: e.BaseCounter,
 		BaseNode:    e.BaseNode,
+
+		By:  e.By,
+		Sig: e.Sig,
+		Was: e.Was,
 	}
+}
+
+// Wants reports whether an update would change anything here, so that one that
+// would not need not be checked. A counter past the clock is a change as well.
+func (kv *KVStore) Wants(u pb.KVUpdate) bool {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	if u.Version.Counter > kv.clock {
+		return true
+	}
+	cur, ok := kv.store[u.Key]
+	if !ok || kv.isBarred(u.Key) {
+		return true
+	}
+	e := kvEntry{Version: u.Version, Type: u.Type, BaseCounter: u.BaseCounter, BaseNode: u.BaseNode}
+	if u.Action == pb.KVDelete {
+		e.Type, e.BaseCounter, e.BaseNode = "", 0, ""
+	}
+	c := e.order(cur)
+	return c > 0 || c == 0 && e.Type != "" && (!e.Version.Equal(cur.Version) || sumOf(u.Value) != cur.sum)
+}
+
+// What a store has for an update.
+type Holding int
+
+const (
+	HoldsNot   Holding = iota // nothing, or something older
+	HoldsIt                   // the update, or a merge with it
+	HoldsOther                // something newer
+)
+
+// Holds compares an update with what is stored.
+func (kv *KVStore) Holds(u pb.KVUpdate) Holding {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	cur, ok := kv.store[u.Key]
+	if !ok {
+		return HoldsNot
+	}
+	e := kvEntry{Value: u.Value, Version: u.Version, Deleted: u.Action == pb.KVDelete, Type: u.Type, BaseCounter: u.BaseCounter, BaseNode: u.BaseNode}
+	switch c := cur.order(e); {
+	case c > 0:
+		return HoldsOther
+	case c < 0:
+		return HoldsNot
+	case e.Type != "":
+		if mine, ok := kv.valueOf(cur); ok {
+			if merged, err := pb.MergeTyped(e.Type, mine, e.Value); err == nil && merged == mine {
+				return HoldsIt
+			}
+		}
+		return HoldsNot
+	case cur.Deleted != e.Deleted || !e.Deleted && cur.sum != sumOf(e.Value):
+		return HoldsNot
+	}
+	return HoldsIt
+}
+
+// Unlike lists the keys whose entry fails a check, sorted, tombstones included.
+// The check is not given the value.
+func (kv *KVStore) Unlike(check func(pb.KVUpdate) bool) []string {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	var out []string
+	for k, e := range kv.store {
+		if !check(entryUpdate(k, e)) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Vouch signs an entry as this node's, under a new version, if it still has the
+// one given. Unlike a rewrite it keeps the base of a counter or a set, so that
+// operations made elsewhere at the same time are not lost.
+func (kv *KVStore) Vouch(key string, expect pb.Version) (pb.KVUpdate, error) {
+	if err := kv.guarded(key); err != nil {
+		return pb.KVUpdate{}, err
+	}
+	kv.mu.Lock()
+	e, ok := kv.store[key]
+	if !ok || !e.Version.Equal(expect) {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, ErrVersionMismatch
+	}
+	value, ok := kv.valueOf(e)
+	if !ok {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, ErrUnreadable
+	}
+	ver, err := kv.tickLocked(0)
+	if err != nil {
+		kv.mu.Unlock()
+		return pb.KVUpdate{}, err
+	}
+	e = e.persisted()
+	e.Value, e.Version, e.Was = value, ver, ""
+	if e.Deleted {
+		e.Value, e.ExpiresAt = "", 0
+		if e.DeletedAt == 0 {
+			e.DeletedAt = kv.now().Unix()
+		}
+	}
+	return kv.commitLocal(key, e), nil
 }
 
 // Digest is the exchange for peers older than the tree (tree.go), which are
@@ -1076,7 +1420,7 @@ func (kv *KVStore) Digest(after string, limit int) pb.Digest {
 	defer kv.mu.RUnlock()
 	keys := make([]string, 0, len(kv.store))
 	for k, e := range kv.store {
-		if (k > after || after == "") && e.Type == "" {
+		if (k > after || after == "") && e.Type == "" && !kv.isBarred(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -1117,7 +1461,7 @@ func (kv *KVStore) Reconcile(d pb.Digest, maxPush, maxPull int) (push []pb.KVUpd
 	for _, adv := range d.Entries {
 		seen[adv.Key] = struct{}{}
 		local, ok := kv.store[adv.Key]
-		if !ok {
+		if !ok || kv.isBarred(adv.Key) {
 			pull = append(pull, adv.Key)
 			continue
 		}
@@ -1135,7 +1479,7 @@ func (kv *KVStore) Reconcile(d pb.Digest, maxPush, maxPull int) (push []pb.KVUpd
 		if _, ok := seen[k]; ok {
 			continue
 		}
-		if e.Type == "" && inDigestRange(k, d.Lo, d.Hi) {
+		if e.Type == "" && !kv.isBarred(k) && inDigestRange(k, d.Lo, d.Hi) {
 			if u, ok := kv.updateOf(k, e); ok {
 				push = append(push, u)
 			}
@@ -1267,7 +1611,7 @@ func (kv *KVStore) History(key string) []HistoryEntry {
 	out := make([]HistoryEntry, len(h))
 	copy(out, h)
 	for i := range out {
-		out[i].Value = pb.RenderTyped(out[i].Type, out[i].Value)
+		out[i].Value, out[i].Private = kv.Reveal(key, out[i].Type, out[i].Value)
 	}
 	return out
 }
@@ -1286,6 +1630,9 @@ func (kv *KVStore) SweepExpired() int {
 	for k, e := range kv.store {
 		if e.Deleted || !e.expired(now) {
 			continue
+		}
+		if e.Sig != "" {
+			e.Was = e.valueHash()
 		}
 		e.Deleted = true
 		e.Value = ""

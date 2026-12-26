@@ -14,7 +14,6 @@ import com.nexusriot.rezoagwe.proto.WireJson
 import com.nexusriot.rezoagwe.proto.KVAction
 import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.Version
-import java.net.ServerSocket
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,8 +43,6 @@ class ParityTest {
         engines.forEach { runCatching { it.stop() } }
         scope.cancel()
     }
-
-    private fun freePort(): Int = ServerSocket(0).use { it.localPort }
 
     private fun engine(nick: String, limits: Limits = Limits(), heartbeatMs: Long = 3_600_000): NodeEngine {
         val e = NodeEngine(

@@ -64,7 +64,12 @@ func (n *Node) Diagnostics() diagnostics.Snapshot {
 		NodeID:              n.Model.NodeID,
 		Cluster:             n.cfg.Cluster,
 		KeyFingerprint:      n.codec.KeyFingerprint(),
-		PSKSet:              n.cfg.PSK != "",
+		PSKSet:              n.Members.Keys().Current != "",
+		Key:                 keyChange(n.KeyStatus()),
+		RosterRefused:       n.rosterRefused(),
+		AllowUnencrypted:    n.cfg.AllowUnencrypted,
+		AcceptedKeys:        n.codec.AcceptedKeys(),
+		Links:               n.codec.Links(),
 		Version:             n.cfg.Version,
 		UptimeSec:           int64(n.Uptime().Seconds()),
 		StreamListener:      n.tr.StreamsAvailable(),
@@ -73,12 +78,24 @@ func (n *Node) Diagnostics() diagnostics.Snapshot {
 		AdvertiseMismatch:   n.AdvertiseMismatch(),
 		DataPath:            n.Model.DataPath,
 		LoadError:           n.Model.LoadError,
+		ChatError:           n.Model.ChatError,
+		PlainFiles:          n.plainFiles(),
+		Members:             n.Members.Overview(),
+		Unchecking:          n.unchecking(),
+		Unproven:            n.unproven(),
+		Barred:              n.Model.Store.Barred(),
+		Unruled:             n.unruled(),
+		Exposed:             n.exposed(),
+		Unprivate:           n.unprivate(),
+		Hooks:               n.HookStatus(),
 		Seeds:               append([]string(nil), n.cfg.BootstrapAddrs...),
 		Peers:               peers,
 		Strangers:           strangers,
 		IDConflicts:         idConflicts,
 		Impostors:           n.Model.Impostors(),
 		ChatGaps:            chatGaps,
+		Repairs:             n.Repairs(),
+		RepairRate:          n.cfg.RepairRate,
 		Metrics:             snap,
 		Gauges:              snap.Gauges,
 		Topology:            n.Topology(),
@@ -90,6 +107,27 @@ func (n *Node) Diagnostics() diagnostics.Snapshot {
 }
 
 // HealthChecks runs the rules over a fresh snapshot.
+func keyChange(k KeyStatus) diagnostics.KeyChange {
+	out := diagnostics.KeyChange{Seq: k.Seq, At: k.At, Away: k.Away}
+	for _, x := range k.Behind {
+		switch {
+		case x.Rendezvous:
+			out.Rendezvous = append(out.Rendezvous, x.Addr)
+		case x.Old:
+			out.Old = append(out.Old, x.Addr)
+		default:
+			out.Behind = append(out.Behind, x.Addr)
+		}
+	}
+	return out
+}
+
+func (n *Node) rosterRefused() string {
+	n.refusedMu.Lock()
+	defer n.refusedMu.Unlock()
+	return n.refused
+}
+
 func (n *Node) HealthChecks() []diagnostics.Check {
 	return diagnostics.Checks(n.Diagnostics(), time.Now())
 }

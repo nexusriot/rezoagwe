@@ -416,6 +416,12 @@ func TestALateJoinerConvergesOnTheWholeStore(t *testing.T) {
 		return true, ""
 	})
 
+	// It asked several peers, and each sent only what it did not hold by then.
+	// The oversized value alone would show a second copy.
+	if got := late.metric(t, "rezoagwe_bytes_received_total"); got > 1.8*bigValue {
+		t.Errorf("the joiner received %.0f bytes for a store of about %d", got, bigValue)
+	}
+
 	// And it is a peer of everyone, not just of whoever it synced from.
 	for _, n := range core {
 		n := n

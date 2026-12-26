@@ -40,9 +40,26 @@ object Kind {
     const val TYPED: Byte = 15
     const val TREE: Byte = 16
 
+    /** What administrators decided about members. */
+    const val MEMBERS: Byte = 17
+
+    /** Asks a peer to save an update and to say so. Streams only. */
+    const val CONFIRM: Byte = 18
+    const val CONFIRMED: Byte = 19
+
     const val BOOTSTRAP_REGISTER: Byte = 20
     const val BOOTSTRAP_DISCOVER: Byte = 21
     const val BOOTSTRAP_ROSTER: Byte = 22
+
+    /** Hands a member the pre-shared keys it does not have yet. */
+    const val KEYS: Byte = 23
+
+    /** Redeems an invitation, over a stream, and the answer. */
+    const val JOIN: Byte = 24
+    const val JOINED: Byte = 25
+
+    /** What a rendezvous that checks members says about itself. */
+    const val RENDEZVOUS: Byte = 26
 
     fun name(kind: Byte): String = when (kind) {
         KV -> "kv"
@@ -62,9 +79,16 @@ object Kind {
         CHAT_BACKLOG -> "chat_backlog"
         TYPED -> "typed"
         TREE -> "tree"
+        MEMBERS -> "members"
+        CONFIRM -> "confirm"
+        CONFIRMED -> "confirmed"
         BOOTSTRAP_REGISTER -> "bootstrap_register"
         BOOTSTRAP_DISCOVER -> "bootstrap_discover"
         BOOTSTRAP_ROSTER -> "bootstrap_roster"
+        KEYS -> "keys"
+        JOIN -> "join"
+        JOINED -> "joined"
+        RENDEZVOUS -> "rendezvous"
         else -> "unknown"
     }
 }
@@ -209,18 +233,24 @@ object KVAction {
     const val DELETE = "delete"
 }
 
-@Serializable
+/** [value] may be binary; see isBinary. */
+@Serializable(with = KVUpdateSerializer::class)
 data class KVUpdate(
     val action: String,
     val key: String,
     val value: String = "",
     val version: Version,
-    @SerialName("expires_at") val expiresAt: Long = 0,
-    @SerialName("deleted_at") val deletedAt: Long = 0,
+    val expiresAt: Long = 0,
+    val deletedAt: Long = 0,
     /** Set for a counter or a set, whose value is then its replicated state; see [Typed]. */
     val type: String = "",
-    @SerialName("base_counter") val baseCounter: Long = 0,
-    @SerialName("base_node") val baseNode: String = "",
+    val baseCounter: Long = 0,
+    val baseNode: String = "",
+    /** The public key and the signature of the member this comes from; see [Identity.signValue]. */
+    val by: String = "",
+    val sig: String = "",
+    /** The hash of the value a tombstone left by an expiry had: the signature is still the one of that value. */
+    val was: String = "",
 ) {
     val deleted: Boolean get() = action == KVAction.DELETE
 }
@@ -251,13 +281,18 @@ data class ChatMessage(
      * from appearing to rewind its whole conversation.
      */
     val node: String = "",
+    /** The public key and the signature of the author; see [Identity.signChat]. */
+    val key: String = "",
+    val sig: String = "",
 )
 
-/** Asks an author to re-send its own broadcasts by sequence number. */
+/** Asks an author to re-send its broadcasts by sequence number, or, naming the author, somebody else with [CAP_HISTORY]. */
 @Serializable
 data class ChatPull(
     val from: String = "",
     val seqs: List<Long> = emptyList(),
+    /** The node id of the author, when it is not the one that is asked. */
+    val author: String = "",
 )
 
 /** Answers a [ChatPull]. */
@@ -271,10 +306,22 @@ data class ChatBacklog(
      * forever.
      */
     val unavailable: List<Long> = emptyList(),
+    /** That of the [ChatPull]. */
+    val author: String = "",
 )
 
 /** Bounds how many sequence numbers one [ChatPull] may name. */
 const val MAX_CHAT_PULL = 64
+
+/** The most lines of chat a node keeps, and the most a joiner is sent. */
+const val MAX_CHAT_HISTORY = 100_000
+
+/** A state answer in chunks has at most this much in each frame. */
+const val STATE_CHUNK_ENTRIES = 1000
+const val STATE_CHUNK_BYTES = 1 shl 20
+
+/** The size from which a file is only stored as a value when somebody confirms it: every node keeps a copy. */
+const val LARGE_FILE_BYTES = 8 shl 20
 
 object ChatKind {
     const val MESSAGE = ""
@@ -298,10 +345,32 @@ data class ChatEntry(
      *  only the address could not tell the tracker whose numbering a stored
      *  line belongs to, so the baseline would not survive a restart. */
     val node: String = "",
-)
+    /** Those of [ChatMessage], so that history proves itself too. */
+    val key: String = "",
+    val sig: String = "",
+) {
+    /** The line without its signature, of which one line can have several. */
+    fun bare() = copy(key = "", sig = "")
+
+    /** The broadcast it was made from. */
+    fun message() = ChatMessage(
+        sender = sender, nick = nick, text = text, ts = ts, action = kind == ChatKind.ACTION, seq = seq, node = node, key = key, sig = sig,
+    )
+}
 
 @Serializable
-data class StateRequest(val from: String = "")
+data class StateRequest(
+    val from: String = "",
+    /** What the joiner already holds, so that it is sent only what differs; see KeyTree.summary. */
+    val have: String = "",
+    /** It reads an answer in several frames, all but the last with [StateResponse.more]. */
+    val chunks: Boolean = false,
+    /** How much chat it keeps, and from when on it wants it. */
+    @SerialName("chat_lines") val chatLines: Int = 0,
+    @SerialName("chat_since") val chatSince: Long = 0,
+    /** The temporary key to seal the answer with, as the two may never have met. */
+    val session: String = "",
+)
 
 @Serializable
 data class StateResponse(
@@ -309,7 +378,36 @@ data class StateResponse(
     val chat: List<ChatEntry> = emptyList(),
     /** Typed values, apart from [kv] so that an older joiner does not store them as ordinary ones. */
     val typed: List<KVUpdate> = emptyList(),
+    /** Another part follows on the same stream. */
+    val more: Boolean = false,
 )
+
+/** See [Kind.CONFIRM]. */
+@Serializable
+data class Confirm(val from: String = "", val update: KVUpdate)
+
+/** What a peer did with a [Confirm]: one of [SAVED] and the others. */
+@Serializable
+data class Confirmed(
+    val from: String = "",
+    val id: String = "",
+    val state: String = "",
+    val reason: String = "",
+) {
+    companion object {
+        const val SAVED = "saved"
+
+        /** Saved in a way that survives a power cut. */
+        const val SYNCED = "synced"
+
+        /** Held, by a node that keeps nothing on disk. */
+        const val MEMORY = "memory"
+
+        /** It has a newer value for the key. */
+        const val SUPERSEDED = "superseded"
+        const val REFUSED = "refused"
+    }
+}
 
 @Serializable
 data class PeerGossip(
@@ -339,7 +437,56 @@ data class Hello(
     @SerialName("chat_seq") val chatSeq: Long = 0,
     /** What this node understands beyond the protocol's first release; see [CAP_TREE]. */
     val caps: List<String> = emptyList(),
+    /** Which member list this node goes by, empty when it checks nobody. */
+    val members: String = "",
+    /** Which write rules it goes by, "" when there never was one. */
+    val rules: String = "",
+    /** Which private rules it goes by, "" when there never was one. */
+    @SerialName("private") val privates: String = "",
+    /** The public half of its temporary key; see [Sessions]. */
+    val session: String = "",
+    /** Which pre-shared key it has, once that was changed. */
+    val key: KeyState? = null,
 )
+
+/** A pre-shared key's number and fingerprint. */
+@Serializable
+data class KeyState(val seq: Long = 0, val id: String = "")
+
+/** See [Kind.KEYS]. */
+@Serializable
+data class Keys(val from: String = "", val records: List<KeyRecord> = emptyList())
+
+/** See [Kind.JOIN]. */
+@Serializable
+data class Join(
+    val nick: String = "",
+    val node: String = "",
+    val rendezvous: Boolean = false,
+    /** The temporary key for the answer, so that whoever finds the code later cannot read it. */
+    val session: String = "",
+)
+
+/** Lets a device in, or says why not. */
+@Serializable
+data class Joined(
+    val refused: String = "",
+    val role: String = "",
+    /** The key from before any change; [bare] if there was none. */
+    val first: String = "",
+    val bare: Boolean = false,
+    val keys: List<KeyRecord> = emptyList(),
+    val admins: List<String> = emptyList(),
+    val seeds: List<String> = emptyList(),
+    val peers: List<String> = emptyList(),
+    val records: List<MemberRecord> = emptyList(),
+    val rules: List<WriteRule> = emptyList(),
+    @SerialName("private") val privates: List<PrivateRule> = emptyList(),
+)
+
+/** See [Kind.RENDEZVOUS]. [seed] is the address the node asked it at. */
+@Serializable
+data class Rendezvous(val seed: String = "", val members: String = "", val key: KeyState? = null, val session: String = "")
 
 @Serializable
 data class Goodbye(
@@ -369,6 +516,30 @@ data class KeyVersion(
 
 /** Advertised in [Hello.caps] by a node that understands [Kind.TREE]. */
 const val CAP_TREE = "tree"
+
+/** Opens sealed frames, which every version that has them says. */
+const val CAP_SEALED = "sealed"
+
+/** Opens frames that say which member sent them. */
+const val CAP_SIGNED = "signed"
+
+/** Gives out the chat lines of others, and reads a state in chunks. */
+const val CAP_HISTORY = "history"
+
+/** Answers [Kind.CONFIRM]. */
+const val CAP_CONFIRM = "confirm"
+
+/** Has [Typed.MAP]. */
+const val CAP_MAPS = "maps"
+
+/** Knows write rules and enforces them. */
+const val CAP_RULES = "rules"
+
+/** Encrypts what it writes under a private prefix. */
+const val CAP_PRIVATE = "private"
+
+/** Takes a new pre-shared key from the others. */
+const val CAP_KEYS = "keys"
 
 /** How many hex digits of a key's hash the comparison tree distinguishes. */
 const val TREE_DEPTH = 3
@@ -419,6 +590,10 @@ data class PullRequest(
 data class BootstrapRegister(
     val from: String = "",
     val nick: String = "",
+    /** Which member list and key the node goes by, and the address it asks at, for a rendezvous that checks members. */
+    val members: String = "",
+    val key: KeyState? = null,
+    val seed: String = "",
 )
 
 @Serializable
@@ -450,6 +625,8 @@ data class BootstrapRoster(
      * source port and that port means nothing. Compare hosts.
      */
     @SerialName("seen_at") val seenAt: String = "",
+    /** Why a rendezvous that checks members gives no list, or "": unsigned, waiting or removed. */
+    val refused: String = "",
 )
 
 /**

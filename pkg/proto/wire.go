@@ -6,20 +6,8 @@ import (
 	"unicode/utf8"
 )
 
-// Wire format for every rezoagwe packet — node-to-node *and* node-to-bootstrap:
-//
-//	byte[0]     = MessageKind
-//	byte[1..8]  = nonce
-//	byte[9..16] = unix timestamp (big endian)
-//	byte[17..48]= HMAC-SHA256 tag
-//	byte[49..]  = body (JSON)
-//
-// Framing, authentication and replay rejection live in codec.go. This file
-// only describes the message bodies.
-//
-// Wire version 2 dropped protobuf entirely: bootstrap used to speak raw
-// protobuf on its own unauthenticated path, which meant two framings, two
-// codecs, and no way to authenticate a REGISTER.
+// This file describes the message bodies, which are JSON. Framing, encryption
+// and replay rejection live in codec.go.
 
 type MessageKind byte
 
@@ -46,10 +34,25 @@ const (
 	KindTyped MessageKind = 15
 	// KindTree carries one step of a tree comparison (TreeDigest).
 	KindTree MessageKind = 16
+	// KindMembers carries administrators' decisions about members (Members).
+	KindMembers MessageKind = 17
+	// KindConfirm asks a peer to save something and say so (Confirm), and
+	// KindConfirmed is the answer. Both only ever travel over a stream.
+	KindConfirm   MessageKind = 18
+	KindConfirmed MessageKind = 19
 
 	KindBootstrapRegister MessageKind = 20
 	KindBootstrapDiscover MessageKind = 21
 	KindBootstrapRoster   MessageKind = 22
+
+	// KindKeys hands a member the pre-shared keys it does not have yet (Keys).
+	KindKeys MessageKind = 23
+	// KindJoin redeems an invitation, over a stream, and KindJoined answers it.
+	KindJoin   MessageKind = 24
+	KindJoined MessageKind = 25
+	// KindRendezvous is what a rendezvous that checks members says about itself
+	// (Rendezvous).
+	KindRendezvous MessageKind = 26
 )
 
 // String names the kind for logs and metrics labels.
@@ -89,12 +92,26 @@ func (k MessageKind) String() string {
 		return "typed"
 	case KindTree:
 		return "tree"
+	case KindMembers:
+		return "members"
+	case KindConfirm:
+		return "confirm"
+	case KindConfirmed:
+		return "confirmed"
 	case KindBootstrapRegister:
 		return "bootstrap_register"
 	case KindBootstrapDiscover:
 		return "bootstrap_discover"
 	case KindBootstrapRoster:
 		return "bootstrap_roster"
+	case KindKeys:
+		return "keys"
+	case KindJoin:
+		return "join"
+	case KindJoined:
+		return "joined"
+	case KindRendezvous:
+		return "rendezvous"
 	default:
 		return "unknown"
 	}
@@ -160,6 +177,42 @@ type KVUpdate struct {
 	// increment. Flat fields so that an ordinary update's bytes do not change.
 	BaseCounter uint64 `json:"base_counter,omitempty"`
 	BaseNode    string `json:"base_node,omitempty"`
+	// By and Sig are the public key and the signature, in base64, of the member
+	// this comes from, so that it proves itself whoever passes it on (signed.go).
+	By  string `json:"by,omitempty"`
+	Sig string `json:"sig,omitempty"`
+	// Was is the hash of the value a tombstone left by an expiry had, in hex: the
+	// signature is still the one of that value.
+	Was string `json:"was,omitempty"`
+}
+
+// The value of an update is written as text when it is valid UTF-8, and
+// otherwise in base64 beside "enc":"b64" (value.go).
+type plainKVUpdate KVUpdate
+
+type wireKVUpdate struct {
+	plainKVUpdate
+	Enc string `json:"enc,omitempty"`
+}
+
+func (u KVUpdate) MarshalJSON() ([]byte, error) {
+	w := wireKVUpdate{plainKVUpdate: plainKVUpdate(u)}
+	w.Value, w.Enc = EncodeValue(u.Value)
+	return json.Marshal(w)
+}
+
+func (u *KVUpdate) UnmarshalJSON(data []byte) error {
+	var w wireKVUpdate
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	value, err := DecodeValue(w.Value, w.Enc)
+	if err != nil {
+		return err
+	}
+	*u = KVUpdate(w.plainKVUpdate)
+	u.Value = value
+	return nil
 }
 
 // KVBatch carries several updates in one packet — used by anti-entropy, which
@@ -206,6 +259,10 @@ type ChatMessage struct {
 	// relayed line circulating; MaxChatHops is the backstop for when it
 	// cannot, not the primary bound.
 	Hops uint8 `json:"hops,omitempty"`
+	// Key and Sig are the author's public key and signature, in base64: the
+	// packet is signed by whoever forwarded it.
+	Key string `json:"key,omitempty"`
+	Sig string `json:"sig,omitempty"`
 }
 
 // MaxChatHops bounds forwarding. Three is past the diameter of any peer graph
@@ -223,6 +280,10 @@ type ChatPull struct {
 	// Seqs are the sender's sequence numbers this node is missing, bounded by
 	// MaxChatPull so one request stays one datagram.
 	Seqs []uint64 `json:"seqs"`
+	// Author asks for lines of somebody else, by node id, who does not answer or
+	// no longer has them. Their signature shows whose they are. Only a peer with
+	// CapHistory understands it; another would answer with its own lines.
+	Author string `json:"author,omitempty"`
 }
 
 // ChatBacklog answers a ChatPull.
@@ -235,6 +296,9 @@ type ChatBacklog struct {
 	// "gone", which is the difference between a gap that will heal and one
 	// that will not, and a receiver that is not told keeps asking forever.
 	Unavailable []uint64 `json:"unavailable,omitempty"`
+	// Author is that of the ChatPull. What is unavailable is then only so at the
+	// sender, and says nothing about the lines.
+	Author string `json:"author,omitempty"`
 }
 
 // MaxChatPull bounds how many sequence numbers one request may name.
@@ -242,7 +306,33 @@ const MaxChatPull = 64
 
 type StateRequest struct {
 	From string `json:"from"`
+	// Have summarises what the joiner already holds, so that it is sent only
+	// what differs: one level of its comparison tree, the 16-byte hashes in
+	// order, in base64. The level is known from the length. A responder that
+	// predates it sends the whole store, as it does when there is none.
+	Have string `json:"have,omitempty"`
+	// Chunks says that the joiner reads an answer in several frames, each a
+	// StateResponse, all but the last with More.
+	Chunks bool `json:"chunks,omitempty"`
+	// ChatLines is how much chat history the joiner keeps, and ChatSince the time
+	// from which it wants it. They count only with Chunks.
+	ChatLines int   `json:"chat_lines,omitempty"`
+	ChatSince int64 `json:"chat_since,omitempty"`
+	// Session is the joiner's temporary key, for the answer to be sealed with. The
+	// two may never have met.
+	Session string `json:"session,omitempty"`
 }
+
+// A state answer in chunks has at most this much in each frame, so that neither
+// side holds the whole store twice, a slow device gets on with a part before the
+// next one times out, and there is no size a store cannot have.
+const (
+	StateChunkEntries = 1000
+	StateChunkBytes   = 1 << 20
+)
+
+// MaxChatHistory is the most lines of chat a node can keep.
+const MaxChatHistory = 100_000
 
 type StateResponse struct {
 	// KV is the responder's full store as versioned entries (including
@@ -255,6 +345,32 @@ type StateResponse struct {
 	// Chat carries the responder's recent chat history so a joining node has
 	// context instead of an empty pane.
 	Chat ChatLog `json:"chat,omitempty"`
+	// More says that another StateResponse follows on the same stream.
+	More bool `json:"more,omitempty"`
+}
+
+// Confirm asks a peer to take an update, if it does not have it, and to save it.
+type Confirm struct {
+	From   string   `json:"from"`
+	Update KVUpdate `json:"update"`
+}
+
+// What a peer did with a Confirm.
+const (
+	ConfirmSaved      = "saved"      // it is in the peer's file
+	ConfirmSynced     = "synced"     // and would survive a power cut there
+	ConfirmMemory     = "memory"     // the peer keeps nothing on disk
+	ConfirmSuperseded = "superseded" // the peer has something newer for the key
+	ConfirmRefused    = "refused"    // Reason says why
+)
+
+// Confirmed answers a Confirm.
+type Confirmed struct {
+	From string `json:"from"`
+	// ID is the peer's node id, so that a peer known by two addresses counts once.
+	ID     string `json:"id"`
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ChatKind labels how an entry should be rendered.
@@ -288,6 +404,23 @@ type ChatEntry struct {
 	// only the address could not tell the tracker which author's numbering a
 	// stored line belongs to — and the baseline would not survive a restart.
 	Node string `json:"node,omitempty"`
+	// Key and Sig are those of ChatMessage, so that history proves itself too.
+	Key string `json:"key,omitempty"`
+	Sig string `json:"sig,omitempty"`
+}
+
+// Bare is the line without its signature, of which one line can have several.
+func (e ChatEntry) Bare() ChatEntry {
+	e.Key, e.Sig = "", ""
+	return e
+}
+
+// Message is the broadcast the entry was made from.
+func (e ChatEntry) Message() ChatMessage {
+	return ChatMessage{
+		Sender: e.Sender, Nick: e.Nick, Text: e.Text, TS: e.TS, Action: e.Kind == ChatAction,
+		Seq: e.Seq, Node: e.Node, Key: e.Key, Sig: e.Sig,
+	}
 }
 
 // ChatLog is a slice of entries that also accepts the wire-v1 form, where chat
@@ -361,10 +494,50 @@ type Hello struct {
 	// Caps names optional protocol features this node understands. A peer that
 	// sends none gets the older exchange in each case.
 	Caps []string `json:"caps,omitempty"`
+	// Members is the hash of the member list this node goes by, and empty when it
+	// has no administrators and so checks nobody.
+	Members string `json:"members,omitempty"`
+	// Rules is the hash of the write rules it goes by, empty when it has none.
+	Rules string `json:"rules,omitempty"`
+	// Private is the hash of the rules about private values it goes by.
+	Private string `json:"private,omitempty"`
+	// Session is the public half of its temporary key (session.go).
+	Session string `json:"session,omitempty"`
+	// Key is the newest pre-shared key it has, once that was changed.
+	Key *KeyState `json:"key,omitempty"`
 }
+
+// CapKeys means the node takes a new pre-shared key from the others (Keys).
+const CapKeys = "keys"
+
+// CapRules means the node knows write rules (WriteRule) and enforces them.
+const CapRules = "rules"
+
+// CapPrivate means that the node encrypts what is private (private.go).
+const CapPrivate = "private"
+
+// CapSigned means the node opens signed frames (Codec.UnderstandsSigned).
+const CapSigned = "signed"
 
 // CapTree means the node answers KindTree, and with it holds typed values.
 const CapTree = "tree"
+
+// CapHistory means the node answers a ChatPull for lines of somebody else.
+const CapHistory = "history"
+
+// CapConfirm means the node answers a Confirm.
+const CapConfirm = "confirm"
+
+// CapMaps means the node holds maps.
+const CapMaps = "maps"
+
+// LargeFileBytes is the size from which a file is only stored as a value when
+// that is confirmed: every node of the cluster keeps a copy, most in memory.
+const LargeFileBytes = 8 << 20
+
+// CapSealed means the node opens encrypted frames. It matters only in a Hello
+// that is not encrypted itself (Codec.Understands).
+const CapSealed = "sealed"
 
 // Goodbye is sent to every known peer when a node shuts down cleanly, so
 // peers drop it immediately instead of waiting for the stale-eviction timeout.
@@ -492,8 +665,8 @@ type FingerprintReply struct {
 const MaxFrameBytes = 64 << 20
 
 // frameReserve leaves room for everything in a KV frame that is not the value:
-// the key, the version, the expiry, the JSON around them, and the kind, nonce,
-// timestamp and authentication tag the codec wraps it all in.
+// the key, the version, the expiry, the JSON around them, and what the codec
+// wraps it all in.
 const frameReserve = 64 << 10
 
 // MaxReplicableValueBytes is the largest a value may be, measured as it will
@@ -595,6 +768,11 @@ const FingerprintBuckets = 16
 type BootstrapRegister struct {
 	From string `json:"from"`
 	Nick string `json:"nick,omitempty"`
+	// Members and Key are those of Hello, and Seed is the rendezvous as this node
+	// calls it. They are for one that checks members.
+	Members string    `json:"members,omitempty"`
+	Key     *KeyState `json:"key,omitempty"`
+	Seed    string    `json:"seed,omitempty"`
 }
 
 // BootstrapDiscover asks the rendezvous service for the current roster.
@@ -626,4 +804,23 @@ type BootstrapRoster struct {
 	// bound socket, so the port is right too; a stream is dialled with an
 	// ephemeral source port, so the port there means nothing. Compare hosts.
 	SeenAt string `json:"seen_at,omitempty"`
+	// Refused says why the asker gets no roster, or only the administrators: one of
+	// the constants below. Only a rendezvous that checks members sets it.
+	Refused string `json:"refused,omitempty"`
+}
+
+const (
+	RosterUnsigned = "unsigned" // it did not say which member it is
+	RosterWaiting  = "waiting"  // nobody decided about it
+	RosterRemoved  = "removed"
+)
+
+// Rendezvous is what a rendezvous that checks members answers a register with
+// when the node knows something it does not.
+type Rendezvous struct {
+	// Seed is that of the register.
+	Seed    string    `json:"seed,omitempty"`
+	Members string    `json:"members,omitempty"`
+	Key     *KeyState `json:"key,omitempty"`
+	Session string    `json:"session"`
 }

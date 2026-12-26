@@ -199,11 +199,13 @@ test('the HTTP gateway table in DESIGN.md matches the routes the Go server regis
   for (const m of go.matchAll(/mux\.HandleFunc\("(\w+) ([^"]+)"/g)) {
     routes.add(`${m[1]} ${m[2].replace(/\{[^}]+\}/, '{key}')}`);
   }
+  // The web page is not on the mux: it is served before the token is asked for.
+  if (/HasPrefix\(path, "\/ui\/"\)/.test(read('pkg/discovery/httpapi/web.go'))) routes.add('GET /ui/');
   const design = read('DESIGN.md');
   const table = design.slice(design.indexOf('## 8. HTTP gateway'), design.indexOf('## 9.'));
   const documented = new Set();
   for (const m of table.matchAll(/^\|\s*`(GET|PUT|POST|DELETE)`\s*\|\s*`([^`]+)`/gm)) {
-    documented.add(`${m[1]} ${m[2]}`);
+    documented.add(`${m[1]} ${m[2].replace(/\{[^}]+\}/, '{key}')}`);
   }
   // The table folds "GET /chat; POST sends" into one row, so it is a subset.
   for (const route of documented) {
@@ -347,9 +349,14 @@ test('DESIGN.md documents every flag the binaries define, and no others', () => 
     assert.ok(table, `DESIGN.md §15 has no table for ${heading}`);
     return new Set([...table.matchAll(/^\|\s*`-([a-z-]+)`/gm)].map((m) => m[1]));
   };
-  const defined = (file) => new Set(
-    [...read(file).matchAll(/flag\.\w+\("([a-z-]+)"/g)].map((m) => m[1]),
-  );
+  const defined = (file) => {
+    const src = read(file);
+    const names = [...src.matchAll(/flag\.\w+\("([a-z-]+)"/g)].map((m) => m[1]);
+    // pkg/secret defines these: a key, and the file it can be read from.
+    for (const m of src.matchAll(/secret\.NewFlag\(flag\.CommandLine, \w+, "([a-z-]+)"/g)) names.push(`${m[1]}-file`);
+    if (src.includes('secret.Accept(')) names.push('psk-accept', 'psk-accept-file');
+    return new Set(names);
+  };
 
   // Every binary the repository builds, not just the two that were here
   // first: rezoagwectl shipped with eight flags and no entry in this section
@@ -422,11 +429,11 @@ test('the chart names every message kind and contradicts none of the protocol', 
   }
 
   // Claims the chart used to make that the protocol outgrew.
-  for (const stale of [/protobuf/i, /no auth\b/i, /no anti-entropy/i, /Pre-PoC/i]) {
+  for (const stale of [/protobuf/i, /no auth\b/i, /plaintext/i, /wire v2/i, /no anti-entropy/i, /Pre-PoC/i]) {
     assert.ok(!stale.test(chart), `the chart still claims ${stale} — re-export it: make chart`);
   }
   // And the ones it must keep making, since they are the reason for the picture.
-  for (const claim of [/wire v2/i, /HMAC/i, /anti-entropy/i, /last-write-wins/i]) {
+  for (const claim of [/wire v3/i, /XAES-256-GCM/i, /anti-entropy/i, /last-write-wins/i]) {
     assert.match(chart, claim, 'the chart no longer explains how the protocol works');
   }
 });

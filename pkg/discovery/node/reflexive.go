@@ -124,17 +124,21 @@ func sameHost(advertised, observed string) bool {
 // That is not a failure — a seed may predate the field, or be unreachable —
 // and the caller keeps whatever it was going to advertise anyway.
 func ResolveAdvertise(cfg Config, timeout time.Duration) (string, error) {
+	cfg = cfg.saved()
 	cfg.applyDefaults()
 	_, port, err := net.SplitHostPort(cfg.NodeAddr)
 	if err != nil {
 		return "", fmt.Errorf("parse -node %q: %w", cfg.NodeAddr, err)
 	}
-	codec := pb.NewCodec(cfg.PSK, cfg.Cluster)
+	codec := cfg.codec(nil, false)
+	if k := cfg.keys; k != nil {
+		codec.SetKeys(cfg.Cluster, k.Current, k.Older, cfg.AcceptPSKs)
+	}
 	// No From: the address to advertise is the question being asked. Naming one
 	// registers it, and what stands here is the unresolved bind address — so
 	// every other node was handed a ":3137" that resolves to itself.
 	req := pb.BootstrapDiscover{}
-	pkt, err := codec.Encode(pb.KindBootstrapDiscover, req)
+	pkts, err := codec.Message(pb.KindBootstrapDiscover, req).Frames("")
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +148,13 @@ func ResolveAdvertise(cfg Config, timeout time.Duration) (string, error) {
 		if seed == "" {
 			continue
 		}
-		host, err := askSeed(seed, codec, pkt, timeout)
+		var host string
+		var err error
+		for _, pkt := range pkts {
+			if host, err = askSeed(seed, codec, pkt, timeout); err == nil {
+				break
+			}
+		}
 		if err != nil {
 			lastErr = err
 			continue

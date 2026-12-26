@@ -9,11 +9,13 @@
 //
 //   counter  [["node",added,removed],…]
 //   set      [[["node",seen],…],[["element",[["node",dot],…]],…]]
+//   map      [["field",count,"node","value"|null],…], null for a removed field
 
 const { compareWireStrings } = require('./wire');
 
 const TYPE_COUNTER = 'counter';
 const TYPE_SET = 'set';
+const TYPE_MAP = 'map';
 
 /** Bounds every number in a typed state. Go's MaxTypedCount. */
 const MAX_TYPED_COUNT = Number.MAX_SAFE_INTEGER;
@@ -34,7 +36,7 @@ class CountOverflow extends Error {
 
 /** Orders types, so replicas creating one key as different types agree. */
 function typeRank(type) {
-  return ['', TYPE_COUNTER, TYPE_SET].indexOf(type || '');
+  return ['', TYPE_COUNTER, TYPE_SET, TYPE_MAP].indexOf(type || '');
 }
 
 const bad = () => { throw new BadTypedState(); };
@@ -152,12 +154,56 @@ function mergeSets(a, b) {
   return { seen, items };
 }
 
+// ---- map: Map field → { count, node, value } ----------------------------------
+
+function parseMap(state) {
+  const m = new Map();
+  if (state === '') return m;
+  for (const r of parseArray(state)) {
+    row(r, 4);
+    const name = text(r[0]);
+    const f = { count: count(r[1]), node: text(r[2]), value: r[3] === null ? null : text(r[3]) };
+    if (f.count === 0 || m.has(name)) bad();
+    m.set(name, f);
+  }
+  return m;
+}
+
+const encodeMap = (m) => JSON.stringify(sorted(m).map((name) => {
+  const f = m.get(name);
+  return [name, f.count, f.node, f.value];
+}));
+
+/** Whether one write of a field beats another: later, then by node, then a value over none. */
+function over(f, held) {
+  if (f.count !== held.count) return f.count > held.count;
+  const byNode = compareWireStrings(f.node, held.node);
+  if (byNode !== 0) return byNode > 0;
+  if (f.value === null || held.value === null) return f.value !== null && held.value === null;
+  return compareWireStrings(f.value, held.value) > 0;
+}
+
+/** The count of the next write: over every field, so that a map only moves forward. */
+function nextCount(m) {
+  let top = 0;
+  for (const f of m.values()) top = Math.max(top, f.count);
+  if (top >= MAX_TYPED_COUNT) throw new CountOverflow();
+  return top + 1;
+}
+
+/** The fields that are there, as [name, value] in order. */
+function mapFields(state) {
+  const m = parseMap(state);
+  return sorted(m).filter((name) => m.get(name).value !== null).map((name) => [name, m.get(name).value]);
+}
+
 // ---- operations --------------------------------------------------------------
 
 /** Validates a state and returns its canonical form. Throws BadTypedState. */
 function normalizeTyped(type, state) {
   if (type === TYPE_COUNTER) return encodeCounter(parseCounter(state));
   if (type === TYPE_SET) return encodeSet(parseSet(state));
+  if (type === TYPE_MAP) return encodeMap(parseMap(state));
   return bad();
 }
 
@@ -172,14 +218,21 @@ function mergeTyped(type, a, b) {
     return encodeCounter(out);
   }
   if (type === TYPE_SET) return encodeSet(mergeSets(parseSet(a), parseSet(b)));
+  if (type === TYPE_MAP) {
+    const out = parseMap(a);
+    for (const [name, f] of parseMap(b)) if (!out.has(name) || over(f, out.get(name))) out.set(name, f);
+    return encodeMap(out);
+  }
   return bad();
 }
 
-/** What a reader sees: a counter's total, or a set's elements as a JSON array. */
+/** What a reader sees: a counter's total, a set's elements as a JSON array, or a map's fields as an object. */
 function renderTyped(type, state) {
   if (!type) return state;
   try {
     if (type === TYPE_SET) return JSON.stringify(sorted(parseSet(state).items));
+    // By hand: an object would put names that look like numbers first.
+    if (type === TYPE_MAP) return `{${mapFields(state).map(([n, v]) => `${JSON.stringify(n)}:${JSON.stringify(v)}`).join(',')}}`;
     // The total of several nodes can pass 2^53, where numbers stop being exact.
     let total = 0n;
     for (const [add, sub] of parseCounter(state).values()) total += BigInt(add) - BigInt(sub);
@@ -219,7 +272,42 @@ function removeFromSet(state, elem) {
   return s.items.delete(elem) ? encodeSet(s) : null;
 }
 
+/** Gives one field of a map a value. An empty state is a map without fields. */
+function setField(state, node, name, value) {
+  const m = parseMap(state);
+  m.set(name, { count: nextCount(m), node, value });
+  return encodeMap(m);
+}
+
+/** Removes a field; null when it is absent. */
+function removeField(state, node, name) {
+  const m = parseMap(state);
+  const held = m.get(name);
+  if (!held || held.value === null) return null;
+  m.set(name, { count: nextCount(m), node, value: null });
+  return encodeMap(m);
+}
+
+/**
+ * Whether state counts further for one writer than mine does. A writer that
+ * sees this of itself has lost operations it already published.
+ */
+function typedAhead(type, state, mine, writer) {
+  try {
+    if (type === TYPE_SET) return (parseSet(state).seen.get(writer) || 0) > (parseSet(mine).seen.get(writer) || 0);
+    if (type === TYPE_MAP) {
+      const held = parseMap(mine);
+      return [...parseMap(state)].some(([name, f]) => f.node === writer && (!held.has(name) || over(f, held.get(name))));
+    }
+    const theirs = parseCounter(state).get(writer) || [0, 0];
+    const ours = parseCounter(mine).get(writer) || [0, 0];
+    return theirs[0] > ours[0] || theirs[1] > ours[1];
+  } catch {
+    return false; // a broken state is the merge's to refuse
+  }
+}
+
 module.exports = {
-  TYPE_COUNTER, TYPE_SET, MAX_TYPED_COUNT, BadTypedState, CountOverflow,
-  typeRank, normalizeTyped, mergeTyped, renderTyped, incrementCounter, addToSet, removeFromSet,
+  TYPE_COUNTER, TYPE_SET, TYPE_MAP, MAX_TYPED_COUNT, BadTypedState, CountOverflow,
+  typeRank, normalizeTyped, mergeTyped, renderTyped, incrementCounter, addToSet, removeFromSet, setField, removeField, mapFields, typedAhead,
 };

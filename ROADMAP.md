@@ -21,30 +21,98 @@ sends shipped in **0.5.0**, together with the device round described under
 
 In the repository and not yet in a numbered release:
 
+- ✅ **Invitations** (item 8) in all three — one code or QR code lets one device in, once
+  (DESIGN §3.6, [manual](MANUAL.md#inviting-a-device)).
+- ✅ **Changing the pre-shared key in one step** (item 7) in all three — members get it by
+  themselves, also after having been away. **Nodes from before it stay on the old key**
+  (DESIGN §3.7, [manual](MANUAL.md#changing-the-key)).
+- ✅ **A rendezvous that knows the members** (item 8) in all three. **It answers no node that
+  is older or names no administrator** (DESIGN §3.8,
+  [manual](MANUAL.md#a-rendezvous-only-for-members)).
+- ✅ **Members** (item 8) in all three — every node signs what it sends; with
+  administrators, new nodes are approved, can be read-only, and can be removed one by one.
+  **Turning it on refuses nodes from before it**, so upgrade all of them first (DESIGN §3.3,
+  [manual](MANUAL.md#17-deciding-who-belongs)).
+- ✅ **Signed values** (item 8) in all three — each entry proves who wrote it, whoever passes
+  it on. **Once an administrator is named, values from before this version are not passed on
+  until somebody vouches for them** (DESIGN §3.4, [manual](MANUAL.md#who-wrote-a-value)).
+- ✅ **Write rules** (item 8) in all three — which members may change the keys under a
+  prefix, enforced by every node. **Nodes from before it do not obey them**, so upgrade all
+  of them first (DESIGN §3.5, [manual](MANUAL.md#who-may-change-which-keys)).
+- ✅ **Private values** (item 7) in all three — an administrator says which members can read the
+  values under a prefix; the other nodes hold them encrypted. **Nodes from before it do not
+  encrypt what they write**, so upgrade all of them first (DESIGN §3.9,
+  [manual](MANUAL.md#who-can-read-which-values)).
+- ✅ **Hooks** in the Go node — `-hooks` runs a command or calls a web address when keys change
+  (DESIGN §16.2, [manual](MANUAL.md#running-something-when-a-key-changes)).
+- ✅ **Watches survive a restart** (item 21) in the Go node, if it was stopped cleanly (DESIGN §16.1).
+- ✅ **Notifications, and starting by itself**, on the desktop and Android — messages to you,
+  devices that ask to join, keys you chose; at login or when the phone starts. The Android service
+  has no six-hour limit any more. **Not yet run on a device.**
+- ✅ **Temporary keys** (item 7) in all three — recorded packets cannot be read with a
+  pre-shared key learned later (DESIGN §3.1).
+- ✅ **A certificate the gateway makes itself** in the Go node — `-http-tls-cert auto`, and
+  `rezoagwectl -tls-pin` (DESIGN §8.3).
+- ✅ **Encrypted packets, and values of any bytes** (item 7) in all three — wire v3,
+  with a key that can be changed one node at a time. **Nodes from before it need
+  `-allow-unencrypted` on the new ones during the upgrade**, and key fingerprints
+  changed (DESIGN §3.1, §5.9,
+  [manual](MANUAL.md#15-encryption-and-changing-the-key)).
+- ✅ **Encrypted storage and exports** in all three — state, journals, the disk log,
+  rosters and snapshots under a storage key, exports under a password, and keys read
+  from files, the environment, the desktop's secret storage or the Android Keystore
+  (DESIGN §4.5, [manual](MANUAL.md#16-encrypted-storage)).
+- ✅ **Web page** in the Go node — `-web`, behind a token (DESIGN §8.2,
+  [manual](MANUAL.md#the-web-page)).
+- ✅ **Confirmed writes** (item 19) in all three — wait until other nodes have saved a
+  write, and see which (DESIGN §5.15, [manual](MANUAL.md#knowing-that-a-write-reached-others)).
+- ✅ **Maps, and files as values** in all three — different fields changed at once
+  are all kept. **A map cannot be written until every node knows maps** (DESIGN §5.10,
+  [manual](MANUAL.md#files)).
+- ✅ **Chat history** in all three — 5000 lines unless set otherwise, with search, and missed lines from
+  any node that still has them (DESIGN §4.4, §5.7).
+- ✅ **Large stores** (item 18) — pages by key that neither skip nor repeat, and state
+  sync in parts, in all three; measured with 100,000 keys and with slow peers (DESIGN §4.1, §7.1).
 - ✅ **Counters and sets** (item 1) in all three implementations — values that
   merge, so concurrent changes are all kept (DESIGN §5.10).
 - ✅ **Comparison tree** (item 10) in all three — anti-entropy costs what differs,
   not what is stored (DESIGN §5.11).
 - ✅ **Disk-backed storage** (item 22) in the Go node — `-durability disk` and
   `disk-sync` (DESIGN §4.4).
-- ✅ **State sync from several peers** — a joiner merges up to three stores.
+- ✅ **State sync from several peers** — a joiner merges up to three stores, and
+  each peer sends only what the joiner still lacks (DESIGN §4.1).
+- ✅ **Counters survive lost state** — a node that crashed, or was started from an
+  older state file, no longer repeats numbers its peers already hold (DESIGN §5.10).
+- ✅ **Versions survive it too** — the same node's next write skips past any version
+  it may have used before, so it cannot split the cluster (DESIGN §5.12).
+- ✅ **So does chat** — peers no longer drop that node's next lines as duplicates
+  (DESIGN §5.12).
+- ✅ **Automatic watch reconnect** (item 15) — `client.Follow` and
+  `rezoagwectl watch -reconnect` (DESIGN §5.13).
+- ✅ **State inspection and recovery** (item 17) — `rezoagwectl inspect` and
+  `recover`, for every storage format (DESIGN §14.4).
+- ✅ **Damage in the newest disk segment costs only itself** — intact records after
+  it are kept, and the log is copied aside first (DESIGN §4.4).
+- ✅ **Per-peer repair scheduling** (item 20) — a queue per peer, a shared byte rate
+  (`-repair-rate`, and in the apps' Settings) and queue diagnostics, in all three
+  (DESIGN §5.14).
+- ✅ **Restore jobs** (item 16) — restores of any size with progress, cancelling and
+  per-key results, in all three (DESIGN §14.5).
+- ✅ **Android restore preview** (item 14) — compare a backup and restore chosen keys.
 - ✅ **Retry after a failed save** — in all three.
 - ✅ **Storage limits in Settings** (item 13), with a list of what they affect.
 - ✅ **Desktop tray mode** (item 6).
 - ✅ **Shared vectors** — `testdata/vectors.json`, run by all three suites.
 
 Covered by automated tests, live runs between Go and each port included. Not yet
-run on a phone, and the tray not yet on a real desktop.
+run on a phone, and the tray and file dialogs not yet on a real desktop.
 
 ## Recommended next steps
 
 | Order | ID | Feature | Benefit | Effort |
 |---|---|---|---|---|
-| 1 | 15 | Automatic watch reconnect | Recover brief outages without custom client retry loops | M |
-| 2 | 14 | Android restore preview | Bring selected, guarded restore to the phone | M |
-| 3 | 16 | Inspectable restore jobs | Show progress and permit safe cancellation of large restores | M |
-| 4 | 17 | Journal inspection and recovery tool | Diagnose corrupt/missing files without hand-editing state | M |
-| 5 | 20 | Per-peer repair scheduling | Keep slow peers from monopolizing the repair budget | M |
+| 1 | 5 | Prefix-scoped state requests | Let a small client fetch only its part of a store | S |
+| 2 | 21 | Watch replay across restarts | Follow a node through its restarts without starting over | L |
 
 ## Shipped
 
@@ -837,9 +905,9 @@ The existing CAS semantics are already documented and tested.
 
 ### 3. Resumable watch — implemented in 0.5.0
 Bounded in-memory replay, process/prefix-bound SSE cursors, and explicit resnapshot
-signals now ship in the Go gateway/client. History does not survive restart.
+signals now ship in the Go gateway/client.
 See [watch operation](MANUAL.md#resumable-go-watches). Automatic reconnect and
-restart-surviving event history remain open as items 15 and 21.
+restart-surviving event history are items 15 and 21, both since implemented.
 
 ### 4. Mutation subscriptions in Kotlin and JavaScript — **M**
 Expose prefix-scoped per-key events with source, version, expiry and explicit
@@ -858,23 +926,18 @@ request would make a large store usable from a small client.
 
 ## Tier 3 — Security
 
-### 7. Encrypted payloads, and an encoding tag — **M–L**
-The frame is authenticated but the body is plaintext. Add AEAD — the nonce is
-already there. **Notes:** the codec change is contained; the coordination is
-not. It is a wire v3 bump across Go, Kotlin and JavaScript together, with a
-decision about whether v2 peers are refused or tolerated during a rollout.
-Sized for that, not for `codec.go`.
+### 7. Encrypted payloads, and an encoding tag — implemented
+XAES-256-GCM over the whole body, a passphrase made expensive to guess, a second
+accepted key for changing it, and `"enc":"b64"` for values that are not text, in all
+three. Nodes from before it are refused unless `-allow-unencrypted` is set. Between nodes
+that have met, temporary keys give forward secrecy. With administrators the key changes in
+one step (DESIGN §3.7), and values can be private to some members (DESIGN §3.9).
 
-Carry the **encoding tag** in the same bump. A value that is not valid UTF-8
-cannot cross a JSON wire intact and is now refused rather than mangled (§5.9),
-which is honest but still a refusal: a caller with bytes to store has to encode
-them. `"enc":"b64"` on `KVUpdate` would carry them. It is a one-field change
-and a three-implementation rollout, so it rides with the one already planned
-rather than spending a second one.
-
-### 8. Per-node keys — **L**
-One shared psk means any member can impersonate any other. Per-node keypairs
-with signed Hellos would close that.
+### 8. Per-node keys — implemented
+Every packet, chat line and stored value is signed by the node it is from, and
+administrators decide who belongs (DESIGN §3.3, §3.4) and who may change which keys
+(DESIGN §3.5). Devices come in with invitations (DESIGN §3.6), and a rendezvous can serve
+members alone (DESIGN §3.8).
 
 ## Tier 4 — Scale
 
@@ -892,12 +955,10 @@ slice of the keyspace to under a microsecond for all of it. The consistency chec
 still reads the whole store: `Fingerprint` costs about 71 ms there, and could use
 the tree before it runs on a timer.
 
-### 11. Backpressure on repair traffic — foundation implemented
-Two active repair sends are allowed per node; Go also queues up to 16 jobs.
-Oversized values are skipped using advertised peer limits, and deferred work is
-retried by anti-entropy. This does not impose byte-rate limits, per-peer fairness,
-or limits on every state-sync and ordinary write path. Remaining scheduling work
-is item 20.
+### 11. Backpressure on repair traffic — implemented
+Values a peer would refuse are skipped using the limits it advertises. Queues per
+peer and the shared byte rate came with item 20. Ordinary writes and state sync are
+not limited.
 
 ### 12. Structured logging — **S**
 `-logfile` writes logrus text. JSON lines with the node id would make a
@@ -911,59 +972,45 @@ multi-node run greppable.
 Both Settings screens have the two limits. Applying them lists stored values and
 peers they would affect, needs no restart, and deletes nothing.
 
-### 14. Android restore preview — **M**, recommended
-Add file-picker backup inspection, before/after values, selected-key apply and
-explicit cross-cluster/delete-missing options. Reuse exact-state guards and keep
-selection across rotation. Done when concurrent edits are skipped and the result
-separates local application from peer convergence; the current Import remains a
-version-merge operation, not a guarded restore wizard.
+### 14. Android restore preview — implemented
+Settings → Restore from a backup: before and after values, chosen keys, explicit
+cross-cluster and delete-missing options, and the same exact-state guards. Import
+remains a merge by version. Not yet run on a phone.
 
-### 15. Automatic watch reconnect — **M**, recommended
-Add a client helper with cancellation, bounded exponential backoff with jitter,
-and tracking of the last fully applied cursor. On `resnapshot_required`, replace
-the baseline explicitly and report the reset. Done when disconnect/replay tests
-show no silent gaps and retries stop immediately when cancelled. Keep the current
-manual `WatchFrom` API available.
+### 15. Automatic watch reconnect — implemented
+`client.Follow` reconnects with bounded, jittered backoff, resumes past the last
+event that was handled, and marks a baseline that had to be replaced. The manual
+`Watch` and `WatchFrom` remain. See DESIGN §5.13.
 
-### 16. Inspectable restore jobs — **M**, recommended
-Offer progress, a per-key result view, cancellation between keys, and exportable
-results for restores larger than one selected batch. A cancelled operation must
-report already-applied writes; it must not promise rollback. Keep jobs bound to
-the source profile and reject expired previews. Saved review files may contain
-values, so make their storage/export explicit.
+### 16. Inspectable restore jobs — implemented
+See DESIGN §14.5. Jobs are kept in memory; one that survives a restart would need
+its plan, values included, on disk.
 
-### 17. Journal inspection and recovery tool — **M**, recommended
-Provide read-only checkpoint/WAL validation, checksum/offset diagnostics and a
-list of intact records. An explicit recovery action should write a separate
-candidate state and preserve originals. Done when missing checkpoints and corrupt
-complete records produce actionable errors, with no claim that delta-only state
-can reconstruct omitted checkpoint values.
+### 17. State inspection and recovery — implemented
+`rezoagwectl inspect` checks a stopped node's state file, journal or disk log
+without changing it; `recover` writes what can be read to a new file. See DESIGN
+§14.4. The files of the Android app are not covered separately.
 
-### 18. Stable key pagination and indexed search — **M**
-Add cursor-based listing with a defined snapshot/revision lifetime and expiry
-response, plus a key index to avoid sorting the full store for each page. Keep
-full values on demand. Done when concurrent inserts/deletes cannot silently skip
-or repeat keys within a valid snapshot and retained snapshots have byte/time caps.
-The current offset pages remain live views.
+### 18. Stable key pagination and indexed search — implemented
+Pages continue after a key, not at a number, over an index of the keys in order, so
+changes in between neither hide nor repeat a key that stays. No snapshot is held, so
+nothing expires; a key added behind the place already read is not seen. A search still
+looks at every key name, up to 100,000 for one page. See DESIGN §8 and §7.1.
 
-### 19. Replication acknowledgement options — **L**, design first
-Allow callers to request explicit durable acknowledgement from a stated number
-of replicas, reporting which peers acknowledged and what a timeout means. Define
-membership, retry/idempotency and version semantics before implementation. An
-acknowledged write is still not consensus, linearizability or exclusive ownership.
-Do not overload the existing local `-durable` guarantee.
+### 19. Replication acknowledgement options — implemented
+Other nodes save the value and say so; see DESIGN §5.15. It is a count of copies, not
+consensus, linearizability or exclusive ownership.
 
-### 20. Per-peer repair scheduling and transfer budgets — **M**, recommended
-Add fair per-peer queues, byte-rate limits and cancellation/timeouts, with queue
-age, deferred bytes and throughput diagnostics. Extend budgeting to state sync
-where needed. Done when a slow peer cannot starve other peers and heartbeat
-latency remains bounded in repeatable constrained-bandwidth tests.
+### 20. Per-peer repair scheduling and transfer budgets — implemented
+Each peer has its own repair queue; all share an optional byte rate, by bytes. Peers
+that depart have their transfers cut off, and diagnostics show queue age, deferred
+entries and throughput. See DESIGN §5.14. State sync is not limited: it is one
+transfer that the joining node asked for, over TCP.
 
-### 21. Watch replay across restarts — **L**, optional
-Persist an event log with stable cursor epochs, prefix scope and retention caps.
-Design it separately from the state WAL, which stores coalesced deltas rather than
-every event. Done when checkpoint/rotation/restart tests preserve resume semantics
-and expired cursors still trigger an explicit resnapshot.
+### 21. Watch replay across restarts — implemented for clean restarts
+The recent events are kept when a node stops, and used if its store is unchanged (DESIGN §16.1).
+After a crash watchers still take a new snapshot. An event log written as things happen would
+cover that too, at the cost of a write for every event; worth it only if somebody needs it.
 
 ### 22. Disk-backed storage — implemented in the Go node
 `-durability disk` and `disk-sync` (DESIGN §4.4). Keys still live in memory, and
@@ -974,8 +1021,8 @@ only for a measured dataset that needs it there.
 
 - Fault-injection and physical power-loss testing for journal/checkpoint fsync
   behavior on supported filesystems; automated unit tests do not establish this.
-- Sustained large-store, network-partition and slow-peer load runs with measured
-  memory, convergence time and heartbeat latency.
+- Sustained load runs over hours, with network partitions. Single runs with a large store
+  and slow peers are measured (DESIGN §7.1), on one computer.
 - Android device walkthroughs for durability settings, profile switches,
   import/export and future restore UI, including rotation and process recreation.
 

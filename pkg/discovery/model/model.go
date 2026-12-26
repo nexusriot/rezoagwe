@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // chatRing bounds the in-memory (and persisted) chat history.
@@ -47,6 +49,10 @@ type Config struct {
 	Nick          string
 	DataPath      string // "" disables persistence
 	Durability    string
+	// ChatHistory is how many lines of chat are kept beyond the recent ones.
+	ChatHistory int
+	// Vault encrypts what is stored. Nil stores it as it is.
+	Vault *vault.Vault
 }
 
 // Model owns a node's local state: its identity, its KV replica, who its peers
@@ -84,16 +90,27 @@ type Model struct {
 	// anywhere unless this is reported: the log is discarded without -logfile,
 	// and the file that was the evidence is gone.
 	LoadError string
+	// ChatError is why some of the older chat could not be read.
+	ChatError string
 
 	nickMu   sync.RWMutex
 	nodeNick string
 
 	chatMu  sync.Mutex
 	chatLog []pb.ChatEntry
+	// chatKeep is how many lines are kept when that is more than chatRing, and
+	// chatFile where, if anywhere (chathistory.go). chatFull says that what other
+	// nodes had of the conversation has been fetched.
+	chatKeep int
+	chatFile *chatFile
+	chatFull bool
 	// chatSeq is how many broadcasts this node has sent, persisted alongside
 	// the identity it counts against.
 	chatSeq uint64
+	// chatSkipped says that chatSeq has had its fresh start. See writer.go.
+	chatSkipped bool
 
+	saveMu     sync.Mutex // SaveNow
 	persistMu  sync.Mutex
 	persistGen uint64
 	persister  *Persister
@@ -105,7 +122,19 @@ type Model struct {
 	flushDone chan struct{}
 }
 
+// NewModel is Open for a state that cannot be locked.
 func NewModel(cfg Config) *Model {
+	m, err := Open(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+// Open builds a model from the state at cfg.DataPath. It fails only when that is
+// encrypted and cfg.Vault does not open it: starting empty would throw away a
+// state that is perfectly good, for want of a key.
+func Open(cfg Config) (*Model, error) {
 	nick := cfg.Nick
 	if nick == "" {
 		nick = "anon"
@@ -129,11 +158,16 @@ func NewModel(cfg Config) *Model {
 		m.persister = NewPersister(cfg.DataPath)
 		if cfg.Durability != "" {
 			if err := m.persister.SetDurability(cfg.Durability); err != nil {
-				panic(err)
+				return nil, err
 			}
 		}
+		m.persister.vault = cfg.Vault
+		m.persister.health.Encrypted = cfg.Vault.Seals()
 		var err error
 		state, found, err = m.persister.Load()
+		if errors.Is(err, vault.ErrLocked) {
+			return nil, err
+		}
 		if err != nil {
 			log.Errorf("load persisted state from %s: %s", cfg.DataPath, err)
 			m.LoadError = err.Error()
@@ -151,13 +185,29 @@ func NewModel(cfg Config) *Model {
 	}
 
 	m.Store = NewKVStore(m.NodeID)
+	writer := ""
+	if m.persister != nil {
+		writer = takeWriter(cfg.DataPath, state, found)
+	}
+	// With no state there is a new identity, and nothing published under it.
+	behind := found && writer == ""
+	if writer == "" {
+		writer = newWriterID()
+	}
+	m.Store.SetWriter(writer, behind)
 	if found {
 		m.Store.LoadState(state)
-		m.chatLog = append(m.chatLog, state.Chat...)
 		m.chatSeq = state.ChatSeq
+		if behind {
+			// At once rather than with the next line, so that heartbeats give
+			// the peers the new run's start and its first line can be missed.
+			m.chatSeq, m.chatSkipped = freshStart(m.chatSeq, time.Now()), true
+		}
 		log.Debugf("loaded %d entries (clock=%d) and %d chat lines from %s",
 			len(state.Entries), state.Clock, len(state.Chat), cfg.DataPath)
 	}
+	m.chatKeep = min(cfg.ChatHistory, pb.MaxChatHistory)
+	m.openChat(state.Chat)
 	if m.persister != nil && m.persister.disk != nil {
 		m.Store.attachDisk(m.persister.disk)
 	}
@@ -170,11 +220,12 @@ func NewModel(cfg Config) *Model {
 		// A freshly generated identity has to reach disk even before the first
 		// write, or a restart before any write would mint another one. This one
 		// is synchronous: there may be no second write to coalesce it with.
-		if !found || state.NodeID != m.NodeID {
+		// So does a state that is not stored the way it should be from now on.
+		if !found || state.NodeID != m.NodeID || m.persister.outdated() {
 			m.Flush()
 		}
 	}
-	return m
+	return m, nil
 }
 
 // flushLoop rewrites the state file at most once per flushInterval, however
@@ -226,6 +277,9 @@ func (bn *Model) Close() {
 		// the loop's select, so "was anything pending?" is not answerable here.
 		// One write on shutdown is cheaper than reasoning about that race.
 		bn.writeState()
+		if h := bn.persister.Health(); h.Error == "" && !h.Pending {
+			bn.leaveWriter()
+		}
 		bn.persister.close()
 	})
 }
@@ -252,6 +306,28 @@ func (bn *Model) FlushDurable() error {
 	epoch := bn.persister.Epoch()
 	bn.writeState()
 	return bn.persister.durableSince(epoch)
+}
+
+// ErrNotPersistent means that this node keeps nothing on disk.
+var ErrNotPersistent = errors.New("this node keeps nothing on disk")
+
+// SaveNow writes everything changed so far and says whether it was synced to disk
+// too. Callers that come at the same time share one write.
+func (bn *Model) SaveNow() (synced bool, err error) {
+	if bn.persister == nil {
+		return false, ErrNotPersistent
+	}
+	epoch := bn.persister.Epoch()
+	bn.saveMu.Lock()
+	defer bn.saveMu.Unlock()
+	written, synced, _ := bn.persister.saved(epoch)
+	if !written {
+		bn.writeState()
+		if written, synced, err = bn.persister.saved(epoch); err == nil && !written {
+			err = errors.New("the state is not being saved")
+		}
+	}
+	return synced, err
 }
 
 // Nick returns this node's current nickname.
@@ -666,6 +742,19 @@ func (bn *Model) NextChatSeq() uint64 {
 	return bn.chatSeq
 }
 
+// CheckChatSeq looks through lines a peer holds for one of this node's own that
+// it does not know it said, and starts a new run of numbers if there is one.
+// Once is enough, and two nodes sharing an identity would never stop.
+func (bn *Model) CheckChatSeq(entries []pb.ChatEntry) {
+	bn.chatMu.Lock()
+	defer bn.chatMu.Unlock()
+	for _, e := range entries {
+		if e.Node == bn.NodeID && e.Seq > bn.chatSeq && !bn.chatSkipped {
+			bn.chatSeq, bn.chatSkipped = freshStart(max(bn.chatSeq, min(e.Seq, MaxVersionCounter)), time.Now()), true
+		}
+	}
+}
+
 // OwnChat returns this node's own broadcasts with the named sequence numbers,
 // and the ones it no longer holds because the ring has moved past them.
 //
@@ -712,22 +801,9 @@ func (bn *Model) OwnChat(self, selfID string, seqs []uint64) (found []pb.ChatEnt
 // for.
 func (bn *Model) InsertChat(entry pb.ChatEntry) {
 	bn.chatMu.Lock()
-	i := len(bn.chatLog)
-	for i > 0 {
-		prev := bn.chatLog[i-1]
-		older := prev.TS < entry.TS ||
-			(prev.TS == entry.TS && !(prev.Sender == entry.Sender && prev.Seq > entry.Seq))
-		if older {
-			break
-		}
-		i--
-	}
-	bn.chatLog = append(bn.chatLog, pb.ChatEntry{})
-	copy(bn.chatLog[i+1:], bn.chatLog[i:])
-	bn.chatLog[i] = entry
-	if len(bn.chatLog) > chatRing {
-		bn.chatLog = bn.chatLog[len(bn.chatLog)-chatRing:]
-	}
+	bn.placeChatLocked(entry)
+	bn.noteChatLocked(entry)
+	bn.trimChatLocked()
 	bn.chatMu.Unlock()
 	bn.Persist()
 }
@@ -735,19 +811,17 @@ func (bn *Model) InsertChat(entry pb.ChatEntry) {
 func (bn *Model) AppendChat(entry pb.ChatEntry) {
 	bn.chatMu.Lock()
 	bn.chatLog = append(bn.chatLog, entry)
-	if len(bn.chatLog) > chatRing {
-		bn.chatLog = bn.chatLog[len(bn.chatLog)-chatRing:]
-	}
+	bn.noteChatLocked(entry)
+	bn.trimChatLocked()
 	bn.chatMu.Unlock()
 	bn.Persist()
 }
 
+// ChatLog returns the recent conversation, oldest first; ChatPage has the rest.
 func (bn *Model) ChatLog() []pb.ChatEntry {
 	bn.chatMu.Lock()
 	defer bn.chatMu.Unlock()
-	out := make([]pb.ChatEntry, len(bn.chatLog))
-	copy(out, bn.chatLog)
-	return out
+	return slices.Clone(bn.chatLog[max(0, len(bn.chatLog)-chatRing):])
 }
 
 // PrependChat inserts synced history ahead of the lines already in the log,
@@ -755,10 +829,17 @@ func (bn *Model) ChatLog() []pb.ChatEntry {
 // the peer's lines come first, then whatever this node logged locally (its own
 // "joined" observations) while the state sync was in flight.
 func (bn *Model) PrependChat(history []pb.ChatEntry) {
-	if len(history) == 0 {
-		return
-	}
 	bn.chatMu.Lock()
+	changed := bn.mergeChatLocked(history)
+	bn.trimChatLocked()
+	bn.chatMu.Unlock()
+	if changed {
+		bn.Persist()
+	}
+}
+
+// mergeChatLocked adds what a history has over the log, and says if it did.
+func (bn *Model) mergeChatLocked(history []pb.ChatEntry) bool {
 	// A snapshot repeats history this node may already hold — a joiner that syncs
 	// from two peers is handed the same conversation twice, and asking one peer
 	// again is enough on its own. Appending it wholesale showed every line as many
@@ -772,30 +853,26 @@ func (bn *Model) PrependChat(history []pb.ChatEntry) {
 	// next state sync — silently, and from the persisted log.
 	held := make(map[pb.ChatEntry]int, len(bn.chatLog))
 	for _, e := range bn.chatLog {
-		held[e]++
+		held[e.Bare()]++
 	}
 	offered := make(map[pb.ChatEntry]int, len(history))
 	for _, e := range history {
-		offered[e]++
+		offered[e.Bare()]++
 	}
 	merged := append(make([]pb.ChatEntry, 0, len(bn.chatLog)+len(history)), bn.chatLog...)
 	for _, e := range history {
-		if offered[e] > held[e] {
+		if b := e.Bare(); offered[b] > held[b] {
 			merged = append(merged, e)
-			held[e]++
+			bn.noteChatLocked(e)
+			held[b]++
 		}
 	}
 	if len(merged) == len(bn.chatLog) {
-		bn.chatMu.Unlock()
-		return
+		return false
 	}
 	sort.SliceStable(merged, func(i, j int) bool { return merged[i].TS < merged[j].TS })
-	if len(merged) > chatRing {
-		merged = merged[len(merged)-chatRing:]
-	}
 	bn.chatLog = merged
-	bn.chatMu.Unlock()
-	bn.Persist()
+	return true
 }
 
 // SyncsToDisk reports whether a completed save has reached the disk itself.

@@ -61,8 +61,24 @@ data class ChatGapStat(
     val recovered: Long = 0,
 )
 
-/** One request to make: which author, where it lives, and which lines to ask for. */
-data class ChatPullPlan(val addr: String, val seqs: List<Long>)
+/**
+ * The distance from which a jump means that the author came back from a loss and
+ * started a new run of numbers ([freshStart]), not that this many lines are missing.
+ */
+private const val CHAT_RUN_JUMP = 1L shl 16
+
+/**
+ * Where the gap between [last] and a higher [seq] begins. Across the start of a
+ * new run only the lines of that run count: the numbers skipped were never used.
+ */
+private fun firstMissing(last: Long, seq: Long): Long =
+    if (seq - last in 0 until CHAT_RUN_JUMP) last + 1 else seq - seq % RUN_ALIGN + 1
+
+/** What to ask for of one author: [seqs] of itself at [addr], and [others] of somebody else who may have them. */
+data class ChatPullPlan(val addr: String, val seqs: List<Long>, val others: List<Long> = emptyList(), val author: String = "")
+
+/** The requests to make, and how many lines were given up on just now. */
+data class ChatPulls(val plans: List<ChatPullPlan>, val lost: Int)
 
 /**
  * Whether a logged line is one this node wrote, and may therefore serve from a
@@ -93,7 +109,15 @@ private class ChatSenderState(
     var recovered: Long = 0,
     /** Orders authors by how recently anything was heard about them. */
     var touched: Long = 0,
-)
+    /** Those of [missing] that the author no longer has. */
+    val gone: MutableSet<Long> = mutableSetOf(),
+) {
+    /** Stops waiting for a line, and says whether it did wait. */
+    fun drop(seq: Long): Boolean {
+        gone.remove(seq)
+        return missing.remove(seq) != null
+    }
+}
 
 /**
  * Follows every author's sequence, independently of the engine, so the rules
@@ -156,7 +180,7 @@ class ChatTracker {
                     return ChatOutcome.ACCEPT
                 }
                 m.seq > st.last + 1 -> {
-                    markMissing(st, st.last + 1, m.seq - 1)
+                    markMissing(st, firstMissing(st.last, m.seq), m.seq - 1)
                     st.last = m.seq
                     return ChatOutcome.ACCEPT
                 }
@@ -164,7 +188,7 @@ class ChatTracker {
 
             // At or below the high-water mark: either the gap we asked for, or
             // a line already held.
-            if (st.missing.remove(m.seq) != null) {
+            if (st.drop(m.seq)) {
                 st.recovered++
                 return ChatOutcome.FILLED_GAP
             }
@@ -202,7 +226,7 @@ class ChatTracker {
         if (st.missing.size <= MAX_TRACKED_GAPS) return
         val drop = st.missing.keys.sorted().take(st.missing.size - MAX_TRACKED_GAPS)
         for (s in drop) {
-            st.missing.remove(s)
+            st.drop(s)
             st.lost++
         }
     }
@@ -234,7 +258,7 @@ class ChatTracker {
                 continue
             }
             if (e.sender.isNotEmpty() && st.addr.isEmpty()) st.addr = e.sender
-            if (st.missing.remove(e.seq) != null) st.recovered++
+            if (st.drop(e.seq)) st.recovered++
             if (e.seq > st.last) st.last = e.seq
         }
     }
@@ -264,7 +288,7 @@ class ChatTracker {
         if (addr.isNotEmpty()) st.addr = addr
         touch(st)
         if (seq <= st.last) return@synchronized
-        markMissing(st, st.last + 1, seq)
+        markMissing(st, firstMissing(st.last, seq), seq)
         st.last = seq
     }
 
@@ -273,16 +297,26 @@ class ChatTracker {
      * names. A gap asked for [MAX_PULL_ATTEMPTS] times without ever being
      * answered is given up on here — an author that is simply gone would
      * otherwise be asked for the same line on every tick forever.
+     *
+     * Others are asked too once the author has not answered the first time, and
+     * at once when it cannot: when it is no peer now or said that the line is
+     * gone. [canAsk], given the author and its address, says whether there are
+     * any; a gap nobody can be asked about waits.
      */
-    fun pullPlans(): List<ChatPullPlan> = synchronized(lock) {
+    fun pullPlans(isPeer: (String) -> Boolean = { true }, canAsk: (String, String) -> Boolean = { _, _ -> false }): ChatPulls = synchronized(lock) {
         val plans = mutableListOf<ChatPullPlan>()
-        for (st in senders.values) {
-            if (st.addr.isEmpty() || st.missing.isEmpty()) continue
+        var lost = 0
+        for ((author, st) in senders) {
+            if (st.missing.isEmpty()) continue
+            val there = st.addr.isNotEmpty() && isPeer(st.addr)
+            val elsewhere = canAsk(author, st.addr)
+            if (!there && !elsewhere) continue
             val seqs = mutableListOf<Long>()
             for ((s, attempts) in st.missing.entries.toList()) {
-                if (attempts >= MAX_PULL_ATTEMPTS) {
-                    st.missing.remove(s)
+                if (attempts >= MAX_PULL_ATTEMPTS || (s in st.gone && !elsewhere)) {
+                    st.drop(s)
                     st.lost++
+                    lost++
                 } else {
                     seqs += s
                 }
@@ -290,11 +324,19 @@ class ChatTracker {
             if (seqs.isEmpty()) continue
             seqs.sort()
             val asking = seqs.take(MAX_CHAT_PULL)
-            for (s in asking) st.missing[s] = (st.missing[s] ?: 0) + 1
-            plans += ChatPullPlan(st.addr, asking)
+            plans += ChatPullPlan(
+                addr = st.addr,
+                seqs = asking.filter { there && it !in st.gone },
+                others = asking.filter { elsewhere && (!there || it in st.gone || st.missing.getValue(it) > 0) },
+                author = author,
+            )
+            for (s in asking) st.missing[s] = st.missing.getValue(s) + 1
         }
-        plans.sortedBy { it.addr }
+        ChatPulls(plans.sortedBy { it.addr }, lost)
     }
+
+    /** Whether a line of an author is missing here. */
+    fun waiting(author: String, seq: Long): Boolean = synchronized(lock) { senders[author]?.missing?.containsKey(seq) == true }
 
     /**
      * Whether this node is waiting for exactly this line from exactly this
@@ -308,9 +350,8 @@ class ChatTracker {
      * silencing them, permanently and silently, through the mechanism built to
      * stop chat going missing.
      *
-     * The address has to match too. Only the author can be sure what its own
-     * seq 7 was; a copy from anyone else is hearsay, which the serving side
-     * already refuses to hand out.
+     * The address has to match too: a line that does not prove itself is taken
+     * from its author only. See [waiting] for one that does.
      */
     fun expecting(author: String, addr: String, seq: Long): Boolean = synchronized(lock) {
         val st = senders[author] ?: return false
@@ -319,16 +360,14 @@ class ChatTracker {
     }
 
     /**
-     * Records lines the author says it no longer holds. This is what turns
-     * "still waiting" into "gone": without it a receiver asks for the same
-     * rotated-out line until it gives up on a counter, and reports a gap that
-     * could still heal when it cannot.
+     * Records lines the author says it no longer holds, so that it is not asked
+     * again. Only somebody else can have them now ([pullPlans]).
      */
     fun markUnavailable(addr: String, seqs: List<Long>) = synchronized(lock) {
         for (st in senders.values) {
             if (st.addr != addr) continue
             for (s in seqs) {
-                if (st.missing.remove(s) != null) st.lost++
+                if (s in st.missing) st.gone.add(s)
             }
         }
     }

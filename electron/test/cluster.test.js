@@ -9,6 +9,7 @@ const { BootstrapServer } = require('../src/core/bootstrap-server');
 const { MemNetwork } = require('../src/net/mem');
 const { MAX_DATAGRAM_PAYLOAD } = require('../src/net/udp');
 const W = require('../src/proto/wire');
+const { settle: turns } = require('./settle');
 
 /**
  * A whole cluster in one process, over an in-memory network with configurable
@@ -59,7 +60,7 @@ async function link(a, b) {
 }
 
 /** Lets the in-memory network drain: delivery is scheduled, not synchronous. */
-const settle = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+const settle = (ms = 30) => turns(ms);
 
 test('a write reaches a peer', async () => {
   const c = cluster();
@@ -911,7 +912,7 @@ test('an author says when a line is beyond recovery', async () => {
   b.chatGaps.observe({ sender: a.addr, node: a.nodeId, seq: 3, text: 'later' });
   await b.pullChatGaps();
   await settle();
-  await settle();
+  await b.pullChatGaps(); // with nobody else to ask, that was the answer
 
   assert.ok(b.metrics.chatLost > 0, 'the author never said the line was gone');
   const stat = b.chatGapStats()[0];

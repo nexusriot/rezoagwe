@@ -1,6 +1,7 @@
 package com.nexusriot.rezoagwe
 
 import com.nexusriot.rezoagwe.core.ChatOutcome
+import com.nexusriot.rezoagwe.core.ChatPulls
 import com.nexusriot.rezoagwe.core.ChatTracker
 import com.nexusriot.rezoagwe.core.MAX_PULL_ATTEMPTS
 import com.nexusriot.rezoagwe.core.MAX_TRACKED_AUTHORS
@@ -46,7 +47,7 @@ class ChatSeqTest {
         tr.observe(msg("a", 4))
 
         assertEquals(2, tr.outstanding())
-        val plans = tr.pullPlans()
+        val plans = tr.pullPlans().plans
         assertEquals(1, plans.size)
         assertEquals("10.0.0.2:3137", plans[0].addr)
         assertEquals(listOf(2L, 3L), plans[0].seqs)
@@ -107,7 +108,7 @@ class ChatSeqTest {
         assertEquals(0, tr.outstanding())
 
         tr.observe(ChatMessage(sender = "10.0.0.2:4000", node = "a", seq = 4))
-        assertEquals("10.0.0.2:4000", tr.pullPlans().single().addr)
+        assertEquals("10.0.0.2:4000", tr.pullPlans().plans.single().addr)
     }
 
     @Test
@@ -120,7 +121,7 @@ class ChatSeqTest {
             )
         }
         assertEquals(0, tr.outstanding())
-        assertTrue(tr.pullPlans().isEmpty())
+        assertTrue(tr.pullPlans().plans.isEmpty())
     }
 
     /** "Gone" and "still waiting" are different answers. */
@@ -131,8 +132,11 @@ class ChatSeqTest {
         tr.observe(msg("a", 4))
 
         tr.markUnavailable("10.0.0.2:3137", listOf(2L, 3L))
+        // Unless somebody else can be asked, that is the end of it.
+        val asked = tr.pullPlans(canAsk = { _, _ -> true }).plans.single()
+        assertEquals(emptyList<Long>() to listOf(2L, 3L), asked.seqs to asked.others)
+        assertEquals(ChatPulls(emptyList(), lost = 2), tr.pullPlans())
         assertEquals(0, tr.outstanding())
-        assertTrue(tr.pullPlans().isEmpty())
         assertEquals(2L, tr.stats().single().lost)
     }
 
@@ -142,8 +146,8 @@ class ChatSeqTest {
         tr.observe(msg("a", 1))
         tr.observe(msg("a", 3))
 
-        repeat(MAX_PULL_ATTEMPTS) { assertEquals(1, tr.pullPlans().size) }
-        assertTrue(tr.pullPlans().isEmpty())
+        repeat(MAX_PULL_ATTEMPTS) { assertEquals(1, tr.pullPlans().plans.size) }
+        assertTrue(tr.pullPlans().plans.isEmpty())
         assertEquals(1L, tr.stats().single().lost)
     }
 
@@ -153,7 +157,7 @@ class ChatSeqTest {
         tr.observe(msg("a", 1))
         tr.observe(msg("a", (MAX_CHAT_PULL * 3).toLong()))
 
-        val plan = tr.pullPlans().single()
+        val plan = tr.pullPlans().plans.single()
         assertEquals(MAX_CHAT_PULL, plan.seqs.size)
         assertEquals(2L, plan.seqs.first())
     }
@@ -236,7 +240,7 @@ class ChatSeqTest {
         // Line 6 was said while this node was down; 7 arrives once it is back.
         tr.observe(ChatMessage(sender = "10.0.0.1:3137", node = "alice", seq = 7))
         assertEquals(1, tr.outstanding())
-        assertEquals(listOf(6L), tr.pullPlans().single().seqs)
+        assertEquals(listOf(6L), tr.pullPlans().plans.single().seqs)
     }
 
     /** A snapshot is a bounded slice of someone else's ring. */
@@ -245,7 +249,7 @@ class ChatSeqTest {
         val tr = ChatTracker()
         tr.seed(listOf(entry("alice", 40), entry("alice", 44)))
         assertEquals(0, tr.outstanding())
-        assertTrue(tr.pullPlans().isEmpty())
+        assertTrue(tr.pullPlans().plans.isEmpty())
 
         tr.observe(ChatMessage(sender = "10.0.0.1:3137", node = "alice", seq = 45))
         assertEquals(0, tr.outstanding())
@@ -324,7 +328,7 @@ class ChatSeqTest {
 
         tr.announce("bob", "10.0.0.2:3137", 8)
         assertEquals(3, tr.outstanding())
-        assertEquals(listOf(6L, 7L, 8L), tr.pullPlans().single().seqs)
+        assertEquals(listOf(6L, 7L, 8L), tr.pullPlans().plans.single().seqs)
     }
 
     @Test
@@ -435,5 +439,27 @@ class ChatSeqTest {
         tr.observe(msg("a", 3L + MAX_TRACKED_GAPS + 10)) // gaps 4..524
         assertEquals(MAX_TRACKED_GAPS, tr.outstanding())
         assertEquals(10L, tr.stats()[0].lost) // 4..12 plus 2
+    }
+
+    @Test
+    fun `a new run after a loss claims only its own lines`() {
+        val start = 1_800_000_000_000L * 1024
+        val at = "10.0.0.2:3137"
+        fun line(seq: Long) = ChatMessage(sender = at, node = "a", seq = seq, text = "x")
+        val cases = listOf<Pair<Int, (ChatTracker) -> Unit>>(
+            1 to { it.announce("a", at, start) },
+            2 to { it.announce("a", at, start); it.observe(line(start + 2)) },
+            1 to { it.observe(line(start + 1)) },
+            3 to { it.observe(line(start + 3)) },
+            3 to { it.announce("a", at, start + 2) },
+        )
+        for ((i, case) in cases.withIndex()) {
+            val tr = ChatTracker()
+            tr.observe(line(1))
+            tr.observe(line(3)) // still waiting for 2
+            case.second(tr)
+            assertEquals("case $i", case.first, tr.outstanding())
+            assertEquals("case $i: the numbers skipped were never used", 0L, tr.stats()[0].lost)
+        }
     }
 }

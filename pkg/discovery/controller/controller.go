@@ -21,6 +21,7 @@ import (
 	"github.com/nexusriot/rezoagwe/pkg/discovery/topology"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/view"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // Controller wires the node engine to the tview front end. It implements
@@ -202,6 +203,8 @@ func (c *Controller) setInput() {
 				return c.diagnostics()
 			case 'v':
 				return c.consistency()
+			case 'o':
+				return c.oldChat()
 			case 'a':
 				return c.toggleFeed()
 			case 'x':
@@ -319,6 +322,20 @@ func (c *Controller) edit() *tcell.EventKey {
 		c.openKeyForm("New key", key, "", 0, false, nil)
 		return nil
 	}
+	if e.Private == model.PrivateLocked {
+		tv := c.view.NewTextModal(tview.Escape(displayKey(key)),
+			"This value is private, and this node is not one of its readers.\n\nTo replace it, create the same key again.")
+		c.showModal(tv, 70, 9, tv)
+		return nil
+	}
+	if pb.IsBinary(e.Value) {
+		// A text field would change bytes it cannot show, and save them back.
+		tv := c.view.NewTextModal(tview.Escape(displayKey(key)), fmt.Sprintf(
+			"This value is %d bytes that are not text, so it cannot be edited here.\n\n"+
+				"Read or replace it through the HTTP gateway, or with rezoagwectl get and put.", len(e.Value)))
+		c.showModal(tv, 70, 9, tv)
+		return nil
+	}
 	var ttl int64
 	if e.ExpiresAt > 0 {
 		ttl = e.ExpiresAt - time.Now().Unix()
@@ -393,6 +410,9 @@ func (c *Controller) history() *tcell.EventKey {
 	}
 	entries := c.node.History(key)
 	var b strings.Builder
+	if sig, ok := c.node.Signature(key); ok {
+		fmt.Fprintf(&b, "[gray]the current version is[-] %s\n\n", tview.Escape(sig.String()))
+	}
 	if len(entries) == 0 {
 		b.WriteString("[gray]no recorded versions[-]\n")
 	}
@@ -411,7 +431,7 @@ func (c *Controller) history() *tcell.EventKey {
 			e.Version.Counter, e.At.Format("15:04:05"), what,
 			tview.Escape(c.node.Model.WriterName(e.Version.Node)), origin)
 		if !e.Deleted {
-			fmt.Fprintf(&b, "    %s\n", tview.Escape(previewValue(e.Value)))
+			fmt.Fprintf(&b, "    %s\n", tview.Escape(privately(e.Private, previewValue(e.Value))))
 		}
 	}
 	tv := c.view.NewTextModal("History of "+tview.Escape(displayKey(key)), b.String())
@@ -436,6 +456,7 @@ func (c *Controller) metrics() *tcell.EventKey {
 	row("replays", s.ReplayDrops)
 	row("clock skew", s.SkewDrops)
 	row("malformed", s.MalformedDrops)
+	row("not encrypted", s.UnencryptedDrops)
 	b.WriteString("\n[::b]Replication[::-]\n")
 	row("local writes", s.KVLocalWrites)
 	row("remote applied", s.KVApplied)
@@ -676,6 +697,7 @@ func (c *Controller) help() *tcell.EventKey {
   [yellow]D[-]        diagnostics: what is actually wrong
   [yellow]v[-]        verify every replica holds the same store
   [yellow]a[-]        switch the feed between chat and activity
+  [yellow]o[-]        old chat; again for what came before it
   [yellow]?[-]        this help
   [yellow]Tab[-]      cycle panes
   [yellow]Ctrl+Q[-]   quit (announces departure to peers)
@@ -690,13 +712,56 @@ func (c *Controller) help() *tcell.EventKey {
   [yellow]/set[-] <key> <value>        write a key
   [yellow]/setttl[-] <key> <s> <value> write a key with a TTL
   [yellow]/del[-] <key>                delete a key
+  [yellow]/hset[-] <key> <field> <v>   set a field of a map
+  [yellow]/hdel[-] <key> <field>       remove a field of a map
+  [yellow]/confirm[-] <key>            have peers save a value, and say who did
+  [yellow]/search[-] <text>            find chat lines
+  [yellow]/help[-]                     all commands
 
 [::b]Writing safely[::-]
   Tick [white]Guard[-] in the edit form to make the save a compare-and-swap
   against the version that was on screen. If a peer wrote the key in the
   meantime the save is refused instead of overwriting it.`
 	tv := c.view.NewTextModal("Help", body)
-	c.showModal(tv, 76, 30, tv)
+	c.showModal(tv, 76, 36, tv)
+	return nil
+}
+
+// oldChat shows the kept chat a page at a time, older pages on top.
+func (c *Controller) oldChat() *tcell.EventKey {
+	const page = 200
+	before, body := "", ""
+	tv := c.view.NewTextModal("Chat history", "")
+	load := func() {
+		lines, next, err := c.node.Model.ChatPage(before, "", page)
+		if err != nil {
+			next = ""
+		}
+		var b strings.Builder
+		for _, e := range lines {
+			fmt.Fprintf(&b, "[gray]%s[-] %s\n", time.Unix(e.TS, 0).Format("2006-01-02"), c.renderChat(e))
+		}
+		body, before = b.String()+body, next
+		hint := "[yellow]o[-] shows older lines\n"
+		if before == "" {
+			hint = "[gray]this is the oldest line kept here[-]\n"
+		}
+		tv.SetText(hint + body)
+	}
+	load()
+	tv.ScrollToEnd()
+	closing := tv.GetInputCapture()
+	tv.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if event.Rune() == 'o' {
+			if before != "" {
+				load()
+				tv.ScrollToBeginning()
+			}
+			return nil
+		}
+		return closing(event)
+	})
+	c.showModal(tv, 100, 30, tv)
 	return nil
 }
 
@@ -711,7 +776,7 @@ func defaultExportPath() string {
 func (c *Controller) exportDialog() *tcell.EventKey {
 	f := c.view.NewPathForm("Export store", defaultExportPath(), "")
 	f.Form.AddButton("Export", func() {
-		path := strings.TrimSpace(f.Path.GetText())
+		path, password := strings.TrimSpace(f.Path.GetText()), f.Password.GetText()
 		c.closeModal()
 		if path == "" {
 			return
@@ -722,7 +787,8 @@ func (c *Controller) exportDialog() *tcell.EventKey {
 				c.notify("export failed: %s", err)
 				return
 			}
-			if err := os.WriteFile(path, data, 0o644); err != nil {
+			data = vault.New(password).Seal(vault.Export, data)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
 				c.notify("export failed: %s", err)
 				return
 			}
@@ -730,7 +796,7 @@ func (c *Controller) exportDialog() *tcell.EventKey {
 		}()
 	})
 	f.Form.AddButton("Cancel", func() { c.closeModal() })
-	c.showModal(f.Form, 70, 9, f.Form)
+	c.showModal(f.Form, 70, 11, f.Form)
 	return nil
 }
 
@@ -738,7 +804,7 @@ func (c *Controller) importDialog() *tcell.EventKey {
 	f := c.view.NewPathForm("Import store", defaultExportPath(),
 		"Seed (re-stamp as local writes so they win)")
 	f.Form.AddButton("Import", func() {
-		path := strings.TrimSpace(f.Path.GetText())
+		path, password := strings.TrimSpace(f.Path.GetText()), f.Password.GetText()
 		seed := f.Seed != nil && f.Seed.IsChecked()
 		c.closeModal()
 		if path == "" {
@@ -746,6 +812,9 @@ func (c *Controller) importDialog() *tcell.EventKey {
 		}
 		go func() {
 			data, err := os.ReadFile(path)
+			if err == nil && password != "" {
+				data, _, err = vault.New(password).Open(vault.Export, data)
+			}
 			if err != nil {
 				c.notify("import failed: %s", err)
 				return
@@ -763,7 +832,7 @@ func (c *Controller) importDialog() *tcell.EventKey {
 		}()
 	})
 	f.Form.AddButton("Cancel", func() { c.closeModal() })
-	c.showModal(f.Form, 70, 11, f.Form)
+	c.showModal(f.Form, 70, 13, f.Form)
 	return nil
 }
 
@@ -965,7 +1034,7 @@ func previewValue(v string) string {
 	if v == "" {
 		return "(empty)"
 	}
-	return truncate(escapeControl(v), 80)
+	return truncate(escapeControl(pb.DescribeValue(v)), 80)
 }
 
 // displayKey renders a key for the list.
@@ -1020,6 +1089,20 @@ func (c *Controller) setFilter(s string) {
 	signal(c.kvCh)
 }
 
+// privately marks what is not for everybody.
+func privately(state model.PrivateState, shown string) string {
+	switch state {
+	case model.PrivateLocked:
+		return "(private: not readable here)"
+	case model.PrivateOpen:
+		return "(private) " + shown
+	}
+	return shown
+}
+
+// maxRows is how many keys the list shows.
+const maxRows = 2000
+
 func (c *Controller) fillStore() {
 	entries := c.node.Entries()
 	filter := strings.ToLower(c.getFilter())
@@ -1037,7 +1120,7 @@ func (c *Controller) fillStore() {
 			continue
 		}
 		label := displayKey(e.Key)
-		secondary := previewValue(e.Value)
+		secondary := privately(e.Private, previewValue(e.Value))
 		if e.ExpiresAt > 0 {
 			label += ttlMarker
 			remaining := time.Until(time.Unix(e.ExpiresAt, 0)).Round(time.Second)
@@ -1053,6 +1136,9 @@ func (c *Controller) fillStore() {
 	// put them in an order the store does not have.
 	sort.Slice(rows, func(i, j int) bool { return rows[i].key < rows[j].key })
 
+	// Every row is drawn again on every change, so there is an end to them.
+	hidden := max(0, len(rows)-maxRows)
+	rows = rows[:len(rows)-hidden]
 	keys := make([]string, len(rows))
 	for i, r := range rows {
 		keys[i] = r.key
@@ -1065,6 +1151,9 @@ func (c *Controller) fillStore() {
 			// Keys, values and nicknames are other people's text. Drawn raw,
 			// "[red]" in one recolours the row instead of being shown.
 			c.view.List.AddItem(tview.Escape(r.label), tview.Escape(r.secondary), 0, nil)
+		}
+		if hidden > 0 {
+			c.view.List.AddItem(fmt.Sprintf("… %d more", hidden), "press / and type a filter to find them", 0, nil)
 		}
 		c.rowsMu.Lock()
 		c.rowKeys = keys

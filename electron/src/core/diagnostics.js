@@ -2,6 +2,7 @@
 
 const { components, unconfirmed } = require('./topology');
 const { splitHostPort } = require('../net/addr');
+const { Role } = require('../proto/identity');
 
 /** How much attention a finding deserves. */
 const Severity = Object.freeze({ OK: 'ok', INFO: 'info', WARN: 'warn', ERROR: 'error' });
@@ -23,6 +24,9 @@ const ID_CONFLICT_FLIPS = 3;
  */
 const SEND_ERROR_RECENT_WINDOW_MS = 120_000;
 
+/** How long an entry may wait in a repair queue before that is reported. */
+const REPAIR_WAIT_WARN_SEC = 60;
+
 /**
  * Turns a diagnostics snapshot into the short list of things actually wrong.
  *
@@ -41,7 +45,27 @@ function healthChecks(d, nowMs) {
     add(p.error ? Severity.ERROR : p.pending ? Severity.INFO : Severity.OK,
       p.error ? 'State is not safely saved' : p.pending ? 'State save pending' : 'State saved', `${p.error || ''} ${detail}`);
   }
-  if (!d.running) {
+  for (const r of d.repairs || []) {
+    if (r.oldestSec < REPAIR_WAIT_WARN_SEC) continue;
+    const why = d.repairRate > 0
+      ? `Repairs to all peers together are limited to ${d.repairRate} bytes a second in Settings. If other peers are `
+        + 'repaired quickly, the connection to this one is slow.'
+      : 'The connection to it is slow or stalled. Other peers are not held up.';
+    add(Severity.WARN, `Repairs to ${r.addr} are backing up`,
+      `${r.queued} entries it lacks are waiting, one of them for ${r.oldestSec}s, and ${r.bytesPerSec} bytes a second `
+      + `get through. ${why}`);
+  }
+  if ((d.plainFiles || []).length) {
+    add(Severity.WARN, `${d.plainFiles.length} older file(s) are not encrypted`,
+      'They are from before stored data was encrypted, or were set aside, and this node does not use them any '
+      + `more: ${d.plainFiles.join(', ')}. Delete them once you are sure that nothing in them is needed.`);
+  }
+  if (d.locked) {
+    add(Severity.ERROR, 'The stored data is locked',
+      `${d.locked}. Nothing was changed, and nothing is saved until it is opened. If this system's secret storage was `
+      + 'locked, unlock it and start the node again; otherwise enter the recovery key in Settings.');
+  }
+  if (!d.running && !d.locked) {
     // A node that failed to *start* is not the same as one nobody started, and
     // the difference is the whole answer. Autostart runs before the window has
     // loaded, so the toast for a failed bind reaches nobody, and a toast is
@@ -65,6 +89,8 @@ function healthChecks(d, nowMs) {
       + 'outranked until anti-entropy refills it from a peer, and every chat line it has said before '
       + 'now reads as coming from a different author.');
   }
+
+  if (d.chatError) add(Severity.WARN, 'Some older chat could not be read', `${d.chatError}. Everything else was loaded.`);
 
   if (m.authFailures > 0) {
     add(Severity.ERROR, `${m.authFailures} packet(s) failed authentication`,
@@ -229,7 +255,8 @@ function healthChecks(d, nowMs) {
     } else {
       add(Severity.WARN, `No peers learned from ${d.seeds.length} seed(s)`,
         `The seeds ${d.seeds.join(', ')} answered nothing. Check the bootstrap is running, that this `
-        + 'machine is on the same network, and that the cluster name and key match.');
+        + 'machine is on the same network, that the cluster name and key match, and that it is not a '
+        + 'version from before encryption.');
     }
   }
 
@@ -320,11 +347,9 @@ function healthChecks(d, nowMs) {
       + 'accumulate.');
   }
 
-  if (!d.pskSet) {
-    add(Severity.INFO, 'No pre-shared key',
-      'The framing key comes from the cluster name alone. That keeps two clusters on one network apart '
-      + 'but provides no secrecy: anyone on the network can read and write.');
-  }
+  encryptionChecks(d, add);
+  if (d.members) memberChecks(d, add);
+  if (d.key) joiningChecks(d, nowMs, add);
 
   // A stopped node already says so; a second line claiming health would only
   // dilute it.
@@ -338,6 +363,175 @@ function healthChecks(d, nowMs) {
   return checks;
 }
 
+const names = (list) => (list.length <= 5 ? list.join(', ') : `${list.slice(0, 5).join(', ')} and ${list.length - 5} more`);
+
+function joiningChecks(d, nowMs, add) {
+  if (d.rosterRefused === 'unsigned') {
+    add(Severity.ERROR, 'The rendezvous only serves members',
+      'It goes by administrators and this node by none, so it is given no list of nodes. Join with an invitation, or enter '
+      + 'the same administrators in Settings.');
+  } else if (d.rosterRefused === 'removed') {
+    add(Severity.ERROR, 'The rendezvous does not serve this node', 'An administrator removed it from the cluster.');
+  }
+  const { seq, at, behind, away } = d.key;
+  if (!seq) return;
+  const old = behind.filter((b) => b.old).map((b) => b.addr);
+  const slow = behind.filter((b) => !b.old && !b.rendezvous).map((b) => b.addr);
+  const seeds = behind.filter((b) => b.rendezvous).map((b) => b.addr);
+  if (old.length) {
+    add(Severity.WARN, `${old.length} member(s) cannot take the new pre-shared key`,
+      `${names(old)}: an older version. They are still talked to with the old key, and what goes to them outside temporary `
+      + 'keys can be read by whoever has that. Upgrade them.');
+  }
+  // The others take a few seconds, which is nothing to report.
+  const settled = nowMs / 1000 - at > 60;
+  if (slow.length && settled) {
+    add(Severity.WARN, `${slow.length} member(s) do not have the new pre-shared key`,
+      `${names(slow)}. They were offered it and still use the old one. If they go by another administrator they do not take it.`);
+  }
+  if (seeds.length && settled) {
+    add(Severity.WARN, 'A rendezvous does not have the new pre-shared key',
+      `${names(seeds)}. Whoever has the old key can still ask it for the addresses of the nodes. Have it serve only members `
+      + '(-admin, or in Settings of the app that runs it) and approve it.');
+  }
+  if (away.length) {
+    add(Severity.INFO, `${away.length} member(s) get the new pre-shared key when they return`,
+      `${names(away)}. They prove who they are with their own key. Whoever is not coming back is better removed.`);
+  }
+}
+
+function memberChecks(d, add) {
+  const m = d.members;
+  if (m.loadError) {
+    add(Severity.WARN, "This node's member key could not be read",
+      `${m.loadError}. It made a new one, so in a cluster with administrators it has to be approved again.`);
+  }
+  if (m.saveError) {
+    add(Severity.WARN, "This node's member key and list are not saved",
+      `${m.saveError}. It is tried again. After a restart before that works, this node could have a new key and have `
+      + 'to be approved again.');
+  }
+  if (!m.managed) {
+    if (m.invited) {
+      add(Severity.ERROR, 'This cluster has administrators, and this node does not know them',
+        `Other nodes only talk to members that an administrator approved. If ${m.invited} is one you trust, enter it `
+        + `under Administrators in Settings, and have it approve ${m.self}.`);
+    }
+    return;
+  }
+  if (m.role === '') {
+    add(Severity.ERROR, 'This node is waiting to be approved',
+      `Nothing is sent to it or taken from it until an administrator approves member ${m.self}.`);
+  } else if (m.role === Role.REMOVED) {
+    add(Severity.ERROR, 'An administrator removed this node',
+      'The others no longer talk to it. What it had stored is still here, and it cannot write.');
+  } else if (m.role === Role.RENDEZVOUS) {
+    add(Severity.ERROR, 'This node was approved as a rendezvous',
+      "So nothing is sent to it. On an administrator's node, approve it again.");
+  } else if (m.role === Role.READER) {
+    add(Severity.INFO, 'This node is read-only',
+      'An administrator approved it for reading and chat. Writes made here are refused.');
+  }
+  if (m.waiting.length) {
+    add(Severity.WARN, `${m.waiting.length} node(s) ask to join`,
+      `${names(m.waiting.map((w) => `${w.nick} (${w.addr}, member ${w.member})`))}. ${m.admin
+        ? 'Compare the member id with what that node shows, then approve it on the Peers screen, or ignore it.'
+        : "Decide on an administrator's node."}`);
+  }
+  if (d.unchecking.length) {
+    add(Severity.WARN, `${d.unchecking.length} member(s) check nobody`,
+      `${names(d.unchecking)}: no administrators are set there, so they take writes from anybody with the pre-shared `
+      + 'key and pass them on as members. Set the same administrators on every node.');
+  }
+  if (d.unproven.length) {
+    add(Severity.WARN, `${d.unproven.length} key(s) are not signed by a member`,
+      `${names(d.unproven)}. They were stored before members were checked, or by somebody who is no member now. They `
+      + 'stay readable here and are not passed on. If the values are right, "Sign them" on the Peers screen signs them '
+      + "as this node's.");
+  }
+  if (d.barred.length) {
+    add(Severity.WARN, `${d.barred.length} value(s) here are not by anybody who may write them`,
+      `${names(d.barred)}. They were stored before a write rule for them came. No other node takes them, and they are `
+      + 'replaced when one has another value. If they are right, an administrator or a member the rule names can write '
+      + 'them again.');
+  }
+  if (d.unruled.length) {
+    add(Severity.WARN, `${d.unruled.length} member(s) do not know write rules`,
+      `${names(d.unruled)}: an older version, which takes any member's writes. Other nodes still refuse what the rules `
+      + 'do not allow, but these can hold different values until they are upgraded.');
+  }
+  if (d.exposed.length) {
+    add(Severity.WARN, `${d.exposed.length} value(s) should be private and are not`,
+      `${names(d.exposed)}. A node wrote them that did not know the prefix is private. Every member can read them. `
+      + "Writing them again, or choosing the readers again on an administrator's node, encrypts them.");
+  }
+  if (d.unprivate.length) {
+    add(Severity.WARN, `${d.unprivate.length} member(s) do not encrypt private values`,
+      `${names(d.unprivate)}: an older version. What they write under a private prefix can be read by every member. `
+      + 'Upgrade them.');
+  }
+  for (const p of (d.members.private || []).filter((x) => d.members.admin && x.readable && x.without.length)) {
+    add(Severity.WARN, `${p.without.length} administrator(s) cannot read the values under "${p.prefix}"`,
+      `${names(p.without)}: this node had not heard them when the readers were chosen. Choose them again once they are `
+      + 'connected.');
+  }
+  if (d.metrics.kvBarred > 0) {
+    add(Severity.INFO, `${d.metrics.kvBarred} update(s) refused by a write rule`,
+      'Their signer may not change those keys. A few are normal right after a rule is made; if it goes on, the activity '
+      + 'feed names the keys.');
+  }
+  if (d.metrics.kvUnproven > 0) {
+    add(Severity.WARN, `${d.metrics.kvUnproven} update(s) refused because no member signed them`,
+      'Somebody passed them on: a node without administrators set, or one that made them up. Diagnostics there name '
+      + 'the keys, if it holds them itself.');
+  }
+  if (d.metrics.memberImpostors > 0) {
+    add(Severity.WARN, `${d.metrics.memberImpostors} packet(s) claimed to be from another member`,
+      'They were refused; the activity feed names who signed them. A node that got a new key while keeping its '
+      + 'address causes a few of these for half a minute.');
+  }
+}
+
+function encryptionChecks(d, add) {
+  const accepted = d.acceptedKeys || [];
+  const plain = (d.links || []).filter((l) => !l.encrypted).map((l) => l.addr);
+  const otherKey = (d.links || []).filter((l) => l.encrypted && accepted.includes(l.key)).map((l) => l.addr);
+  const lasting = (d.links || []).filter((l) => l.encrypted && !l.temporary && d.peers.some((p) => p.addr === l.addr)).map((l) => l.addr);
+  if (lasting.length) {
+    add(Severity.INFO, `${lasting.length} node(s) use no temporary keys`,
+      `${names(lasting)}: an older version. What is sent to them can be read by anybody who records it now and learns `
+      + 'the pre-shared key one day.');
+  }
+  if (d.allowUnencrypted && plain.length) {
+    add(Severity.WARN, `${plain.length} node(s) do not encrypt yet`,
+      `${names(plain)}: a version from before encryption. What is sent to and from them can be read on the `
+      + 'network. Upgrade them, then stop allowing nodes that do not encrypt, everywhere.');
+  } else if (d.allowUnencrypted) {
+    add(Severity.WARN, 'Unencrypted packets are still allowed',
+      'Every node heard in the last half minute encrypts. If no other node is waiting to be upgraded, stop '
+      + 'allowing nodes that do not encrypt in Settings: until then packets to a node not heard from yet can be '
+      + 'read on the network, and binary values are refused.');
+  } else if (plain.length) {
+    add(Severity.WARN, `${plain.length} node(s) refused because they do not encrypt`,
+      `${names(plain)}: a version from before encryption, or one that still allows them and has not heard this `
+      + 'node. Upgrade them, or allow nodes that do not encrypt in Settings until they are.');
+  }
+  if (otherKey.length) {
+    add(Severity.INFO, `${otherKey.length} node(s) use another accepted key`,
+      `${names(otherKey)}. This node sends with key ${d.keyFingerprint}. While the cluster moves to a new key, `
+      + 'keep accepting the old one until this is gone.');
+  } else if (accepted.length) {
+    add(Severity.INFO, 'No node uses the other accepted key',
+      `Key ${accepted.join(', ')} is accepted beside this node's own, ${d.keyFingerprint}, and nobody heard in `
+      + 'the last half minute used it. If the move to a new key is finished, remove it from Settings.');
+  }
+  if (!d.pskSet) {
+    add(Severity.INFO, 'No pre-shared key',
+      'The key comes from the cluster name alone. That keeps two clusters on one network apart but provides no '
+      + 'secrecy: anyone who knows the name can read and write.');
+  }
+}
+
 /** The diagnostics snapshot as text, for pasting into a bug report. */
 function asReport(d, nowMs) {
   const lines = [];
@@ -347,6 +541,18 @@ function asReport(d, nowMs) {
   lines.push(`nick            ${d.nick}`);
   lines.push(`node id         ${d.nodeId}`);
   lines.push(`cluster         ${d.cluster} (key ${d.keyFingerprint}${d.pskSet ? ', psk set' : ', no psk'})`);
+  lines.push(`encryption      ${d.allowUnencrypted ? 'not required (nodes that do not encrypt are allowed)' : 'required'}`
+    + `${(d.acceptedKeys || []).length ? `, also accepting key ${d.acceptedKeys.join(', ')}` : ''}`);
+  if (d.members) {
+    lines.push(`members         ${d.members.managed
+      ? `${d.members.members.length} member(s), ${d.members.waiting.length} waiting; this node: ${d.members.role || 'waiting'}`
+      : 'not checked (Settings)'}, ${d.members.self}`);
+  }
+  if (d.key && d.key.seq) {
+    lines.push(`key changes     ${d.key.seq}, last ${new Date(d.key.at * 1000).toISOString()}; ${d.key.behind.length} here without it, ${d.key.away.length} away`);
+  }
+  const stored = d.persistence && d.persistence.enabled;
+  lines.push(`stored data     ${!stored ? 'nothing is stored' : d.persistence.encrypted ? 'encrypted' : 'not encrypted (Settings)'}`);
   lines.push(`running         ${d.running}${d.running ? `, up ${d.uptimeSec}s` : ''}`);
   lines.push(`port            configured ${d.configuredPort}, bound ${d.boundPort}, streams ${d.streamListener}`);
   lines.push(`addresses       local ${d.localIpv4}, advertising ${d.advertiseHost || '(auto)'}`);
@@ -358,13 +564,18 @@ function asReport(d, nowMs) {
   lines.push(`traffic         ${d.metrics.packetsSent} sent / ${d.metrics.packetsReceived} received, `
     + `${d.metrics.bytesSent}B / ${d.metrics.bytesReceived}B`);
   lines.push(`drops           auth ${d.metrics.authFailures}, replay ${d.metrics.replayDrops}, `
-    + `skew ${d.metrics.skewDrops}, malformed ${d.metrics.malformedDrops}`);
+    + `skew ${d.metrics.skewDrops}, malformed ${d.metrics.malformedDrops}, unencrypted ${d.metrics.unencryptedDrops || 0}, not allowed ${d.metrics.memberDrops || 0}`);
   lines.push(`replication     ${d.metrics.kvApplied} applied, ${d.metrics.kvRejectedStale} stale, `
     + `${d.metrics.kvRefused} refused by limits`);
   lines.push(`chat delivery   ${d.metrics.chatGapsFound} gaps, ${d.metrics.chatRecovered} recovered, `
     + `${d.metrics.chatLost} lost, ${d.metrics.chatDuplicates} duplicates`);
+  lines.push(`confirmations   ${d.metrics.confirmOk || 0} ok, ${d.metrics.confirmFailed || 0} not enough, ${d.metrics.confirmServed || 0} given to others`);
   lines.push(`anti-entropy    ${d.metrics.aeRounds} rounds, ${d.metrics.aePushed} pushed, `
     + `${d.metrics.aePulled} pulled`);
+  for (const r of d.repairs || []) {
+    lines.push(`repairs         ${r.addr}: ${r.queued} queued (oldest ${r.oldestSec}s), ${r.bytes}B sent, `
+      + `${r.bytesPerSec}B/s, ${r.deferred} deferred, ${r.failed} failed`);
+  }
   lines.push('');
   lines.push(`peers (${d.peers.length})`);
   for (const p of d.peers) {

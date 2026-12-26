@@ -88,7 +88,7 @@ test('merging many entries does not snapshot the store once per entry', async (t
   const kv = Array.from({ length: 500 }, (_, i) => ({
     action: 'set', key: `k${i}`, value: 'v', version: W.version(i + 1, 'x'),
   }));
-  e.mergeState({ kv, chat: [] });
+  e.mergeState({ kv, typed: [], chat: [] });
   await e.persister.flush();
   assert.ok(snapshots <= 3, `${snapshots} snapshots for one merge`);
   assert.equal(Object.keys(new Persister(file).load().entries).length, 500, 'the last entry has to reach disk');

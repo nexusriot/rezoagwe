@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import com.nexusriot.rezoagwe.core.BootstrapServer
 import com.nexusriot.rezoagwe.core.NodeEngine
 import com.nexusriot.rezoagwe.core.Runtime
+import com.nexusriot.rezoagwe.proto.Role
 import com.nexusriot.rezoagwe.service.NodeService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,6 +65,14 @@ fun BootstrapScreen(server: BootstrapServer) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp),
                 )
+                if (status.member.isNotEmpty()) {
+                    Text(
+                        text = if (status.role == Role.RENDEZVOUS) "Only for members"
+                        else "Only for members. An administrator has to approve it: ${status.member}",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 Row(
                     modifier = Modifier.padding(top = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

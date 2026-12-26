@@ -1,5 +1,7 @@
 package com.nexusriot.rezoagwe.core
 
+import com.nexusriot.rezoagwe.proto.Role
+
 /** How much attention a finding deserves. */
 enum class Severity { OK, INFO, WARN, ERROR }
 
@@ -26,6 +28,9 @@ const val ID_CONFLICT_FLIPS = 3L
  * at "warning" for as long as it runs.
  */
 const val SEND_ERROR_RECENT_WINDOW_MS = 120_000L
+
+/** How long an entry may wait in a repair queue before that is reported. */
+const val REPAIR_WAIT_WARN_SEC = 60L
 
 /**
  * How long an address stays on the unknown-source list after its last packet.
@@ -92,12 +97,38 @@ data class StoreDiagnostics(
  */
 data class NodeDiagnostics(
     val replicationWarnings: List<String> = emptyList(),
+    val repairs: List<RepairStat> = emptyList(),
+    val repairRate: Int = 0,
     val addr: String = "",
     val nick: String = "",
     val nodeId: String = "",
     val cluster: String = "",
     val keyFingerprint: String = "",
     val pskSet: Boolean = false,
+
+    /** How far a change of that key has come. */
+    val key: KeyStatus = KeyStatus(),
+
+    /** Why the rendezvous gave no list of nodes, or "": unsigned, waiting or removed. */
+    val rosterRefused: String = "",
+    val allowUnencrypted: Boolean = false,
+    /** The fingerprints of the other keys accepted. */
+    val acceptedKeys: List<String> = emptyList(),
+    /** How each node heard in the last half minute was heard. */
+    val links: List<com.nexusriot.rezoagwe.proto.Link> = emptyList(),
+    val members: MemberOverview = MemberOverview(),
+    /** Members that have no administrators set, by address. */
+    val unchecking: List<String> = emptyList(),
+    /** Keys whose entry here no member signed, with administrators. */
+    val unproven: List<String> = emptyList(),
+    /** Keys whose value here a write rule did not let its signer write. */
+    val barred: List<String> = emptyList(),
+    /** Peers that do not know write rules, while there are any. */
+    val unruled: List<String> = emptyList(),
+    /** Keys whose value should be private and is not. */
+    val exposed: List<String> = emptyList(),
+    /** Peers that do not encrypt private values, while there are any. */
+    val unprivate: List<String> = emptyList(),
     val configuredPort: Int = 0,
     val boundPort: Int = 0,
     val streamListener: Boolean = false,
@@ -114,6 +145,12 @@ data class NodeDiagnostics(
     /** The state file, and why it could not be read. */
     val dataFile: String = "",
     val loadError: String = "",
+    /** Why some of the older chat could not be read. */
+    val chatError: String = "",
+    /** Why the stored state cannot be opened. */
+    val locked: String = "",
+    /** Files from before stored data was encrypted. */
+    val plainFiles: List<String> = emptyList(),
     val persistence: PersistenceHealth = PersistenceHealth(enabled = false),
     val running: Boolean = false,
     val startedAtMs: Long = 0,
@@ -166,6 +203,21 @@ fun healthChecks(
 ): List<HealthCheck> {
     val checks = mutableListOf<HealthCheck>()
     for (warning in d.replicationWarnings) checks += HealthCheck(Severity.WARN,"Replication limits differ",warning)
+    for (r in d.repairs) {
+        if (r.oldestSec < REPAIR_WAIT_WARN_SEC) continue
+        val why = if (d.repairRate > 0) {
+            "Repairs to all peers together are limited to ${d.repairRate} bytes a second in Settings. If " +
+                "other peers are repaired quickly, the connection to this one is slow."
+        } else {
+            "The connection to it is slow or stalled. Other peers are not held up."
+        }
+        checks += HealthCheck(
+            Severity.WARN,
+            "Repairs to ${r.addr} are backing up",
+            "${r.queued} entries it lacks are waiting, one of them for ${r.oldestSec}s, and " +
+                "${r.bytesPerSec} bytes a second get through. $why",
+        )
+    }
     val p = d.persistence
     if (p.enabled) checks += HealthCheck(
         if (p.error.isNotEmpty()) Severity.ERROR else if (p.pending) Severity.INFO else Severity.OK,
@@ -196,6 +248,23 @@ fun healthChecks(
             "Battery saver is on",
             "Power saving can stretch or freeze the gossip timers while the screen is off, and " +
                 "peers evict this node ${d.evictThresholdMs / 1000}s after its last packet.",
+        )
+    }
+
+    if (d.plainFiles.isNotEmpty()) {
+        checks += HealthCheck(
+            Severity.WARN,
+            "${d.plainFiles.size} older file(s) are not encrypted",
+            "They are from before stored data was encrypted, or were set aside, and this node does not use them any " +
+                "more: ${d.plainFiles.joinToString(", ")}. Nothing but this app can read them, and clearing its " +
+                "storage removes them along with everything else.",
+        )
+    }
+    if (d.locked.isNotEmpty()) {
+        checks += HealthCheck(
+            Severity.ERROR,
+            "The stored data is locked",
+            "${d.locked}. Nothing was changed, and nothing is saved until it is opened. Enter the recovery key in Settings.",
         )
     }
 
@@ -443,8 +512,8 @@ fun healthChecks(
                         "until it is back."
                 } else {
                     "The seeds ${d.seeds.joinToString(", ")} answered nothing. Check the bootstrap is " +
-                        "running, that this device is on the same network, and that the cluster name " +
-                        "and key match."
+                        "running, that this device is on the same network, that the cluster name and key " +
+                        "match, and that it is not a version from before encryption."
                 },
             )
         }
@@ -452,6 +521,7 @@ fun healthChecks(
 
     // Reported before anything else that could be a *consequence* of it: a node
     // that started empty will also look like one that has fallen behind.
+    if (d.chatError.isNotEmpty()) checks += HealthCheck(Severity.WARN, "Some older chat could not be read", "${d.chatError}. Everything else was loaded.")
     if (d.loadError.isNotEmpty()) {
         checks += HealthCheck(
             Severity.ERROR,
@@ -592,14 +662,9 @@ fun healthChecks(
         )
     }
 
-    if (!d.pskSet) {
-        checks += HealthCheck(
-            Severity.INFO,
-            "No pre-shared key",
-            "The framing key comes from the cluster name alone. That keeps two clusters on one network " +
-                "apart but provides no secrecy: anyone on the network can read and write.",
-        )
-    }
+    checks += encryptionChecks(d)
+    checks += memberChecks(d)
+    checks += joiningChecks(d, nowMs)
 
     // A stopped node already says so; a second line claiming health would only
     // dilute it.
@@ -616,6 +681,199 @@ fun healthChecks(
     return checks
 }
 
+private fun names(list: List<String>) =
+    if (list.size <= 5) list.joinToString(", ") else "${list.take(5).joinToString(", ")} and ${list.size - 5} more"
+
+private fun joiningChecks(d: NodeDiagnostics, nowMs: Long): List<HealthCheck> = buildList {
+    fun check(severity: Severity, title: String, detail: String) = add(HealthCheck(severity, title, detail))
+    when (d.rosterRefused) {
+        "unsigned" -> check(Severity.ERROR, "The rendezvous only serves members",
+            "It goes by administrators and this node by none, so it is given no list of nodes. Join with an invitation, or enter " +
+                "the same administrators in Settings.")
+        "removed" -> check(Severity.ERROR, "The rendezvous does not serve this node", "An administrator removed it from the cluster.")
+    }
+    val k = d.key
+    if (k.seq == 0L) return@buildList
+    val old = k.behind.filter { it.old }.map { it.addr }
+    val slow = k.behind.filter { !it.old && !it.rendezvous }.map { it.addr }
+    val seeds = k.behind.filter { it.rendezvous }.map { it.addr }
+    // The others take a few seconds, which is nothing to report.
+    val settled = nowMs / 1000 - k.at > KEY_CHANGE_SECONDS
+    if (old.isNotEmpty()) {
+        check(Severity.WARN, "${old.size} member(s) cannot take the new pre-shared key",
+            "${names(old)}: an older version. They are still talked to with the old key, and what goes to them outside temporary " +
+                "keys can be read by whoever has that. Upgrade them.")
+    }
+    if (slow.isNotEmpty() && settled) {
+        check(Severity.WARN, "${slow.size} member(s) do not have the new pre-shared key",
+            "${names(slow)}. They were offered it and still use the old one. If they go by another administrator they do not take it.")
+    }
+    if (seeds.isNotEmpty() && settled) {
+        check(Severity.WARN, "A rendezvous does not have the new pre-shared key",
+            "${names(seeds)}. Whoever has the old key can still ask it for the addresses of the nodes. Have it serve only members " +
+                "(-admin, or in Settings of the app that runs it) and approve it.")
+    }
+    if (k.away.isNotEmpty()) {
+        check(Severity.INFO, "${k.away.size} member(s) get the new pre-shared key when they return",
+            "${names(k.away)}. They prove who they are with their own key. Whoever is not coming back is better removed.")
+    }
+}
+
+/** How long a changed key takes to reach everybody that is here, generously. */
+private const val KEY_CHANGE_SECONDS = 60
+
+private fun memberChecks(d: NodeDiagnostics): List<HealthCheck> = buildList {
+    fun check(severity: Severity, title: String, detail: String) = add(HealthCheck(severity, title, detail))
+    val m = d.members
+    if (m.loadError.isNotEmpty()) {
+        check(Severity.WARN, "This node's member key could not be read",
+            "${m.loadError}. It made a new one, so in a cluster with administrators it has to be approved again.")
+    }
+    if (m.saveError.isNotEmpty()) {
+        check(Severity.WARN, "This node's member key and list are not saved",
+            "${m.saveError}. It is tried again. After a restart before that works, this node could have a new key and " +
+                "have to be approved again.")
+    }
+    if (!m.managed) {
+        if (m.invited.isNotEmpty()) {
+            check(Severity.ERROR, "This cluster has administrators, and this node does not know them",
+                "Other nodes only talk to members that an administrator approved. If ${m.invited} is one you trust, " +
+                    "enter it under Administrators in Settings, and have it approve ${m.self}.")
+        }
+        return@buildList
+    }
+    when (m.role) {
+        "" -> check(Severity.ERROR, "This node is waiting to be approved",
+            "Nothing is sent to it or taken from it until an administrator approves member ${m.self}.")
+        Role.REMOVED -> check(Severity.ERROR, "An administrator removed this node",
+            "The others no longer talk to it. What it had stored is still here, and it cannot write.")
+        Role.RENDEZVOUS -> check(Severity.ERROR, "This node was approved as a rendezvous",
+            "So nothing is sent to it. On an administrator's node, approve it again.")
+        Role.READER -> check(Severity.INFO, "This node is read-only",
+            "An administrator approved it for reading and chat. Writes made here are refused.")
+    }
+    if (m.waiting.isNotEmpty()) {
+        check(Severity.WARN, "${m.waiting.size} node(s) ask to join",
+            names(m.waiting.map { "${it.nick} (${it.addr}, member ${it.member})" }) + ". " +
+                if (m.admin) "Compare the member id with what that node shows, then approve it on the Peers screen, or ignore it."
+                else "Decide on an administrator's node.")
+    }
+    if (d.unchecking.isNotEmpty()) {
+        check(Severity.WARN, "${d.unchecking.size} member(s) check nobody",
+            "${names(d.unchecking)}: no administrators are set there, so they take writes from anybody with the " +
+                "pre-shared key and pass them on as members. Set the same administrators on every node.")
+    }
+    if (d.unproven.isNotEmpty()) {
+        check(Severity.WARN, "${d.unproven.size} key(s) are not signed by a member",
+            "${names(d.unproven)}. They were stored before members were checked, or by somebody who is no member now. " +
+                "They stay readable here and are not passed on. If the values are right, \"Sign them\" on the Peers " +
+                "screen signs them as this node's.")
+    }
+    if (d.barred.isNotEmpty()) {
+        check(Severity.WARN, "${d.barred.size} value(s) here are not by anybody who may write them",
+            "${names(d.barred)}. They were stored before a write rule for them came. No other node takes them, and they " +
+                "are replaced when one has another value. If they are right, an administrator or a member the rule " +
+                "names can write them again.")
+    }
+    if (d.unruled.isNotEmpty()) {
+        check(Severity.WARN, "${d.unruled.size} member(s) do not know write rules",
+            "${names(d.unruled)}: an older version, which takes any member's writes. Other nodes still refuse what the " +
+                "rules do not allow, but these can hold different values until they are upgraded.")
+    }
+    if (d.exposed.isNotEmpty()) {
+        check(Severity.WARN, "${d.exposed.size} value(s) should be private and are not",
+            "${names(d.exposed)}. A node wrote them that did not know the prefix is private. Every member can read them. " +
+                "Writing them again, or choosing the readers again on an administrator's node, encrypts them.")
+    }
+    if (d.unprivate.isNotEmpty()) {
+        check(Severity.WARN, "${d.unprivate.size} member(s) do not encrypt private values",
+            "${names(d.unprivate)}: an older version. What they write under a private prefix can be read by every " +
+                "member. Upgrade them.")
+    }
+    for (p in d.members.privates.filter { d.members.admin && it.readable && it.without.isNotEmpty() }) {
+        check(Severity.WARN, "${p.without.size} administrator(s) cannot read the values under \"${p.prefix}\"",
+            "${names(p.without)}: this node had not heard them when the readers were chosen. Choose them again once they " +
+                "are connected.")
+    }
+    if (d.metrics.kvBarred > 0) {
+        check(Severity.INFO, "${d.metrics.kvBarred} update(s) refused by a write rule",
+            "Their signer may not change those keys. A few are normal right after a rule is made; if it goes on, the " +
+                "activity feed names the keys.")
+    }
+    if (d.metrics.kvUnproven > 0) {
+        check(Severity.WARN, "${d.metrics.kvUnproven} update(s) refused because no member signed them",
+            "Somebody passed them on: a node without administrators set, or one that made them up. Diagnostics there " +
+                "name the keys, if it holds them itself.")
+    }
+    if (d.metrics.memberImpostors > 0) {
+        check(Severity.WARN, "${d.metrics.memberImpostors} packet(s) claimed to be from another member",
+            "They were refused; the activity feed names who signed them. A node that got a new key while keeping its " +
+                "address causes a few of these for half a minute.")
+    }
+}
+
+private fun encryptionChecks(d: NodeDiagnostics): List<HealthCheck> = buildList {
+    val plain = d.links.filterNot { it.encrypted }.map { it.addr }
+    val otherKey = d.links.filter { it.encrypted && it.key in d.acceptedKeys }.map { it.addr }
+    val peers = d.peers.map { it.addr }.toSet()
+    val lasting = d.links.filter { it.encrypted && !it.temporary && it.addr in peers }.map { it.addr }
+    if (lasting.isNotEmpty()) {
+        add(HealthCheck(
+            Severity.INFO,
+            "${lasting.size} node(s) use no temporary keys",
+            "${names(lasting)}: an older version. What is sent to them can be read by anybody who records it now and " +
+                "learns the pre-shared key one day.",
+        ))
+    }
+    if (d.allowUnencrypted && plain.isNotEmpty()) {
+        add(HealthCheck(
+            Severity.WARN,
+            "${plain.size} node(s) do not encrypt yet",
+            "${names(plain)}: a version from before encryption. What is sent to and from them can be read on the " +
+                "network. Upgrade them, then stop allowing nodes that do not encrypt, everywhere.",
+        ))
+    } else if (d.allowUnencrypted) {
+        add(HealthCheck(
+            Severity.WARN,
+            "Unencrypted packets are still allowed",
+            "Every node heard in the last half minute encrypts. If no other node is waiting to be upgraded, stop " +
+                "allowing nodes that do not encrypt in Settings: until then packets to a node not heard from yet " +
+                "can be read on the network, and binary values are refused.",
+        ))
+    } else if (plain.isNotEmpty()) {
+        add(HealthCheck(
+            Severity.WARN,
+            "${plain.size} node(s) refused because they do not encrypt",
+            "${names(plain)}: a version from before encryption, or one that still allows them and has not heard " +
+                "this node. Upgrade them, or allow nodes that do not encrypt in Settings until they are.",
+        ))
+    }
+    if (otherKey.isNotEmpty()) {
+        add(HealthCheck(
+            Severity.INFO,
+            "${otherKey.size} node(s) use another accepted key",
+            "${names(otherKey)}. This node sends with key ${d.keyFingerprint}. While the cluster moves to a new " +
+                "key, keep accepting the old one until this is gone.",
+        ))
+    } else if (d.acceptedKeys.isNotEmpty()) {
+        add(HealthCheck(
+            Severity.INFO,
+            "No node uses the other accepted key",
+            "Key ${d.acceptedKeys.joinToString(", ")} is accepted beside this node's own, ${d.keyFingerprint}, and " +
+                "nobody heard in the last half minute used it. If the move to a new key is finished, remove it " +
+                "from Settings.",
+        ))
+    }
+    if (!d.pskSet) {
+        add(HealthCheck(
+            Severity.INFO,
+            "No pre-shared key",
+            "The key comes from the cluster name alone. That keeps two clusters on one network apart but provides " +
+                "no secrecy: anyone who knows the name can read and write.",
+        ))
+    }
+}
+
 /** The diagnostics snapshot as text, for pasting into a bug report. */
 fun NodeDiagnostics.asReport(nowMs: Long): String = buildString {
     appendLine("rezoagwe node diagnostics")
@@ -623,6 +881,26 @@ fun NodeDiagnostics.asReport(nowMs: Long): String = buildString {
     appendLine("nick            $nick")
     appendLine("node id         $nodeId")
     appendLine("cluster         $cluster (key ${keyFingerprint}${if (pskSet) ", psk set" else ", no psk"})")
+    appendLine(
+        "encryption      ${if (allowUnencrypted) "not required (nodes that do not encrypt are allowed)" else "required"}" +
+            if (acceptedKeys.isEmpty()) "" else ", also accepting key ${acceptedKeys.joinToString(", ")}",
+    )
+    appendLine(
+        "members         " + (
+            if (!members.managed) "not checked (Settings)"
+            else "${members.members.size} member(s), ${members.waiting.size} waiting; this node: ${members.role.ifEmpty { "waiting" }}"
+            ) + ", ${members.self}",
+    )
+    if (key.seq > 0) {
+        appendLine("key changes     ${key.seq}, last ${java.time.Instant.ofEpochSecond(key.at)}; ${key.behind.size} here without it, ${key.away.size} away")
+    }
+    appendLine(
+        "stored data     " + when {
+            !persistence.enabled -> "nothing is stored"
+            persistence.encrypted -> "encrypted"
+            else -> "not encrypted (Settings)"
+        },
+    )
     appendLine("running         $running${if (running) ", up ${uptimeSec}s" else ""}")
     appendLine("port            configured $configuredPort, bound $boundPort, streams $streamListener")
     appendLine("addresses       local $localIpv4, advertising ${advertiseHost.ifEmpty { "(auto)" }}")
@@ -630,10 +908,17 @@ fun NodeDiagnostics.asReport(nowMs: Long): String = buildString {
     appendLine("intervals       gossip ${gossipIntervalMs}ms, heartbeat ${heartbeatIntervalMs}ms, evict ${evictThresholdMs}ms")
     appendLine("store           ${store.keys} keys, ${store.tombstones} tombstones, ${store.valueBytes} value bytes, clock ${store.clock}")
     appendLine("traffic         ${metrics.packetsSent} sent / ${metrics.packetsReceived} received, ${metrics.bytesSent}B / ${metrics.bytesReceived}B")
-    appendLine("drops           auth ${metrics.authFailures}, replay ${metrics.replayDrops}, skew ${metrics.skewDrops}, malformed ${metrics.malformedDrops}")
+    appendLine("drops           auth ${metrics.authFailures}, replay ${metrics.replayDrops}, skew ${metrics.skewDrops}, malformed ${metrics.malformedDrops}, unencrypted ${metrics.unencryptedDrops}, not allowed ${metrics.memberDrops}")
     appendLine("replication     ${metrics.kvApplied} applied, ${metrics.kvRejectedStale} stale, ${metrics.kvRefused} refused by limits")
     appendLine("chat delivery   ${metrics.chatGapsFound} gaps, ${metrics.chatRecovered} recovered, ${metrics.chatLost} lost, ${metrics.chatDuplicates} duplicates")
+    appendLine("confirmations   ${metrics.confirmOk} ok, ${metrics.confirmFailed} not enough, ${metrics.confirmServed} given to others")
     appendLine("anti-entropy    ${metrics.aeRounds} rounds, ${metrics.aePushed} pushed, ${metrics.aePulled} pulled")
+    for (r in repairs) {
+        appendLine(
+            "repairs         ${r.addr}: ${r.queued} queued (oldest ${r.oldestSec}s), ${r.bytes}B sent, " +
+                "${r.bytesPerSec}B/s, ${r.deferred} deferred, ${r.failed} failed",
+        )
+    }
     appendLine()
     appendLine("peers (${peers.size})")
     for (p in peers) {

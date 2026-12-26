@@ -30,6 +30,7 @@ type typedVector struct {
 	B     string `json:"b,omitempty"`
 	Node  string `json:"node,omitempty"`
 	Arg   string `json:"arg,omitempty"`
+	To    string `json:"to,omitempty"`
 	By    int64  `json:"by,omitempty"`
 	Out   string `json:"out"`
 	View  string `json:"view"`
@@ -40,6 +41,7 @@ type vectorStep struct {
 	Op     string       `json:"op"`
 	Key    string       `json:"key,omitempty"`
 	Value  string       `json:"value,omitempty"`
+	To     string       `json:"to,omitempty"`
 	By     int64        `json:"by,omitempty"`
 	Update *pb.KVUpdate `json:"update,omitempty"`
 	// Result is "applied", "stale" or the name of a refusal.
@@ -52,6 +54,8 @@ type vectorExpect struct {
 	Views       map[string]string `json:"views"`
 	Fingerprint []string          `json:"fingerprint"`
 	Tree        []pb.TreeNode     `json:"tree"`
+	// Summary is what a StateRequest would carry.
+	Summary string `json:"summary"`
 }
 
 type vectorScenario struct {
@@ -100,6 +104,10 @@ func runTyped(v typedVector) typedVector {
 		v.Out, err = pb.AddToSet(v.A, v.Node, v.Arg)
 	case "remove":
 		v.Out, _, err = pb.RemoveFromSet(v.A, v.Arg)
+	case "hset":
+		v.Out, err = pb.SetField(v.A, v.Node, v.Arg, v.To)
+	case "hdel":
+		v.Out, _, err = pb.RemoveField(v.A, v.Node, v.Arg)
 	}
 	if err != nil {
 		v.Out, v.Error = "", true
@@ -132,20 +140,29 @@ func runScenario(s vectorScenario) vectorScenario {
 			u, err = kv.AddElement(st.Key, st.Value)
 		case "remove":
 			u, err = kv.RemoveElement(st.Key, st.Value)
+		case "hset":
+			u, err = kv.SetField(st.Key, st.Value, st.To)
+		case "hdel":
+			u, err = kv.RemoveField(st.Key, st.Value)
 		case "apply":
 			applied, err = kv.ApplyWithReason(*st.Update)
 		case "sweep":
 			applied = kv.SweepExpired() > 0
 		}
-		if st.Op == "remove" {
+		if st.Op == "remove" || st.Op == "hdel" {
 			applied = !u.Version.Zero()
 		}
 		st.Result = outcome(applied, err)
 	}
 	s.Steps = steps
+	views := kv.Snapshot()
+	for k, v := range views {
+		views[k] = pb.DescribeValue(v) // JSON has no way to hold the bytes
+	}
 	s.Expect = vectorExpect{
-		Clock: kv.Clock(), Entries: kv.Updates(), Views: kv.Snapshot(),
+		Clock: kv.Clock(), Entries: kv.Updates(), Views: views,
 		Fingerprint: kv.FingerprintVersion(pb.FingerprintBuckets, 2).Buckets,
+		Summary:     kv.TreeSummary(pb.TreeDepth),
 	}
 	// The root, and every occupied node beneath it.
 	var walk func(prefix string)

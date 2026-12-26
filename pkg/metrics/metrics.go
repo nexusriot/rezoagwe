@@ -27,6 +27,19 @@ type Metrics struct {
 	ReplayDrops    atomic.Uint64
 	SkewDrops      atomic.Uint64
 	MalformedDrops atomic.Uint64
+	// UnencryptedDrops counts genuine packets of this cluster that were refused
+	// for not being encrypted.
+	UnencryptedDrops atomic.Uint64
+	// MemberDrops counts packets refused for who sent them, and MemberImpostors
+	// those of them that claimed to be from another member.
+	MemberDrops     atomic.Uint64
+	MemberImpostors atomic.Uint64
+	// KVUnproven counts updates refused because no member signed them.
+	KVUnproven atomic.Uint64
+	// KVBarred counts updates refused because their signer may not write the key.
+	KVBarred atomic.Uint64
+	// OldSessionDrops counts packets sealed for a temporary key that is gone.
+	OldSessionDrops atomic.Uint64
 
 	KVApplied atomic.Uint64
 	// Chat has no digest to repair it, so these are the only evidence that a
@@ -36,7 +49,11 @@ type Metrics struct {
 	ChatLost        atomic.Uint64
 	ChatPullsSent   atomic.Uint64
 	ChatPullsServed atomic.Uint64
-	ChatDuplicates  atomic.Uint64
+	// Confirmations asked of peers, by outcome, and answered for them.
+	ConfirmOK      atomic.Uint64
+	ConfirmFailed  atomic.Uint64
+	ConfirmServed  atomic.Uint64
+	ChatDuplicates atomic.Uint64
 	// ChatUnsolicited counts backlog lines dropped because nothing asked for
 	// them — the repair channel refusing to introduce state.
 	ChatUnsolicited atomic.Uint64
@@ -64,6 +81,10 @@ type Metrics struct {
 	AERounds atomic.Uint64
 	AEPushed atomic.Uint64
 	AEPulled atomic.Uint64
+	// AEDeferred counts entries that found the queue of their peer full, and
+	// RepairBytes what the queues sent.
+	AEDeferred  atomic.Uint64
+	RepairBytes atomic.Uint64
 
 	StateSyncOut atomic.Uint64
 	StateSyncIn  atomic.Uint64
@@ -136,6 +157,8 @@ type Gauges struct {
 	// Watchers are open watch subscriptions, which is what makes one leaked by
 	// a client visible before it is a memory problem.
 	Watchers int `json:"watchers"`
+	// RepairQueued is how many entries wait to be sent to a peer that lacks them.
+	RepairQueued int `json:"repair_queued"`
 }
 
 func New() *Metrics {
@@ -301,12 +324,22 @@ type Snapshot struct {
 	SkewDrops      uint64
 	MalformedDrops uint64
 
+	UnencryptedDrops uint64
+	MemberDrops      uint64
+	MemberImpostors  uint64
+	KVUnproven       uint64
+	KVBarred         uint64
+	OldSessionDrops  uint64
+
 	KVApplied          uint64
 	ChatGapsFound      uint64
 	ChatRecovered      uint64
 	ChatLost           uint64
 	ChatPullsSent      uint64
 	ChatPullsServed    uint64
+	ConfirmOK          uint64
+	ConfirmFailed      uint64
+	ConfirmServed      uint64
 	ChatDuplicates     uint64
 	ChatUnsolicited    uint64
 	ChatSelfAttributed uint64
@@ -322,6 +355,9 @@ type Snapshot struct {
 	AERounds uint64
 	AEPushed uint64
 	AEPulled uint64
+
+	AEDeferred  uint64
+	RepairBytes uint64
 
 	StateSyncOut uint64
 	StateSyncIn  uint64
@@ -353,12 +389,21 @@ func (m *Metrics) Snapshot() Snapshot {
 		ReplayDrops:        m.ReplayDrops.Load(),
 		SkewDrops:          m.SkewDrops.Load(),
 		MalformedDrops:     m.MalformedDrops.Load(),
+		UnencryptedDrops:   m.UnencryptedDrops.Load(),
+		MemberDrops:        m.MemberDrops.Load(),
+		MemberImpostors:    m.MemberImpostors.Load(),
+		KVUnproven:         m.KVUnproven.Load(),
+		KVBarred:           m.KVBarred.Load(),
+		OldSessionDrops:    m.OldSessionDrops.Load(),
 		KVApplied:          m.KVApplied.Load(),
 		ChatGapsFound:      m.ChatGapsFound.Load(),
 		ChatRecovered:      m.ChatRecovered.Load(),
 		ChatLost:           m.ChatLost.Load(),
 		ChatPullsSent:      m.ChatPullsSent.Load(),
 		ChatPullsServed:    m.ChatPullsServed.Load(),
+		ConfirmOK:          m.ConfirmOK.Load(),
+		ConfirmFailed:      m.ConfirmFailed.Load(),
+		ConfirmServed:      m.ConfirmServed.Load(),
 		ChatDuplicates:     m.ChatDuplicates.Load(),
 		ChatUnsolicited:    m.ChatUnsolicited.Load(),
 		ChatSelfAttributed: m.ChatSelfAttributed.Load(),
@@ -373,6 +418,8 @@ func (m *Metrics) Snapshot() Snapshot {
 		AERounds:           m.AERounds.Load(),
 		AEPushed:           m.AEPushed.Load(),
 		AEPulled:           m.AEPulled.Load(),
+		AEDeferred:         m.AEDeferred.Load(),
+		RepairBytes:        m.RepairBytes.Load(),
 		StateSyncOut:       m.StateSyncOut.Load(),
 		StateSyncIn:        m.StateSyncIn.Load(),
 		StreamErrors:       m.StreamErrors.Load(),
@@ -464,12 +511,21 @@ func (s Snapshot) Prometheus() string {
 	counter("replay_drops_total", "Packets dropped as replays.", s.ReplayDrops)
 	counter("skew_drops_total", "Packets dropped for timestamp skew.", s.SkewDrops)
 	counter("malformed_drops_total", "Packets dropped as unparseable.", s.MalformedDrops)
+	counter("unencrypted_drops_total", "Packets refused because they were not encrypted.", s.UnencryptedDrops)
+	counter("member_drops_total", "Packets refused for who sent them.", s.MemberDrops)
+	counter("member_impostors_total", "Packets refused because they claimed to be from another member.", s.MemberImpostors)
+	counter("kv_unproven_total", "Updates refused because no member signed them.", s.KVUnproven)
+	counter("kv_barred_total", "Updates refused because a write rule does not let their signer change the key.", s.KVBarred)
+	counter("old_session_drops_total", "Packets sealed for a temporary key this node no longer has.", s.OldSessionDrops)
 	counter("kv_applied_total", "Remote updates merged into the store.", s.KVApplied)
 	counter("chat_gaps_total", "Chat lines a sequence gap showed had not arrived.", s.ChatGapsFound)
 	counter("chat_recovered_total", "Missing chat lines a backlog pull recovered.", s.ChatRecovered)
 	counter("chat_lost_total", "Chat lines given up on: gone from the author's ring, or never answered.", s.ChatLost)
 	counter("chat_pulls_sent_total", "Backlog requests sent.", s.ChatPullsSent)
 	counter("chat_pulls_served_total", "Backlog requests answered for a peer.", s.ChatPullsServed)
+	counter("confirm_ok_total", "Values that enough other nodes said they saved.", s.ConfirmOK)
+	counter("confirm_failed_total", "Values that too few other nodes said they saved in time.", s.ConfirmFailed)
+	counter("confirm_served_total", "Values saved because a peer asked for it.", s.ConfirmServed)
 	counter("chat_duplicates_total", "Chat lines dropped as already held.", s.ChatDuplicates)
 	counter("chat_unsolicited_total", "Backlog lines dropped because nothing asked for them.", s.ChatUnsolicited)
 	counter("chat_self_attributed_total", "Inbound chat claiming to be written by this node.", s.ChatSelfAttributed)
@@ -484,6 +540,8 @@ func (s Snapshot) Prometheus() string {
 	counter("anti_entropy_rounds_total", "Digests sent.", s.AERounds)
 	counter("anti_entropy_pushed_total", "Entries pushed to a lagging peer.", s.AEPushed)
 	counter("anti_entropy_pulled_total", "Entries requested from a peer.", s.AEPulled)
+	counter("anti_entropy_deferred_total", "Entries left for a later round because the queue of their peer was full.", s.AEDeferred)
+	counter("repair_bytes_total", "Bytes of repairs sent to peers.", s.RepairBytes)
 	counter("state_sync_out_total", "Snapshots served.", s.StateSyncOut)
 	counter("state_sync_in_total", "Snapshots received.", s.StateSyncIn)
 	counter("stream_errors_total", "Stream (TCP) failures.", s.StreamErrors)
@@ -504,6 +562,7 @@ func (s Snapshot) Prometheus() string {
 	gauge("lamport_clock", "This node's Lamport counter.", s.Gauges.Clock)
 	gauge("uptime_seconds", "Seconds since this node started.", uint64(s.Gauges.UptimeSec))
 	gauge("watchers", "Open watch subscriptions.", uint64(s.Gauges.Watchers))
+	gauge("repair_queued", "Entries waiting to be sent to peers that lack them.", uint64(s.Gauges.RepairQueued))
 
 	s.GossipRound.prometheus(&b, "gossip_round_seconds",
 		"Time to complete one gossip tick: peer gossip, an anti-entropy round and a chat-gap pull.")

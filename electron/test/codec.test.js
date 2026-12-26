@@ -3,18 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Codec, DecodeError, deriveKey, keyFingerprint, HEADER_LEN } = require('../src/proto/codec');
+const { Codec, DecodeError, deriveKey, keyFingerprint, SEALED_OVERHEAD, SEALED_MAGIC, frameWith } = require('../src/proto/codec');
 const { Kind } = require('../src/proto/wire');
-
-// A frame produced by the *Go* codec, and the second the clock was pinned to.
-// The same vectors the Android app is held to: if this file and Go disagree, the
-// app cannot talk to any cluster, and no amount of UI testing would show it.
-const GO_FRAME = '00f22451949b5ebb9e000000006a7efed20c99f6e1b637e6b1604e08b2168d0cea'
-  + 'c41edf41f1e81f52429255b1cf25c7777b22616374696f6e223a22736574222c22'
-  + '6b6579223a22636f6c6f7572222c2276616c7565223a22626c7565222c22766572'
-  + '73696f6e223a7b22636f756e746572223a372c226e6f6465223a22676f2d6e6f64'
-  + '65227d7d';
-const GO_FRAME_TS = 1786707666;
 
 const rejects = (t, expected, fn) => {
   try {
@@ -25,34 +15,8 @@ const rejects = (t, expected, fn) => {
   }
 };
 
-test('key derivation matches the Go proto.DeriveKey vectors', () => {
-  assert.equal(
-    deriveKey('', 'rezoagwe').toString('hex'),
-    '557630ced9a5d93a06aa171910b5453186a09d1db4cc1f22c16ca0aa6b4b7eec',
-  );
-  assert.equal(
-    deriveKey('s3cret', 'prod').toString('hex'),
-    '02e49ce58c95bd03572f543a1a2b99a9bd3d9a5e65e2b9196ea4865898efb43c',
-  );
-});
-
 test('an empty cluster name falls back to the default, as Go does', () => {
   assert.deepEqual(deriveKey('k', ''), deriveKey('k', 'rezoagwe'));
-});
-
-test('a frame produced by the Go node decodes here', () => {
-  // The clock is pinned to the frame's own timestamp so the skew check does not
-  // give this test a shelf life.
-  const codec = new Codec('s3cret', 'prod', { now: () => GO_FRAME_TS * 1000 });
-  const { kind, body } = codec.decode(Buffer.from(GO_FRAME, 'hex'));
-  assert.equal(kind, Kind.KV);
-  const update = JSON.parse(body.toString('utf8'));
-  assert.deepEqual(update, {
-    action: 'set',
-    key: 'colour',
-    value: 'blue',
-    version: { counter: 7, node: 'go-node' },
-  });
 });
 
 test('what this app encodes is what Go expects to read', () => {
@@ -61,9 +25,9 @@ test('what this app encodes is what Go expects to read', () => {
     action: 'set', key: 'colour', value: 'blue', version: version(7, 'go-node'),
   }));
   assert.equal(body, '{"action":"set","key":"colour","value":"blue","version":{"counter":7,"node":"go-node"}}');
-  const frame = new Codec('s3cret', 'prod').encodeBody(Kind.KV, body);
-  assert.equal(frame[0], Kind.KV);
-  assert.equal(frame.length, HEADER_LEN + Buffer.byteLength(body));
+  const frame = new Codec('s3cret', 'prod').encode(Kind.KV, JSON.parse(body));
+  assert.equal(frame.length, SEALED_OVERHEAD + Buffer.byteLength(body));
+  assert.equal(frame.includes('colour'), false, 'the packet can be read on the network');
 });
 
 test('a frame round-trips through a second codec with the same key', () => {
@@ -135,9 +99,9 @@ test('the replay cache is pruned rather than grown forever', () => {
 // mismatch. The vector this test used to pin — '557630ce' — was that key
 // prefix, so the test asserted the bug, under a name that described the fix.
 test('the key fingerprint matches the Go node', () => {
-  assert.equal(keyFingerprint('', 'rezoagwe'), 'a4b7437d');
-  assert.equal(keyFingerprint('s3cret', 'prod'), 'f3e8452a');
-  assert.equal(keyFingerprint('demo', 'hwtest'), 'b526a31e');
+  assert.equal(keyFingerprint('', 'rezoagwe'), '4501509b');
+  assert.equal(keyFingerprint('s3cret', 'prod'), '0439919f');
+  assert.equal(keyFingerprint('demo', 'hwtest'), 'ac4dfc2e');
   assert.notEqual(keyFingerprint('a', 'c'), keyFingerprint('b', 'c'));
   assert.equal(keyFingerprint('a', 'c').length, 8);
 });
@@ -153,6 +117,69 @@ test('the key fingerprint is not key material', () => {
 
 test('decodeJSON reports a malformed body rather than throwing a parse error', () => {
   const codec = new Codec('k', 'c');
-  const frame = codec.encodeBody(Kind.KV, 'not json');
+  const frame = frameWith(codec.keys[0], SEALED_MAGIC, Buffer.alloc(24, 1), [codec.header(Kind.KV), Buffer.from('not json')]);
   rejects(assert, DecodeError.MALFORMED, () => new Codec('k', 'c').decodeJSON(frame));
+});
+
+// ---- while a cluster changes to encryption, or to another key ----------------
+
+const at = (t) => ({ now: () => t.now });
+
+test('a node that requires encryption sends one packet, and only that', () => {
+  const c = new Codec('k', 'c');
+  assert.equal(c.message(Kind.HELLO, {}).frames('a:1').length, 1);
+  assert.equal(c.message(Kind.HELLO, {}).frames('a:1')[0][0], 0xe3);
+});
+
+test('a peer gets the form it was last heard in, and both when it was not heard', () => {
+  const t = { now: 1_000_000_000 };
+  const old = new Codec('k', 'c', { allowUnencrypted: true, ...at(t) });
+  const c = new Codec('k', 'c', { allowUnencrypted: true, ...at(t) });
+  const forms = (addr) => c.message(Kind.HELLO, {}).frames(addr).map((f) => f[0] === 0xe3);
+  assert.deepEqual(forms('a:1'), [true, false]);
+  c.heard('a:1', c.decode(old.message(Kind.HELLO, {}).signed()));
+  assert.deepEqual(forms('a:1'), [false]);
+  c.understands('a:1');
+  assert.deepEqual(forms('a:1'), [true]);
+  assert.deepEqual(c.linkStates().map((l) => l.encrypted), [true]);
+  t.now += 31_000;
+  assert.deepEqual(forms('a:1'), [true, false], 'the memory outlived its half minute');
+  assert.deepEqual(c.linkStates(), []);
+});
+
+test('a message sent both ways is taken once, whichever arrives first', () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const frames = new Codec('k', 'c', { allowUnencrypted: true }).message(Kind.HELLO, {}).frames('x:1');
+    const to = new Codec('k', 'c', { allowUnencrypted: true });
+    to.decode(frames[order[0]]);
+    rejects(assert, DecodeError.TWIN, () => to.decode(frames[order[1]]));
+    rejects(assert, DecodeError.REPLAY, () => to.decode(frames[order[0]]));
+  }
+});
+
+test('a refused unencrypted packet does not use up its encrypted twin', () => {
+  const [sealed, signed] = new Codec('k', 'c', { allowUnencrypted: true }).message(Kind.HELLO, { from: 'x:1' }).frames('x:1');
+  const strict = new Codec('k', 'c');
+  assert.throws(() => strict.decode(signed), (e) => e.reason === DecodeError.UNENCRYPTED && JSON.parse(e.frame.body).from === 'x:1');
+  strict.decode(sealed);
+});
+
+test('an unencrypted packet leaves out binary values, and is not sent for one alone', () => {
+  const c = new Codec('k', 'c', { allowUnencrypted: true });
+  const bin = { key: 'b', value: '/w==', enc: 'b64' };
+  const text = { key: 't', value: 'x' };
+  assert.equal(c.message(Kind.KV, bin).signed(), null);
+  assert.equal(c.message(Kind.KV, bin).frames('a:1').length, 1);
+  assert.equal(c.message(Kind.KV_BATCH, { updates: [bin] }).signed(), null);
+  const body = (kind, v) => JSON.parse(new Codec('k', 'c', { allowUnencrypted: true }).decode(c.message(kind, v).signed()).body);
+  assert.deepEqual(body(Kind.KV_BATCH, { updates: [bin, text] }), { updates: [text] });
+  assert.deepEqual(body(Kind.STATE_RESPONSE, { kv: [bin, text], chat: [] }), { kv: [text], chat: [] });
+});
+
+test('a further key is opened, never used to send', () => {
+  const next = new Codec('new', 'c', { accept: ['old'] });
+  const old = new Codec('old', 'c');
+  assert.equal(next.decode(old.encode(Kind.HELLO, {})).key, keyFingerprint('old', 'c'));
+  assert.deepEqual(next.acceptedKeys(), [keyFingerprint('old', 'c')]);
+  rejects(assert, DecodeError.BAD_MAC, () => old.decode(next.encode(Kind.HELLO, {})));
 });

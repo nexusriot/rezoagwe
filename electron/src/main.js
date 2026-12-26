@@ -1,7 +1,7 @@
 'use strict';
 
 const {
-  app, BrowserWindow, ipcMain, Menu, shell, clipboard, dialog, Tray, nativeImage,
+  app, BrowserWindow, ipcMain, Menu, shell, clipboard, dialog, Tray, nativeImage, safeStorage, Notification,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -11,8 +11,15 @@ const restorePlans = new (require('./core/restore').RestorePlans)();
 const { healthChecks, asReport } = require('./core/diagnostics');
 const { StoreRefusal } = require('./core/refusal');
 const { importMessage } = require('./core/settings');
+const { systemSecrets } = require('./core/secrets');
+const { Vault, Kind: FileKind, openBackup } = require('./core/vault');
 const { version, versionZero } = require('./proto/wire');
+const { isBinary, describeValue } = require('./proto/value');
+const files = require('./core/files');
+const { confirm } = require('./core/confirm');
 const { TrayMode } = require('./tray');
+const { Notices } = require('./core/notices');
+const { setAutoStart, startedHidden } = require('./autostart');
 
 let runtime;
 let win;
@@ -31,6 +38,36 @@ function applyTrayMode() {
     trayMode.update(runtime.engine.status());
   } catch (e) {
     send('toast', { kind: 'warn', text: `This desktop has no tray (${e.message}); closing the window will quit` });
+  }
+}
+
+/** Notifications on the screen, by group: a new one takes the place of the last. */
+const shownNotices = new Map();
+
+const notices = new Notices({
+  settings: () => runtime.settings,
+  watching: () => !!win && !win.isDestroyed() && win.isFocused(),
+  show: ({ group, title, body, screen }) => {
+    if (!Notification.isSupported()) return;
+    if (shownNotices.has(group)) shownNotices.get(group).close();
+    const n = new Notification({ title, body });
+    // Held on to, or it could be collected before it is clicked.
+    shownNotices.set(group, n);
+    n.on('click', () => {
+      showWindow();
+      if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => send('app:show', screen));
+      else send('app:show', screen);
+    });
+    n.on('close', () => { if (shownNotices.get(group) === n) shownNotices.delete(group); });
+    n.show();
+  },
+});
+
+function applyAutoStart() {
+  try {
+    setAutoStart(runtime.settings.startAtLogin, { app });
+  } catch (e) {
+    send('toast', { kind: 'warn', text: `Starting at login could not be changed: ${e.message}` });
   }
 }
 
@@ -122,9 +159,9 @@ function buildMenu() {
     {
       label: 'Store',
       submenu: [
-        { label: 'Export…', click: () => exportStore() },
-        { label: 'Import (merge by version)…', click: () => importStore(false) },
-        { label: 'Import (seed as local writes)…', click: () => importStore(true) },
+        { label: 'Export…', click: () => ask('export') },
+        { label: 'Import (merge by version)…', click: () => ask('import') },
+        { label: 'Import (seed as local writes)…', click: () => ask('seed') },
         { type: 'separator' },
         { label: 'Copy diagnostics report', click: () => copyReport() },
       ],
@@ -155,7 +192,31 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-async function exportStore() {
+/** The window asks for the password, so a menu item has it carry out the whole thing. */
+function ask(what) {
+  showWindow();
+  send('store:ask', what);
+}
+
+/** The backup chosen last, while its password is being asked for. */
+let pendingBackup = '';
+
+/** Picks and reads a backup: { text }, { needsPassword, wrong }, or null when cancelled. */
+async function readBackup(title, password) {
+  if (password === undefined || !pendingBackup) {
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title, properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (canceled || !filePaths.length) return null;
+    [pendingBackup] = filePaths;
+  }
+  if (fs.statSync(pendingBackup).size > 64 * 1024 * 1024) throw new Error('Backup exceeds 64 MiB; split the backup for larger exports');
+  const result = openBackup(fs.readFileSync(pendingBackup), password, runtime.settingsStore.storageKey);
+  if (!result.needsPassword) pendingBackup = '';
+  return result;
+}
+
+async function exportStore(password) {
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     title: 'Export the store',
     defaultPath: `rezoagwe-${runtime.settings.cluster}-${Date.now()}.json`,
@@ -163,22 +224,18 @@ async function exportStore() {
   });
   if (canceled || !filePath) return;
   try {
-    fs.writeFileSync(filePath, runtime.engine.export(), 'utf8');
-    send('toast', { kind: 'ok', text: `Exported to ${filePath}` });
+    fs.writeFileSync(filePath, new Vault(password || '').seal(FileKind.EXPORT, Buffer.from(runtime.engine.export())), { mode: 0o600 });
+    send('toast', { kind: 'ok', text: `Exported to ${filePath}${password ? ', encrypted' : ''}` });
   } catch (e) {
     send('toast', { kind: 'error', text: `Export failed: ${e.message}` });
   }
 }
 
-async function importStore(asLocalWrites) {
-  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
-    title: asLocalWrites ? 'Seed the store from a file' : 'Merge a file into the store',
-    properties: ['openFile'],
-    filters: [{ name: 'JSON', extensions: ['json'] }],
-  });
-  if (canceled || !filePaths.length) return;
+async function importStore(asLocalWrites, password) {
   try {
-    const text = fs.readFileSync(filePaths[0], 'utf8');
+    const backup = await readBackup(asLocalWrites ? 'Seed the store from a file' : 'Merge a file into the store', password);
+    if (!backup || backup.needsPassword) return backup;
+    const { text } = backup;
     // Under withProfile, so a cluster switch cannot retire the engine halfway.
     const result = await runtime.withProfile((engine) => engine.importEntries(text, asLocalWrites));
     send('toast', {
@@ -188,6 +245,7 @@ async function importStore(asLocalWrites) {
   } catch (e) {
     send('toast', { kind: 'error', text: `Import failed: ${e.message}` });
   }
+  return null;
 }
 
 function copyReport() {
@@ -205,6 +263,7 @@ function registerIpc() {
   handle('app:applySettings', async (partial) => {
     const applied = await runtime.applySettings(partial);
     applyTrayMode();
+    applyAutoStart();
     return applied;
   });
 
@@ -212,13 +271,19 @@ function registerIpc() {
   handle('node:stop', () => runtime.stopNode());
   handle('node:submit', (text) => runtime.engine.submit(text).then(() => ({ ok: true })));
   handle('node:history', (key) => runtime.engine.history(key).map((h) => ({
-    version: h.version, value: h.value, deleted: h.deleted, local: h.local, at: h.at,
+    version: h.version, value: h.private === 'locked' ? '(private: this node is not one of its readers)' : describeValue(h.value), deleted: h.deleted, local: h.local, at: h.at,
     writer: runtime.engine.writerName(h.version.node),
   })));
 
-  handle('kv:list', (req) => runtime.engine.store.page(req || {}));
-  handle('kv:get', (key) => runtime.engine.store.entry(key));
-  handle('kv:set', async ({ key, value, ttlSeconds, guard, expect }) => {
+  handle('kv:signature', (key) => runtime.engine.signature(key));
+  handle('node:chatPage', (req) => runtime.engine.chatPage(req || {}));
+  handle('kv:list', (req) => runtime.engine.store.pageAfter(req || {}));
+  handle('kv:get', (key) => {
+    const e = runtime.engine.store.entry(key);
+    return e && isBinary(e.value) ? { ...e, value: describeValue(e.value), binary: true } : e;
+  });
+  // With copies, the answer also says whether that many other nodes saved it.
+  const writeKey = async ({ key, value, ttlSeconds, guard, expect, copies }) => {
     // A guarded write is a compare-and-swap against the version the form was
     // opened with; a guard on a new key means "only if absent", which is the
     // zero version.
@@ -227,24 +292,55 @@ function registerIpc() {
     // as one: "a peer changed it" is the wrong thing to tell someone whose
     // value was simply too big, and for a while it was not reported at all.
     try {
-      if (!guard) {
-        await runtime.engine.set(key, value, ttlSeconds || 0);
-        return { ok: true };
-      }
+      const { engine } = runtime;
       const expected = expect && !versionZero(expect) ? expect : version(0, '');
-      const written = await runtime.engine.compareAndSet(key, value, ttlSeconds || 0, expected);
-      return written ? { ok: true } : { ok: false, refused: true };
+      const written = guard
+        ? await engine.compareAndSet(key, value, ttlSeconds || 0, expected)
+        : await engine.set(key, value, ttlSeconds || 0);
+      if (guard && !written) return { ok: false, refused: true };
+      return copies > 0 && written ? { ok: true, confirmation: await confirm(engine, written, { copies }) } : { ok: true };
     } catch (e) {
       if (e instanceof StoreRefusal) return { ok: false, rejected: true, reason: e.message };
       throw e;
     }
+  };
+  handle('kv:set', writeKey);
+  handle('kv:confirm', ({ key, copies, synced }) => runtime.engine.confirmKey(key, { copies: copies || 0, synced: !!synced }));
+
+  let pickedFile = '';
+  handle('kv:pickFile', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, { title: 'Choose a file to store', properties: ['openFile'] });
+    if (canceled || !filePaths.length) return null;
+    [pickedFile] = filePaths;
+    return files.describeFile(pickedFile);
+  });
+  handle('kv:setFile', async ({ large, ...req }) => {
+    let value;
+    try {
+      if (!pickedFile) throw new Error('no file is chosen');
+      value = files.readValue(pickedFile, { large });
+    } catch (e) {
+      return { ok: false, rejected: true, reason: e.message };
+    }
+    return writeKey({ ...req, value });
+  });
+  handle('kv:saveFile', async (key) => {
+    const { canceled, filePath } = await dialog.showSaveDialog(win, { title: 'Save the value', defaultPath: files.fileNameFor(key) });
+    if (canceled || !filePath) return null;
+    const e = runtime.engine.store.entry(key); // as it is once the dialog closes
+    if (!e) throw new Error('This key was deleted meanwhile');
+    if (e.private === 'locked') throw new Error('This value is private, and this node is not one of its readers');
+    files.writeValue(filePath, e.value);
+    return filePath;
   });
 
-  handle('kv:operate', async ({ key, op, arg }) => {
+  handle('kv:operate', async ({ key, op, arg, field }) => {
     const { engine } = runtime;
     try {
       if (op === 'add') await engine.addElement(key, arg);
       else if (op === 'remove') await engine.removeElement(key, arg);
+      else if (op === 'hset') await engine.setField(key, field, arg);
+      else if (op === 'hdel') await engine.removeField(key, field);
       else await engine.increment(key, arg);
       return { ok: true };
     } catch (e) {
@@ -254,18 +350,42 @@ function registerIpc() {
   });
 
   handle('kv:delete', async ({ key, guard, expect }) => {
-    if (!guard) {
-      await runtime.engine.delete(key);
-      return { ok: true };
+    try {
+      if (!guard) {
+        await runtime.engine.delete(key);
+        return { ok: true };
+      }
+      const removed = await runtime.engine.compareAndDelete(key, expect || version(0, ''));
+      return removed ? { ok: true } : { ok: false, refused: true };
+    } catch (e) {
+      if (e instanceof StoreRefusal) return { ok: false, rejected: true, reason: e.message };
+      throw e;
     }
-    const removed = await runtime.engine.compareAndDelete(key, expect || version(0, ''));
-    return removed ? { ok: true } : { ok: false, refused: true };
   });
 
   handle('peer:sync', (addr) => runtime.engine.requestStateFrom(addr).then(() => ({ ok: true })));
   handle('peer:add', (addr) => ({ ok: runtime.engine.addPeer(addr) }));
   handle('peer:forget', (addr) => ({ ok: runtime.engine.forgetPeer(addr) }));
   handle('peer:gossip', (addr) => runtime.engine.gossipTo(addr).then(() => ({ ok: true })));
+
+  handle('member:set', async (member, role) => ({ ...(await runtime.engine.setMember(member, role)) }));
+  handle('member:remove', async (member, changeKey) => ({ ...(await runtime.engine.removeMember(member, !!changeKey)) }));
+  handle('member:invite', ({ role, seconds, addr } = {}) => runtime.engine.invite({
+    role: String(role || ''), seconds: Number(seconds) || 0, addrs: String(addr || '').split(',').map((a) => a.trim()).filter(Boolean),
+  }));
+  handle('member:uninvite', (id) => runtime.engine.cancelInvite(String(id)));
+  handle('member:changeKey', () => runtime.engine.changeKey());
+  handle('member:previewJoin', (code) => runtime.previewInvitation(code));
+  handle('member:join', (code) => runtime.useInvitation(code));
+  handle('member:rule', (prefix, writers, off) => runtime.engine.setRule(String(prefix), Array.isArray(writers) ? writers.map(String) : [], !!off)
+    .then(({ adopted }) => ({ adopted })));
+  handle('member:readers', (prefix, readers, off) => runtime.engine.setReaders(String(prefix), Array.isArray(readers) ? readers.map(String) : [], !!off)
+    .then(({ rule, ...report }) => report));
+  handle('member:vouch', () => runtime.engine.vouch());
+  handle('member:copyId', () => {
+    clipboard.writeText(runtime.engine.members.self.member);
+    return { ok: true };
+  });
 
   handle('bootstrap:start', () => runtime.startBootstrap());
   handle('bootstrap:stop', () => runtime.stopBootstrap());
@@ -282,23 +402,54 @@ function registerIpc() {
     return { ok: true };
   });
 
-  handle('store:export', () => exportStore().then(() => ({ ok: true })));
-  handle('restore:open', async (options) => {
-    const {canceled,filePaths}=await dialog.showOpenDialog(win,{title:'Preview backup restore',properties:['openFile'],filters:[{name:'JSON',extensions:['json']}]});
-    if(canceled||!filePaths.length)return null;
-    const stat=fs.statSync(filePaths[0]);if(stat.size>64*1024*1024)throw new Error('Backup exceeds 64 MiB; split the backup for larger exports');
-    return restorePlans.preview(runtime.engine,JSON.parse(fs.readFileSync(filePaths[0],'utf8')),options||{});
+  handle('store:export', (password) => exportStore(password).then(() => ({ ok: true })));
+  handle('restore:open', async (options, password) => {
+    const backup = await readBackup('Preview backup restore', password);
+    if (!backup || backup.needsPassword) return backup;
+    return restorePlans.preview(runtime.engine, JSON.parse(backup.text), options || {});
   });
   handle('restore:page', (id,offset)=>restorePlans.page(runtime.engine,id,offset));
   handle('restore:detail',(id,key)=>restorePlans.detail(runtime.engine,id,key));
-  handle('restore:apply',(id,keys)=>runtime.withProfile(engine=>restorePlans.apply(engine,id,keys)));
-  handle('store:import', (asLocalWrites) => importStore(asLocalWrites).then(() => ({ ok: true })));
+  handle('restore:start', async (id, keys) => (await runtime.startRestore(restorePlans, id, keys)).view());
+  handle('restore:latest', () => {
+    const job = restorePlans.latest(runtime.engine);
+    return job && job.view();
+  });
+  handle('restore:job', (id, page) => restorePlans.job(runtime.engine, id).view(page || {}));
+  handle('restore:cancel', (id) => {
+    const job = restorePlans.job(runtime.engine, id);
+    job.cancel();
+    return job.view();
+  });
+  handle('restore:save', async (id) => {
+    const results = restorePlans.job(runtime.engine, id).results();
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title: 'Save restore results', defaultPath: `rezoagwe-restore-${id.slice(0, 8)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (canceled || !filePath) return null;
+    // Key names can be sensitive too, so a new file is private.
+    fs.writeFileSync(filePath, `${JSON.stringify(results, null, 2)}\n`, { mode: 0o600 });
+    return filePath;
+  });
+  handle('store:import', (asLocalWrites, password) => importStore(asLocalWrites, password));
+
+  handle('storage:status', () => runtime.storageStatus());
+  handle('storage:unlock', (key) => runtime.unlock(key));
+  handle('storage:setAside', () => runtime.setAsideLocked());
+  handle('storage:copyKey', () => {
+    const key = runtime.settingsStore.storageKey;
+    if (key) clipboard.writeText(key);
+    return { ok: !!key };
+  });
 }
 
 function forwardEvents() {
-  for (const event of ['entries', 'peers', 'chat', 'activity', 'status', 'metrics', 'topology']) {
+  for (const event of ['entries', 'peers', 'chat', 'activity', 'status', 'metrics', 'topology', 'members']) {
     runtime.on(event, (payload) => send(`node:${event}`, payload));
   }
+  runtime.on('notice', (n) => notices.take(n));
+  runtime.on('settings', (payload) => send('app:settings', payload));
   runtime.on('bootstrap-roster', (payload) => send('bootstrap:roster', payload));
   runtime.on('bootstrap-status', (payload) => send('bootstrap:status', payload));
   runtime.on('error-message', (text) => send('toast', { kind: 'error', text }));
@@ -321,12 +472,15 @@ if (!primaryInstance) {
 
 app.whenReady().then(async () => {
   if (!primaryInstance) return;
-  runtime = new Runtime(app.getPath('userData'));
+  runtime = new Runtime(app.getPath('userData'), { secrets: systemSecrets(safeStorage) });
   registerIpc();
   forwardEvents();
   buildMenu();
-  createWindow();
+  const hidden = startedHidden(app);
+  if (!hidden) createWindow();
   applyTrayMode();
+  if (hidden && !runtime.settings.closeToTray) createWindow(); // or there would be nothing to see of it
+  if (runtime.settings.startAtLogin) applyAutoStart(); // the app may have moved
   runtime.on('status', (status) => trayMode.update(status));
 
   const s = runtime.settings;

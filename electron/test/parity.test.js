@@ -8,6 +8,7 @@ const { NodeEngine, DEFAULTS } = require('../src/core/node-engine');
 const { MemNetwork } = require('../src/net/mem');
 const { KVAction } = require('../src/proto/wire');
 const W = require('../src/proto/wire');
+const { settle: turns } = require('./settle');
 
 /**
  * The three implementations are one protocol, so a correctness fix in the Go
@@ -46,7 +47,7 @@ function cluster() {
   return { make, stopAll };
 }
 
-const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const settle = (ms = 60) => turns(ms);
 
 test('the digest is never wider than one round can repair', () => {
   const widths = (cfg) => {

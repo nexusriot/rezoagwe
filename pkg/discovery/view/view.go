@@ -259,13 +259,17 @@ type PathForm struct {
 	Form *tview.Form
 	Path *tview.InputField
 	Seed *tview.Checkbox
+	// Password encrypts an export, or opens one.
+	Password *tview.InputField
 }
 
 // NewPathForm asks for a file path. seedLabel is empty for export, which has no
 // merge mode to choose.
 func (v *View) NewPathForm(title, initial, seedLabel string) *PathForm {
 	path := tview.NewInputField().SetLabel("File").SetFieldWidth(50).SetText(initial)
-	form := tview.NewForm().AddFormItem(path)
+	password := tview.NewInputField().SetLabel("Password").SetFieldWidth(30).SetMaskCharacter('*').
+		SetPlaceholder("none: not encrypted")
+	form := tview.NewForm().AddFormItem(path).AddFormItem(password)
 
 	var seed *tview.Checkbox
 	if seedLabel != "" {
@@ -280,5 +284,5 @@ func (v *View) NewPathForm(title, initial, seedLabel string) *PathForm {
 		}
 		return event
 	})
-	return &PathForm{Form: form, Path: path, Seed: seed}
+	return &PathForm{Form: form, Path: path, Password: password, Seed: seed}
 }

@@ -75,6 +75,14 @@ fun RezoagweApp() {
     var screen by rememberSaveable { mutableStateOf(Screen.KEYS) }
     var split by rememberSaveable { mutableStateOf(true) }
     val snackbar = remember { SnackbarHostState() }
+    val asked by Runtime.screenAsked.collectAsState()
+
+    LaunchedEffect(asked) {
+        asked?.let { name ->
+            Screen.entries.find { it.name.equals(name, ignoreCase = true) }?.let { screen = it }
+            Runtime.askForScreen(null)
+        }
+    }
 
     LaunchedEffect(error) {
         error?.let {
@@ -82,6 +90,8 @@ fun RezoagweApp() {
             Runtime.clearError()
         }
     }
+
+    JoinDialog()
 
     val node = engine
     val rendezvous = bootstrap

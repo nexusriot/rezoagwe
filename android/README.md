@@ -8,11 +8,15 @@ same wire protocol as the Go implementation.
 * **Keys** — the KV store: create, edit and delete, with an optional TTL and
   a *Guard* checkbox that turns the save into a compare-and-swap against the
   version that was on screen. Each row shows its version and, for a key with
-  an expiry, the time it has left. Per-key version history is one tap away.
+  an expiry, the time it has left. Per-key version history is one tap away. Counters, sets
+  and maps have editors of their own, a file can be stored as a value and saved back, and a
+  write can wait until other nodes have saved it.
 * **Chat** — messages, `/me` emotes, direct messages, and the same slash
-  commands the terminal client has (`/help` lists them).
+  commands the terminal client has (`/help` lists them). Older lines can be paged through
+  and searched.
 * **Peers** — who is in the cluster, with nicknames and last-seen ages, plus
-  the start/stop control for the node itself.
+  the start/stop control for the node itself. On an administrator's phone also who belongs,
+  invitations as QR codes, who may change and who can read which keys, and changing the pre-shared key.
 * **Graph** — the cluster drawn as a graph: this node in the middle, its
   peers on the first ring, and nodes it only knows from gossip further out.
   Links both ends confirm are solid, links only one end claims are dashed.
@@ -32,9 +36,11 @@ same wire protocol as the Go implementation.
   topology. *Copy report* puts all of it on the clipboard for a bug report.
 * **Bootstrap** — run the rendezvous service here, so the phone is the
   meeting point a LAN cluster forms around. It never sees KV data or chat.
-* **Settings** — nickname, port, advertised host, bootstrap seeds, cluster
-  name, pre-shared key, the tombstone GC age, and storage limits, which list
-  what they would affect before they apply.
+* **Settings** — joining a cluster with an invitation (or scan its QR code with the camera), nickname, port, advertised host, bootstrap seeds, cluster
+  name, pre-shared key, the tombstone GC age, how much chat to keep, a limit on repair traffic, and
+  storage limits, which list what they would affect before they apply. Also whether the node starts again with
+  the phone, and what to be notified of while the app is not on the screen: messages to you, devices
+  that ask to join, and changes of keys you name. A notification names keys and never shows a value.
 
 ## Phones and tablets
 
@@ -54,7 +60,8 @@ with the keyboard instead of hiding behind it.
 
 A foreground service keeps whichever roles are running alive: a gossip node
 that only runs while its screen is open is not participating in a cluster,
-since peers evict it seconds after the phone sleeps.
+since peers evict it seconds after the phone sleeps. Its type is `specialUse`, because Android 15 ends a
+`dataSync` service after six hours a day and lets none start at boot.
 
 ## Build
 
@@ -82,18 +89,42 @@ Leave *Advertise host* blank and the app uses its own LAN address, which is
 what peers need to reach it.
 
 Nodes only talk to peers with the same cluster **and** key. Without a key the
-framing key comes from the cluster name alone: that separates two clusters
-sharing a network, but provides no secrecy.
+encryption key comes from the cluster name alone: that separates two clusters
+sharing a network, but hides nothing from anyone who knows the name. *Another
+key to accept* and *Allow nodes that do not encrypt yet* are for changing the key and
+for upgrading a cluster, both temporary
+([manual](../MANUAL.md#15-encryption-and-changing-the-key)).
+
+*Administrators* in Settings turns on approval of members; the Peers screen lists them,
+shows this phone's member id and, on an administrator's phone, has the buttons
+([manual](../MANUAL.md#17-deciding-who-belongs)). A key's *History* says who signed its value
+([manual](../MANUAL.md#who-wrote-a-value)). *Who may change what*, also there, keeps keys to
+certain members ([manual](../MANUAL.md#who-may-change-which-keys)).
+
+The pre-shared key is stored encrypted by the Android Keystore. *Encrypt stored data*
+does the same for the node's files; copy the recovery key, since the Keystore's own key
+cannot leave the device ([manual](../MANUAL.md#16-encrypted-storage)). For that reason,
+and because two devices with one state file are one node running twice, the app is left
+out of Android's backups and device transfers. Export the data instead.
 
 ## Layout
 
 ```
 app/src/main/java/com/nexusriot/rezoagwe/
-├── proto/          frame codec (HMAC + replay guard), message bodies, counters and sets
+├── proto/          frame codec (encryption, replay guard), member keys and signatures, invitation codes, private values, QR codes, message bodies, binary values, counters, sets and maps
 ├── net/            datagram + stream transport, length-prefixed framing
 ├── core/
 │   ├── KvStore.kt        versioned store: LWW, typed merge, CAS, TTL, digests, GC
 │   ├── KeyTree.kt        the tree two stores are compared with
+│   ├── KeyIndex.kt       the keys in order, for the parts of a sync
+│   ├── ChatHistory.kt    chat beyond the recent lines: file, pages, search
+│   ├── Confirm.kt        having other nodes save a write, and hearing who did
+│   ├── Files.kt          a value from a file, and back
+│   ├── Members.kt        this node's key, and who belongs
+│   ├── Invitations.kt    invitations, and changing the pre-shared key
+│   ├── PrivateValues.kt  who can read which values
+│   ├── Notices.kt        what becomes a notification, and in what words
+│   ├── Writer.kt         noticing lost state, and what follows from it
 │   ├── NodeEngine.kt     membership, replication, chat, anti-entropy
 │   ├── BootstrapServer.kt the rendezvous role
 │   ├── Topology.kt       the cluster graph, derived from gossiped peer lists
@@ -101,8 +132,10 @@ app/src/main/java/com/nexusriot/rezoagwe/
 │   ├── DeviceInfo.kt     the phone's own networking and power state
 │   ├── Metrics.kt        counters, per-peer traffic and rates
 │   ├── Persistence.kt    atomic, generation-guarded state file
+│   ├── Vault.kt          encrypted files and exports
+│   ├── Secrets.kt        keys kept by the Android Keystore
 │   └── Runtime.kt        process-wide holder for both roles + settings
-├── service/        foreground service
+├── service/        foreground service, notifications, starting with the phone
 └── ui/             Compose screens
 ```
 
@@ -112,8 +145,10 @@ The app shares no code with the Go node — only the protocol — so the rules
 that matter (framing, last-write-wins, digest ranges, version-preserving
 expiry) are duplicated deliberately and pinned by tests:
 
-* `CodecTest` decodes a frame produced by the **Go** codec and checks the
-  derived keys against fixed vectors from `proto.DeriveKey`.
+* `WireVectorsTest` runs `testdata/wire.json`: the keys, frames and binary values
+  that all three implementations produce byte for byte.
+* `RolloutTest` runs an upgrade next to a peer from before encryption, and a key
+  change, one node at a time.
 * `KvStoreTest` asserts the same merge, CAS, TTL and reconciliation rules the
   Go store's tests assert.
 * `WireCompatTest` decodes the bodies Go actually emits. Go marshals a nil
@@ -129,6 +164,12 @@ REZOAGWE_GO_BOOTSTRAP=127.0.0.1:19999 REZOAGWE_GO_HTTP=127.0.0.1:18081 \
 REZOAGWE_GO_PSK=demo REZOAGWE_GO_CLUSTER=e2e \
   ./gradlew :app:testDebugUnitTest --tests '*GoInteropTest'
 ```
+
+  With `REZOAGWE_GO_ADMIN_HTTP` and `REZOAGWE_GO_ADMIN_NODE` set to the gateway and the
+  address of a node that runs with `-admin self`, it also has that node approve this one,
+  make it read-only and remove it. `REZOAGWE_GO_JOIN_HTTP` is the gateway of a node with
+  `-admin self` that may be of any cluster: this one joins it with an invitation, and is
+  removed in the end.
 
 * `VectorsTest` runs `testdata/vectors.json`, the cases all three implementations
   share.
@@ -509,17 +550,18 @@ It found two defects, both fixed with tests:
   screen, so it appeared just out of view and the edit seemed to vanish. It now
   sits above the list; `LazyListNoticeTest` keeps it out of lazy lists.
 
-Not verified here: the Android 15 six-hour `dataSync` timeout handler, which
-needs six hours of runtime to reach.
+The service type has changed since that round: see *Known gaps*.
 
 ## Known gaps
 
 * The battery cost of the 10 s gossip tick is still unmeasured; **Diag**
   reports whether Doze applies and links to the exemption setting.
-* Import is merge-by-version only; *seed as local writes* and the guarded restore
-  preview are desktop and Go features (ROADMAP item 14).
+* Import is merge-by-version only; *seed as local writes* is a desktop and Go feature.
+  To make a backup win, use **Restore from a backup** in Settings.
 * The whole store lives in memory; disk-backed storage is a Go feature.
-* Counters, sets, the comparison tree, storage limits and save retries are
+* Notifications, starting with the phone, and the `specialUse` service type are checked against the source
+  and the documentation only. A phone may still stop the app to save power, some makers' more eagerly than others.
+* The file pickers, map editor, chat history and confirmed writes, members, invitations, key changes, write rules, private values, temporary keys, signed values, counters, sets, the comparison tree, storage limits, repair queues, restores and save retries are
   covered by unit tests and a live run against Go, and have not yet been run on a
   device.
 * Editing **Settings** and navigating away before *Apply* discards the edit,

@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -108,25 +109,30 @@ func TestRepairRefusesToGuessWhichKeys(t *testing.T) {
 	}
 }
 
-// Found by reading the code for this round: a value of arbitrary bytes was
-// stored intact here and mangled on every replica — at the same version, so
-// anti-entropy saw agreement and nothing could ever repair it. Refusing is the
-// only honest answer while bodies are JSON.
-func TestABinaryValueIsRefusedAcrossTheCluster(t *testing.T) {
-	code, _, _ := a.do(t, http.MethodPut, "/kv/binary-value", "\x00\xff\xfe\x80A", nil)
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, want 422", code)
-	}
-	// Refused everywhere, not merely here: no replica may end up holding it.
+// A value of arbitrary bytes used to be stored intact here and mangled on every
+// replica, at the same version, so anti-entropy saw agreement and nothing could
+// ever repair it. It then was refused. Now it travels, as base64.
+func TestABinaryValueReplicatesAsItsBytes(t *testing.T) {
+	const value = "\x00\xff\xfe\x80A"
+	a.put(t, "binary-value", value)
 	for _, n := range core {
-		if _, _, ok := n.get(t, "binary-value"); ok {
-			t.Errorf("%s holds a value that cannot be replicated intact", n.name)
+		eventually(t, n.name+" to hold the same bytes", converge, func() (bool, string) {
+			got, _, ok := n.get(t, "binary-value")
+			return ok && got == value, fmt.Sprintf("%v %q", ok, got)
+		})
+	}
+	for _, e := range b.entries(t) {
+		if e.Key == "binary-value" && (e.Value != "AP/+gEE=" || e.Enc != "b64") {
+			t.Errorf("listed as %+v", e)
 		}
+	}
+	// A key names the entry in URLs and packets, so it still has to be text.
+	if code, _, _ := a.do(t, http.MethodPut, "/kv/%ff%fe", "x", nil); code != http.StatusUnprocessableEntity {
+		t.Errorf("a key that is not text: status = %d, want 422", code)
 	}
 }
 
-// The refusal is about bytes that cannot survive, not bytes that look unusual.
-// Everything valid still has to cross the cluster byte for byte.
+// Text that looks unusual is still text, and crosses the cluster byte for byte.
 func TestAwkwardButValidValuesStillReplicate(t *testing.T) {
 	values := map[string]string{
 		"utf8/emoji":    "🙂 ünïcödé 日本語",
@@ -176,5 +182,45 @@ func TestTheRosterReportsWhereANodeWasSeen(t *testing.T) {
 			return false, "no observation recorded yet"
 		}
 		return true, ""
+	})
+}
+
+// One record in the middle of a journal is damaged. The node would refuse the
+// whole file; recovery gives back everything else, under the same identity.
+func TestADamagedJournalGivesUpOnlyWhatWasDamaged(t *testing.T) {
+	eventually(t, "node-damaged to be recovered", settle, func() (bool, string) {
+		if err := damaged.ready(); err != nil {
+			return false, err.Error()
+		}
+		_, _, ok := damaged.get(t, "after")
+		return ok, "not yet"
+	})
+	if got, _, _ := damaged.get(t, "after"); got != "exit 5" {
+		t.Errorf("recover ended with %q, want the code for an incomplete state", got)
+	}
+	if got, _, _ := damaged.get(t, "third"); got != "kept" {
+		t.Errorf("the record after the damage is lost: %q", got)
+	}
+	if got, _, ok := damaged.get(t, "second"); ok {
+		t.Errorf("a record that fails its checksum came back as %q", got)
+	}
+	if first, _, _ := damaged.get(t, "first"); !strings.Contains(first, damaged.health(t).NodeID) {
+		t.Errorf("came back as another node: %s, was %s", damaged.health(t).NodeID, first)
+	}
+}
+
+// node-c paces what it sends to repair its peers. Everything the suite asks of
+// it holds all the same, and nothing may be left waiting in its queues.
+func TestALimitOnRepairsLeavesNothingBehind(t *testing.T) {
+	if got := c.diagnostics(t).Snapshot.RepairRate; got != 2_000_000 {
+		t.Fatalf("node-c reports a repair rate of %d", got)
+	}
+	eventually(t, "node-c's repair queues to empty", settle, func() (bool, string) {
+		for _, r := range c.diagnostics(t).Snapshot.Repairs {
+			if r.Queued > 0 {
+				return false, fmt.Sprintf("%d waiting for %s", r.Queued, r.Addr)
+			}
+		}
+		return c.metric(t, "rezoagwe_repair_queued") == 0, "the gauge disagrees"
 	})
 }

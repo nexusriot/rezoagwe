@@ -39,6 +39,32 @@ var (
 	// Alone in its own cluster, keeping its values on disk, and killed every few
 	// seconds.
 	disk = node{"node-disk", env("E2E_NODE_DISK", "http://node-disk:8080")}
+	// A member that puts an older copy of its state back when told to.
+	rollback = node{"node-rollback", env("E2E_NODE_ROLLBACK", "http://node-rollback:8080")}
+	// Says in its chat what `rezoagwectl watch -reconnect` hears from node-disk.
+	watcher = node{"node-watcher", env("E2E_NODE_WATCHER", "http://node-watcher:8080")}
+	// Restarted from what could be recovered of a damaged journal.
+	damaged = node{"node-damaged", env("E2E_NODE_DAMAGED", "http://node-damaged:8080")}
+	// Encrypts what it stores, after having started without.
+	vaulted = node{"node-vault", env("E2E_NODE_VAULT", "http://node-vault:8080")}
+	// Has served its gateway with a certificate of its own.
+	certified = node{"node-tls", env("E2E_NODE_TLS", "http://node-tls:8080")}
+	// Two nodes of a cluster halfway through changing its key.
+	keyOld = node{"node-key-old", env("E2E_NODE_KEY_OLD", "http://node-key-old:8080")}
+	keyNew = node{"node-key-new", env("E2E_NODE_KEY_NEW", "http://node-key-new:8080")}
+	// Alone in its cluster, still allowing nodes from before encryption.
+	upgrading = node{"node-upgrading", env("E2E_NODE_UPGRADING", "http://node-upgrading:8080")}
+	// A cluster with an administrator, two nodes that name it, and one that only
+	// has the key.
+	adminNode = node{"node-admin", env("E2E_NODE_ADMIN", "http://node-admin:8080")}
+	member    = node{"node-member", env("E2E_NODE_MEMBER", "http://node-member:8080")}
+	guest     = node{"node-guest", env("E2E_NODE_GUEST", "http://node-guest:8080")}
+	uninvited = node{"node-uninvited", env("E2E_NODE_UNINVITED", "http://node-uninvited:8080")}
+	// A cluster of which nobody but the administrator was told the key.
+	joinAdmin = node{"join-admin", env("E2E_JOIN_ADMIN", "http://join-admin:8080")}
+	joinGuest = node{"join-guest", env("E2E_JOIN_GUEST", "http://join-guest:8080")}
+	joinAway  = node{"join-away", env("E2E_JOIN_AWAY", "http://join-away:8080")}
+	joinThief = node{"join-thief", env("E2E_JOIN_THIEF", "http://join-thief:8080")}
 	// Two nodes started from copies of one state file, in a cluster of their
 	// own so their permanent split cannot fail the rest of the suite.
 	twinA = node{"node-twin-a", env("E2E_NODE_TWIN_A", "http://node-twin-a:8080")}
@@ -77,6 +103,7 @@ var client = &http.Client{Timeout: 10 * time.Second}
 type entry struct {
 	Key       string `json:"key"`
 	Value     string `json:"value"`
+	Enc       string `json:"enc,omitempty"`
 	Version   string `json:"version"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
@@ -140,8 +167,20 @@ type diagCheck struct {
 }
 
 type diagnostics struct {
-	Worst  string      `json:"worst"`
-	Checks []diagCheck `json:"checks"`
+	Worst    string      `json:"worst"`
+	Checks   []diagCheck `json:"checks"`
+	Snapshot struct {
+		// The configured limit on repairs, and what waits for each peer.
+		RepairRate int `json:"repair_rate"`
+		Repairs    []struct {
+			Addr   string `json:"addr"`
+			Queued int    `json:"queued"`
+		} `json:"repairs"`
+		Links []struct {
+			Addr      string `json:"addr"`
+			Temporary bool   `json:"temporary"`
+		} `json:"links"`
+	} `json:"snapshot"`
 }
 
 // keyDifference is one key two replicas do not hold the same way. Either
@@ -285,6 +324,7 @@ func waitRestarted(t *testing.T, n node, timeout time.Duration) {
 		if up > highest {
 			highest = up
 		}
+		beforeRestart.note(n, up)
 		return false, fmt.Sprintf("still on the first process, up %ds", up)
 	})
 }

@@ -77,6 +77,8 @@ services:
       - -http=:8080
       - -data=/tmp/rezoagwe.json
       - -durability=disk
+      # Well above what the suite needs: the rest must hold with a limit in place.
+      - -repair-rate=2000000
 
   # Joins once the cluster already holds data. Nothing is replayed to it: the
   # only way it can end up with the store is to sync for it.
@@ -114,15 +116,17 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
+        printf %s '[{"name": "copy", "prefix": "hooked/", "run": ["sh", "-c", "rezoagwectl put copy/$$REZOAGWE_KEY \"$$(cat)\""]},
+        {"name": "tell", "prefix": "hooked/", "post": "http://node-solo:8080/chat"}]' > /tmp/hooks.json;
         rezoagwe-discovery -headless -node=node-restart:3137 -bootstrap=bootstrap:9999
-        -psk=e2e-secret -cluster=e2e -nick=frank -http=:8080 -data=/tmp/rezoagwe.json &
+        -psk=e2e-secret -cluster=e2e -nick=frank -http=:8080 -data=/tmp/rezoagwe.json -hooks=/tmp/hooks.json &
         pid=$$!;
         sleep "${E2E_RESTART_SEC:-30}";
         kill -TERM $$pid;
         wait $$pid;
         sleep 2;
         exec rezoagwe-discovery -headless -node=node-restart:3137 -bootstrap=bootstrap:9999
-        -psk=e2e-secret -cluster=e2e -nick=frank -http=:8080 -data=/tmp/rezoagwe.json
+        -psk=e2e-secret -cluster=e2e -nick=frank -http=:8080 -data=/tmp/rezoagwe.json -hooks=/tmp/hooks.json
 
   # Configured tighter than its peers, which is the one way a healthy cluster
   # diverges on purpose: a limit refuses a peer's update, and nothing on the
@@ -141,6 +145,135 @@ services:
       - -http=:8080
       - -data=-
       - -max-value-bytes=1048576
+
+  # Follows node-disk, which is killed over and over, and says every line it is
+  # told in its own chat, where the suite can read them.
+  node-watcher:
+    <<: *node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        rezoagwe-discovery -headless -node=node-watcher:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=watcher -nick=mallory -http=:8080 -data=- &
+        until wget -q -O /dev/null http://127.0.0.1:8080/health 2>/dev/null; do sleep 0.2; done;
+        rezoagwectl -server http://node-disk:8080 watch -reconnect -json watched/ 2>&1 |
+        while read -r line; do rezoagwectl say -- "$$line"; done
+
+  # Killed, its journal damaged in the middle, and started again from what
+  # `rezoagwectl recover` could read of it. "after" appears once that is done.
+  node-damaged:
+    <<: *node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        up() { until wget -q -O /dev/null http://127.0.0.1:8080/health 2>/dev/null; do sleep 0.2; done; };
+        rezoagwe-discovery -headless -node=node-damaged:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=damaged -nick=oscar -http=:8080 -data=/tmp/old.json -durability=journal &
+        pid=$$!;
+        up;
+        rezoagwectl put first "$$(rezoagwectl health)"; sleep 1;
+        rezoagwectl put second damaged-value; sleep 1;
+        rezoagwectl put third kept; sleep 1;
+        kill -KILL $$pid;
+        wait $$pid;
+        sed -i s/damaged-value/dAmaged-value/ /tmp/old.json.wal;
+        rezoagwectl recover /tmp/old.json /tmp/new.json;
+        code=$$?;
+        rezoagwe-discovery -headless -node=node-damaged:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=damaged -nick=oscar -http=:8080 -data=/tmp/new.json -durability=journal &
+        sleep 0.5;
+        up;
+        rezoagwectl put after "exit $$code";
+        wait
+
+  # Goes back in time when the suite tells it to: it keeps a copy of its state
+  # once rollback/save exists, and when rollback/restore does it stops, puts the
+  # copy back and starts again. What it published in between is then known to
+  # every node but itself.
+  node-rollback:
+    <<: *node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        rezoagwe-discovery -headless -node=node-rollback:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=e2e -nick=judy -http=:8080 -data=/tmp/rezoagwe.json &
+        pid=$$!;
+        until wget -q -O /dev/null http://127.0.0.1:8080/kv/rollback/save 2>/dev/null; do sleep 0.2; done;
+        sleep 1;
+        cp /tmp/rezoagwe.json /tmp/old.json;
+        wget -q -O /dev/null --post-data=saved http://127.0.0.1:8080/chat;
+        until wget -q -O /dev/null http://127.0.0.1:8080/kv/rollback/restore 2>/dev/null; do sleep 0.2; done;
+        kill -TERM $$pid;
+        wait $$pid;
+        cp /tmp/old.json /tmp/rezoagwe.json;
+        exec rezoagwe-discovery -headless -node=node-rollback:3137 -bootstrap=bootstrap:9999
+        -psk=e2e-secret -cluster=e2e -nick=judy -http=:8080 -data=/tmp/rezoagwe.json
+
+  # Encrypts what it stores. It starts on plain files, goes on with a key,
+  # refuses to start without it, and changes to another one. What each step left
+  # on disk is written into the store, where the suite can read it.
+  node-vault:
+    <<: *node
+    environment:
+      REZOAGWE_PSK: e2e-secret
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cd /tmp; echo one > one; echo two > two; echo password > pw; echo wrong > wrong;
+        ARGS="-headless -node=node-vault:3137 -bootstrap=bootstrap:9999 -cluster=vault -nick=walter
+        -http=:8080 -data=/tmp/s.json -durability=disk";
+        up() { until wget -q -O /dev/null http://127.0.0.1:8080/health 2>/dev/null; do sleep 0.2; done; };
+        down() { kill -TERM $$pid; wait $$pid; };
+        shown() { grep -rlE 'plainly-visible|node_id' s.json s.db | wc -l; };
+        rezoagwe-discovery $$ARGS & pid=$$!; up;
+        rezoagwectl put secret "plainly-visible $$(seq 200 | tr -d '\n')"; sleep 1;
+        rezoagwectl put id "$$(rezoagwectl health)";
+        down; before=$$(shown);
+        rezoagwe-discovery $$ARGS -storage-key-file=one & pid=$$!; up; sleep 1;
+        rezoagwectl put shown "$$before then $$(shown)";
+        rezoagwectl put args "$$(ps -o args | grep -c '[e]2e-secret')";
+        rezoagwectl -password-file=pw export backup;
+        rezoagwectl put export "$$(grep -c plainly-visible backup)";
+        rezoagwectl import backup 2> refused;
+        rezoagwectl put refused "$$(cat refused)";
+        rezoagwectl put imported "$$(rezoagwectl -password-file=pw import backup 2>&1)";
+        down;
+        rezoagwe-discovery $$ARGS > without 2>&1; code=$$?;
+        rezoagwe-discovery $$ARGS -storage-key-file=wrong > other 2>&1; code="$$code $$?";
+        rezoagwe-discovery $$ARGS -storage-key-file=two -storage-key-old-file=one & pid=$$!; up;
+        rezoagwectl put started "$$code $$(tail -n 1 without)"; sleep 1;
+        down;
+        rezoagwe-discovery $$ARGS -storage-key-file=two & pid=$$!; up;
+        rezoagwectl put after "$$(shown)";
+        wait
+
+  # Serves its gateway with a certificate it makes itself, twice from the same
+  # files, and is asked with the right pin, a wrong one and none. Then it serves
+  # without, and holds what came of that.
+  node-tls:
+    <<: *node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cd /tmp;
+        ARGS="-headless -node=node-tls:3137 -bootstrap= -psk=e2e-secret -cluster=tls -nick=trudy -data=/tmp/s.json -http=:8080";
+        export REZOAGWE_SERVER=https://node-tls:8080;
+        up() { rezoagwe-discovery $$ARGS -http-tls-cert=auto > log & pid=$$!;
+        until grep -q 'tls-pin' log; do sleep 0.2; done; pin="$$(sed -n 's/^for rezoagwectl: -tls-pin //p' log)"; };
+        down() { kill -TERM $$pid; wait $$pid; };
+        up; first="$$pin";
+        rezoagwectl health > none 2>&1; none=$$?;
+        rezoagwectl -tls-pin=$$(printf %064d 0) health > wrong 2>&1; wrong=$$?;
+        rezoagwectl -tls-pin="$$pin" put secret kept; down;
+        up; [ "$$pin" = "$$first" ] && same=same;
+        read="$$(rezoagwectl -tls-pin="$$first" get secret)"; down;
+        rezoagwe-discovery $$ARGS & unset REZOAGWE_SERVER;
+        until wget -q -O /dev/null http://127.0.0.1:8080/health 2>/dev/null; do sleep 0.2; done;
+        rezoagwectl put none "$$none $$(cat none)";
+        rezoagwectl put wrong "$$wrong $$(cat wrong)";
+        rezoagwectl put mode "$$(stat -c %a s.json.tls)";
+        rezoagwectl put done "$$same $$read";
+        wait
 
   # Alone in a cluster of its own, with limits small enough to hit from a
   # single request. Refusing a write is a property of the gateway and the
@@ -178,6 +311,193 @@ services:
         kill -KILL $$pid;
         wait $$pid;
         done
+
+  # A cluster halfway through changing its key: one node has moved on to the new
+  # one, the other and the rendezvous only accept it yet.
+  bootstrap-key:
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+    entrypoint: ["rezoagwe-bootstrap"]
+    command:
+      - -headless
+      - -port=9999
+      - -psk=e2e-secret
+      - -psk-accept=e2e-next
+      - -cluster=rotation
+      - -data=-
+
+  node-key-old:
+    <<: *node
+    depends_on: [bootstrap-key]
+    command:
+      - -headless
+      - -node=node-key-old:3137
+      - -bootstrap=bootstrap-key:9999
+      - -psk=e2e-secret
+      - -psk-accept=e2e-next
+      - -cluster=rotation
+      - -nick=olivia
+      - -http=:8080
+      - -data=-
+
+  node-key-new:
+    <<: *node
+    depends_on: [bootstrap-key]
+    command:
+      - -headless
+      - -node=node-key-new:3137
+      - -bootstrap=bootstrap-key:9999
+      - -psk=e2e-next
+      - -psk-accept=e2e-secret
+      - -cluster=rotation
+      - -nick=peggy
+      - -http=:8080
+      - -data=-
+
+  # Allows nodes from before encryption. The suite plays the part of one.
+  node-upgrading:
+    <<: *node
+    command:
+      - -headless
+      - -node=node-upgrading:3137
+      - -bootstrap=bootstrap:9999
+      - -psk=e2e-secret
+      - -cluster=upgrade
+      - -allow-unencrypted
+      - -nick=victor
+      - -http=:8080
+      - -data=-
+
+  # A cluster whose administrator decides who belongs. The others learn its
+  # member id the way a person would copy it; node-uninvited has the key and
+  # the address, and was never told that there is an administrator.
+  bootstrap-members:
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+    entrypoint: ["rezoagwe-bootstrap"]
+    command:
+      - -headless
+      - -port=9999
+      - -psk=e2e-secret
+      - -cluster=members
+      - -data=-
+
+  node-admin:
+    <<: *node
+    depends_on: [bootstrap-members]
+    command:
+      - -headless
+      - -node=node-admin:3137
+      - -bootstrap=bootstrap-members:9999
+      - -psk=e2e-secret
+      - -cluster=members
+      - -admin=self
+      - -nick=rupert
+      - -http=:8080
+      - -data=/tmp/s.json
+
+  node-member: &joining
+    <<: *node
+    depends_on: [bootstrap-members]
+    environment: {NICK: sybil}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until ADMIN="$$(rezoagwectl -server http://node-admin:8080 members 2>/dev/null | sed -n 's/^this node: //p')"
+        && [ -n "$$ADMIN" ]; do sleep 0.2; done;
+        exec rezoagwe-discovery -headless -node=$$(hostname):3137 -bootstrap=bootstrap-members:9999
+        -psk=e2e-secret -cluster=members -admin=$$ADMIN -nick=$$NICK -http=:8080 -data=/tmp/s.json
+    hostname: node-member
+
+  node-guest:
+    <<: *joining
+    environment: {NICK: quentin}
+    hostname: node-guest
+
+  node-uninvited:
+    <<: *node
+    depends_on: [bootstrap-members]
+    command:
+      - -headless
+      - -node=node-uninvited:3137
+      - -bootstrap=bootstrap-members:9999
+      - -psk=e2e-secret
+      - -cluster=members
+      - -nick=mallory
+      - -http=:8080
+      - -data=-
+
+  # A cluster whose nodes come in with invitations: each asks the administrator's
+  # gateway for a code, which is all it is given. The rendezvous is only for members.
+  bootstrap-joining:
+    <<: *node
+    depends_on: []
+    healthcheck: {disable: true}
+    hostname: bootstrap-joining
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until CODE="$$(rezoagwectl -server http://join-admin:8080 -rendezvous invite 2>/dev/null)"
+        && [ -n "$$CODE" ]; do sleep 0.2; done;
+        exec rezoagwe-bootstrap -headless -port=9999 -data=/tmp/r.json -join="$$CODE"
+
+  join-admin:
+    <<: *node
+    depends_on: []
+    command:
+      - -headless
+      - -node=join-admin:3137
+      - -bootstrap=bootstrap-joining:9999
+      - -psk=first-secret
+      - -cluster=joining
+      - -admin=self
+      - -nick=rupert
+      - -http=:8080
+      - -data=/tmp/s.json
+
+  join-guest:
+    <<: *node
+    depends_on: [join-admin]
+    hostname: join-guest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until CODE="$$(rezoagwectl -server http://join-admin:8080 invite 2>/dev/null)"
+        && [ -n "$$CODE" ]; do sleep 0.2; done;
+        exec rezoagwe-discovery -headless -node=join-guest:3137 -nick=quentin -http=:8080 -data=/tmp/s.json -join="$$CODE"
+
+  # It is gone while the key changes, and comes back with no more than the name of the cluster.
+  # The suite says when, with keys in the administrator's store.
+  join-away:
+    <<: *node
+    depends_on: [join-admin]
+    healthcheck: {disable: true}
+    hostname: join-away
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        ctl() { rezoagwectl -server http://join-admin:8080 "$$@" 2>/dev/null; };
+        until CODE="$$(ctl invite)" && [ -n "$$CODE" ]; do sleep 0.2; done;
+        rezoagwe-discovery -headless -node=join-away:3137 -nick=sybil -http=:8080 -data=/tmp/s.json -join="$$CODE" &
+        until ctl get joining/leave; do sleep 0.2; done; kill $$!; wait $$!;
+        until ctl get joining/return; do sleep 0.2; done;
+        exec rezoagwe-discovery -headless -node=join-away:3137 -cluster=joining -http=:8080 -data=/tmp/s.json
+
+  # Whoever got hold of the key that the cluster began with, after it was changed.
+  join-thief:
+    <<: *node
+    depends_on: [join-admin]
+    healthcheck: {disable: true}
+    hostname: join-thief
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        ctl() { rezoagwectl -server http://join-admin:8080 "$$@" 2>/dev/null; };
+        until ctl get joining/return; do sleep 0.2; done;
+        exec rezoagwe-discovery -headless -node=join-thief:3137 -bootstrap=bootstrap-joining:9999
+        -psk=first-secret -cluster=joining -admin=$$(ctl members | sed -n 's/^this node: //p') -nick=mallory -http=:8080 -data=-
 
   # Two nodes started from copies of one state file, in a cluster of their own
   # so their divergence cannot make the rest of the suite's assertions fail.
@@ -268,7 +588,24 @@ services:
       node-restart: {condition: service_started}
       node-disk: {condition: service_started}
       node-limited: {condition: service_healthy}
+      node-rollback: {condition: service_healthy}
+      node-watcher: {condition: service_started}
+      node-damaged: {condition: service_started}
+      node-vault: {condition: service_started}
+      node-tls: {condition: service_started}
       node-solo: {condition: service_healthy}
+      node-key-old: {condition: service_healthy}
+      node-key-new: {condition: service_healthy}
+      node-upgrading: {condition: service_healthy}
+      node-admin: {condition: service_healthy}
+      node-member: {condition: service_healthy}
+      node-guest: {condition: service_healthy}
+      node-uninvited: {condition: service_healthy}
+      bootstrap-joining: {condition: service_started}
+      join-admin: {condition: service_healthy}
+      join-guest: {condition: service_healthy}
+      join-away: {condition: service_started}
+      join-thief: {condition: service_started}
       node-twin-a: {condition: service_healthy}
       node-twin-b: {condition: service_healthy}
     environment:
@@ -282,7 +619,23 @@ services:
       E2E_STRANGER_CLUSTER: "http://stranger-cluster:8080"
       E2E_NODE_LIMITED: "http://node-limited:8080"
       E2E_NODE_DISK: "http://node-disk:8080"
+      E2E_NODE_ROLLBACK: "http://node-rollback:8080"
+      E2E_NODE_WATCHER: "http://node-watcher:8080"
+      E2E_NODE_DAMAGED: "http://node-damaged:8080"
+      E2E_NODE_VAULT: "http://node-vault:8080"
+      E2E_NODE_TLS: "http://node-tls:8080"
       E2E_NODE_SOLO: "http://node-solo:8080"
+      E2E_NODE_KEY_OLD: "http://node-key-old:8080"
+      E2E_NODE_KEY_NEW: "http://node-key-new:8080"
+      E2E_NODE_UPGRADING: "http://node-upgrading:8080"
+      E2E_NODE_ADMIN: "http://node-admin:8080"
+      E2E_NODE_MEMBER: "http://node-member:8080"
+      E2E_NODE_GUEST: "http://node-guest:8080"
+      E2E_NODE_UNINVITED: "http://node-uninvited:8080"
+      E2E_JOIN_ADMIN: "http://join-admin:8080"
+      E2E_JOIN_GUEST: "http://join-guest:8080"
+      E2E_JOIN_AWAY: "http://join-away:8080"
+      E2E_JOIN_THIEF: "http://join-thief:8080"
       E2E_NODE_TWIN_A: "http://node-twin-a:8080"
       E2E_NODE_TWIN_B: "http://node-twin-b:8080"
       E2E_LATE_JOIN_SEC: "${E2E_LATE_JOIN_SEC:-25}"

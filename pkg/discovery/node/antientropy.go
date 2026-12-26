@@ -1,8 +1,8 @@
 package node
 
 import (
-	"encoding/json"
 	"fmt"
+
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 )
 
@@ -58,7 +58,7 @@ func (n *Node) antiEntropyRound(target string) {
 	n.send(target, pb.KindDigest, d)
 }
 
-// forgetPeerCursor drops a departed peer's cursor, so its address does not
+// forgetPeerCursor drops a departed peer's cursor and what is queued for it, so its address does not
 // accumulate in a long-running node and a peer that returns starts a clean
 // sweep rather than resuming a walk from before it left.
 func (n *Node) forgetPeerCursor(addr string) {
@@ -69,6 +69,7 @@ func (n *Node) forgetPeerCursor(addr string) {
 	delete(n.peerTrees, addr)
 	n.limitsMu.Unlock()
 	n.aeMu.Unlock()
+	n.repairs.cancel(addr)
 }
 
 // handleDigest answers a peer's digest: push what this node holds and the peer
@@ -85,11 +86,16 @@ func (n *Node) handleDigest(body []byte) {
 
 // exchange sends a peer what it lacks and asks for what this node does.
 func (n *Node) exchange(peer string, push []pb.KVUpdate, pull []string) {
+	push = n.provable(push)
 	if len(push) > 0 {
 		n.Metrics.AEPushed.Add(uint64(len(push)))
 		n.logActivity("anti-entropy: pushing %d entr%s to %s",
 			len(push), plural(len(push)), n.peerName(peer))
-		n.sendUpdates(peer, push)
+		keys := make([]string, len(push))
+		for i, u := range push {
+			keys[i] = u.Key
+		}
+		n.queueRepair(peer, keys)
 	}
 	if len(pull) > 0 {
 		n.Metrics.AEPulled.Add(uint64(len(pull)))
@@ -137,42 +143,9 @@ func (n *Node) handlePullRequest(body []byte) {
 		return
 	}
 	n.Model.TouchPeer(req.From)
-	updates := n.Model.Store.UpdatesFor(req.Keys)
-	if len(updates) == 0 {
-		return
-	}
-	n.sendUpdates(req.From, updates)
+	n.queueRepair(req.From, req.Keys)
 }
 
-// sendUpdates ships updates as one or more batches, splitting on a byte budget
-// so a repair of large values does not build a datagram nothing can carry.
-type repairJob struct {
-	addr    string
-	updates []pb.KVUpdate
-}
-
-func (n *Node) sendUpdates(addr string, updates []pb.KVUpdate) {
-	select {
-	case <-n.stop:
-		return
-	default:
-	}
-	select {
-	case n.bulk <- repairJob{addr, updates}:
-	default:
-		n.logActivity("repair queue full; deferring updates to next anti-entropy round")
-	}
-}
-func (n *Node) repairWorker() {
-	for {
-		select {
-		case <-n.stop:
-			return
-		case job := <-n.bulk:
-			n.sendRepair(job.addr, job.updates)
-		}
-	}
-}
 func (n *Node) ReplicationWarnings() []string {
 	n.limitsMu.Lock()
 	defer n.limitsMu.Unlock()
@@ -184,51 +157,6 @@ func (n *Node) ReplicationWarnings() []string {
 	}
 	return out
 }
-func (n *Node) sendRepair(addr string, updates []pb.KVUpdate) {
-	n.limitsMu.Lock()
-	limits := n.peerLimits[addr]
-	n.limitsMu.Unlock()
-	// Typed values travel under a kind of their own (pb.KindTyped).
-	var typed []pb.KVUpdate
-	plain := updates[:0:0]
-	for _, u := range updates {
-		if u.Type != "" {
-			typed = append(typed, u)
-		} else {
-			plain = append(plain, u)
-		}
-	}
-	n.sendBatches(addr, pb.KindKVBatch, plain, limits)
-	n.sendBatches(addr, pb.KindTyped, typed, limits)
-}
-
-func (n *Node) sendBatches(addr string, kind pb.MessageKind, updates []pb.KVUpdate, limits pb.StoreLimits) {
-	batch := make([]pb.KVUpdate, 0, batchEntries)
-	size := 0
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		n.send(addr, kind, pb.KVBatch{Updates: batch})
-		batch = make([]pb.KVUpdate, 0, batchEntries)
-		size = 0
-	}
-	for _, u := range updates {
-		// Rough per-entry overhead for the JSON keys and the version object.
-		if u.Action == pb.KVSet && limits.MaxValueBytes > 0 && len(u.Value) > limits.MaxValueBytes {
-			continue
-		}
-		encoded, _ := json.Marshal(u)
-		entrySize := len(encoded) + 1
-		if len(batch) > 0 && (size+entrySize > batchBytes || len(batch) >= batchEntries) {
-			flush()
-		}
-		batch = append(batch, u)
-		size += entrySize
-	}
-	flush()
-}
-
 func (n *Node) peerName(addr string) string {
 	if nick := n.Model.NickOf(addr); nick != "" {
 		return nick

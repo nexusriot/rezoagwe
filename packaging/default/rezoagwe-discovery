@@ -5,14 +5,26 @@
 #   -advertise  address peers should use to reach this node
 #   -nick       name shown in chat and peer lists
 #   -cluster    cluster name; nodes only talk to their own cluster
-#   -psk        pre-shared key authenticating every packet
 #   -http       HTTP gateway address
+#   -admin      member id of an administrator, or "self": only members they approve
+#               belong. Set the same one on every node.
 #
 # -advertise matters on anything but one machine: a node bound to ":3137" tells
 # every peer to reach it at ":3137", which each of them resolves to its own
 # loopback. Set it to an address that routes.
 #
 # The HTTP gateway is a full read/write control surface — POST /import?mode=seed
-# rewrites the whole cluster. Bind it to loopback, or set -http-token and
+# rewrites the whole cluster. Bind it to loopback, or set REZOAGWE_HTTP_TOKEN and
 # -http-tls-cert/-http-tls-key.
+#
+# Keys go below rather than among the arguments, which every user of this machine
+# can read. This file should be readable by root only.
+#
+#   REZOAGWE_PSK          pre-shared key encrypting every packet
+#   REZOAGWE_STORAGE_KEY  encrypts what this node stores. Keep a copy elsewhere:
+#                         without it the files cannot be opened.
+#   REZOAGWE_HTTP_TOKEN   bearer token for the HTTP gateway
+#REZOAGWE_PSK=""
+#REZOAGWE_STORAGE_KEY=""
+#REZOAGWE_HTTP_TOKEN=""
 REZOAGWE_DISCOVERY_ARGS="-bootstrap 127.0.0.1:9999 -node :3137 -data /var/lib/rezoagwe/node.json"

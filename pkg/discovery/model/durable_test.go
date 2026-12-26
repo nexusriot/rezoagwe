@@ -50,7 +50,9 @@ func TestDurableFlushIsNotConfirmedWithoutSync(t *testing.T) {
 	}
 	m = durableModel(t, "journal-sync")
 	m.Store.Set("k", "v")
+	m.persister.mu.Lock() // the background flush may be reading it
 	m.persister.write = func(PersistState) error { return filepath.ErrBadPattern }
+	m.persister.mu.Unlock()
 	if err := m.FlushDurable(); err == nil {
 		t.Fatal("a failed write was confirmed as durable")
 	}
@@ -65,11 +67,15 @@ func TestARedundantSaveDoesNotClearDurability(t *testing.T) {
 	}
 	during := PersistenceHealth{}
 	real := m.persister.writeState
+	m.persister.mu.Lock() // held around every call of the hook too
 	m.persister.write = func(s PersistState) error {
 		during = m.persister.Health()
 		return real(s)
 	}
+	m.persister.mu.Unlock()
 	m.Flush()
+	m.persister.mu.Lock()
+	defer m.persister.mu.Unlock()
 	if !during.Durable || during.Pending {
 		t.Fatalf("health during a redundant save = %+v, want it still durable", during)
 	}

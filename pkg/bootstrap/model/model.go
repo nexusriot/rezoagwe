@@ -13,6 +13,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // NodeInfo is a registered node: where it is, what it calls itself, and when it
@@ -33,6 +34,7 @@ type Model struct {
 	NodeTimeout   time.Duration
 	StartedAt     time.Time
 	DataPath      string
+	vault         *vault.Vault
 
 	mu    sync.Mutex
 	nodes map[string]NodeInfo
@@ -41,15 +43,25 @@ type Model struct {
 }
 
 func NewModel(broadcastPort int, nodeTimeout time.Duration, dataPath string) *Model {
+	m, err := Open(broadcastPort, nodeTimeout, dataPath, nil)
+	if err != nil {
+		panic(err) // encrypted, and there is no key
+	}
+	return m
+}
+
+// Open is NewModel with a vault for the roster. It fails only when the roster is
+// encrypted and the vault does not open it.
+func Open(broadcastPort int, nodeTimeout time.Duration, dataPath string, v *vault.Vault) (*Model, error) {
 	m := &Model{
 		BroadcastPort: broadcastPort,
 		NodeTimeout:   nodeTimeout,
 		StartedAt:     time.Now(),
 		DataPath:      dataPath,
+		vault:         v,
 		nodes:         make(map[string]NodeInfo),
 	}
-	m.load()
-	return m
+	return m, m.load()
 }
 
 // DefaultDataPath is where a bootstrap persists its roster. It is derived from
@@ -68,22 +80,30 @@ func DefaultDataPath(port int) string {
 // service was down, so nobody could have been heard from, and expiring the whole
 // roster the instant it loads would make persistence pointless. A node that is
 // genuinely gone is dropped after one timeout anyway.
-func (bn *Model) load() {
+func (bn *Model) load() error {
 	if bn.DataPath == "" {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(bn.DataPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
 	if err != nil {
 		log.Errorf("load roster from %s: %s", bn.DataPath, err)
-		return
+		return nil
+	}
+	data, current, err := bn.vault.Open(vault.Roster, data)
+	if errors.Is(err, vault.ErrLocked) {
+		return fmt.Errorf("%s: %w", bn.DataPath, err)
+	}
+	if err != nil {
+		log.Errorf("load roster from %s: %s", bn.DataPath, err)
+		return nil
 	}
 	var file rosterFile
 	if err := json.Unmarshal(data, &file); err != nil {
 		log.Errorf("parse roster %s: %s", bn.DataPath, err)
-		return
+		return nil
 	}
 	now := time.Now()
 	bn.mu.Lock()
@@ -97,6 +117,10 @@ func (bn *Model) load() {
 	count := len(bn.nodes)
 	bn.mu.Unlock()
 	log.Debugf("restored %d nodes from %s", count, bn.DataPath)
+	if !current {
+		bn.save()
+	}
+	return nil
 }
 
 // save writes the roster atomically.
@@ -121,7 +145,7 @@ func (bn *Model) save() {
 		return
 	}
 	tmp := bn.DataPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, bn.vault.Seal(vault.Roster, data), 0o600); err != nil {
 		log.Errorf("write roster: %s", err)
 		return
 	}
@@ -208,4 +232,15 @@ func (bn *Model) Roster(exclude string) pb.BootstrapRoster {
 		})
 	}
 	return roster
+}
+
+// Forget drops a node before its time.
+func (bn *Model) Forget(address string) {
+	bn.mu.Lock()
+	_, existed := bn.nodes[address]
+	delete(bn.nodes, address)
+	bn.mu.Unlock()
+	if existed {
+		bn.save()
+	}
 }

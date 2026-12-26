@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/nexusriot/rezoagwe/pkg/client"
 )
 
 // newFlags mirrors the flags run() defines, so the parsing tests exercise the
@@ -167,5 +170,27 @@ func TestWriteFileAtomicKeepsTheOldFileOnFailure(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
 		t.Fatalf("temp files left behind: %v", entries)
+	}
+}
+
+func TestWatchJSONIsOneLinePerEvent(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	c := &command{asJSON: true}
+	for _, ev := range []client.WatchEvent{{Name: "snapshot", Resnapshot: true, Snapshot: []client.Entry{{Key: "a"}, {Key: "b"}}}, {Name: "kv"}} {
+		if err := c.printWatch(ev); err != nil {
+			t.Error(err)
+		}
+	}
+	os.Stdout = old
+	w.Close()
+	out, _ := io.ReadAll(r)
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"reset":true`) {
+		t.Errorf("%d lines for two events:\n%s", len(lines), out)
 	}
 }

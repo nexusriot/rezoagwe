@@ -9,6 +9,9 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // snapshotPrefix and snapshotSuffix bracket a snapshot's filename. Rotation
@@ -94,7 +97,7 @@ func (n *Node) WriteSnapshot() (string, error) {
 	// Written beside the target and renamed, so a reader never sees a half
 	// -written snapshot and a crash mid-write leaves no file claiming to be one.
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, n.cfg.Vault.Seal(vault.Export, data), 0o600); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -110,6 +113,28 @@ func (n *Node) WriteSnapshot() (string, error) {
 	return path, nil
 }
 
+// plainFiles are the files this node wrote before it encrypted what it stores.
+func (n *Node) plainFiles() []string {
+	if !n.cfg.Vault.Seals() || n.cfg.DataPath == "" {
+		return nil
+	}
+	files := model.PlainLeftovers(n.cfg.DataPath)
+	if dir := n.cfg.Snapshot.Dir; dir != "" {
+		names, _ := os.ReadDir(dir)
+		for _, e := range names {
+			path := filepath.Join(dir, e.Name())
+			if isSnapshot(e.Name()) && model.PlainFile(path) {
+				files = append(files, path)
+			}
+		}
+	}
+	return files
+}
+
+func isSnapshot(name string) bool {
+	return strings.HasPrefix(name, snapshotPrefix) && strings.HasSuffix(name, snapshotSuffix)
+}
+
 // pruneSnapshots removes all but the newest keep snapshots in dir.
 func pruneSnapshots(dir string, keep int) error {
 	if keep <= 0 {
@@ -122,7 +147,7 @@ func pruneSnapshots(dir string, keep int) error {
 	var names []string
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, snapshotPrefix) || !strings.HasSuffix(name, snapshotSuffix) {
+		if e.IsDir() || !isSnapshot(name) {
 			continue
 		}
 		names = append(names, name)

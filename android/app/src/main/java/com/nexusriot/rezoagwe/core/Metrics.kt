@@ -23,6 +23,20 @@ class Metrics {
     val replayDrops = AtomicLong()
     val skewDrops = AtomicLong()
     val malformedDrops = AtomicLong()
+    val unencryptedDrops = AtomicLong()
+
+    /** Packets of nodes that do not belong or may not send that, and of members claiming to be another. */
+    val memberDrops = AtomicLong()
+    val memberImpostors = AtomicLong()
+
+    /** Updates refused because no member signed them. */
+    val kvUnproven = AtomicLong()
+
+    /** Updates refused because a write rule does not let their signer change the key. */
+    val kvBarred = AtomicLong()
+
+    /** Packets sealed for a temporary key this node no longer has. */
+    val oldSessionDrops = AtomicLong()
 
     val kvApplied = AtomicLong()
 
@@ -52,6 +66,11 @@ class Metrics {
      */
     val kvRefused = AtomicLong()
     val kvLocalWrites = AtomicLong()
+
+    /** Confirmations asked for here that were given, or not by enough nodes, and those given to others. */
+    val confirmOk = AtomicLong()
+    val confirmFailed = AtomicLong()
+    val confirmServed = AtomicLong()
     val kvCasFailures = AtomicLong()
     val kvExpired = AtomicLong()
     val kvGced = AtomicLong()
@@ -59,6 +78,10 @@ class Metrics {
     val aeRounds = AtomicLong()
     val aePushed = AtomicLong()
     val aePulled = AtomicLong()
+
+    /** Entries that found the queue of their peer full, and the bytes the queues sent. */
+    val aeDeferred = AtomicLong()
+    val repairBytes = AtomicLong()
 
     val stateSyncOut = AtomicLong()
     val stateSyncIn = AtomicLong()
@@ -201,6 +224,12 @@ class Metrics {
             replayDrops = replayDrops.get(),
             skewDrops = skewDrops.get(),
             malformedDrops = malformedDrops.get(),
+            unencryptedDrops = unencryptedDrops.get(),
+            memberDrops = memberDrops.get(),
+            memberImpostors = memberImpostors.get(),
+            kvUnproven = kvUnproven.get(),
+            kvBarred = kvBarred.get(),
+            oldSessionDrops = oldSessionDrops.get(),
             kvApplied = kvApplied.get(),
             chatGapsFound = chatGapsFound.get(),
             chatRecovered = chatRecovered.get(),
@@ -213,12 +242,17 @@ class Metrics {
             kvRejectedStale = kvRejectedStale.get(),
             kvRefused = kvRefused.get(),
             kvLocalWrites = kvLocalWrites.get(),
+            confirmOk = confirmOk.get(),
+            confirmFailed = confirmFailed.get(),
+            confirmServed = confirmServed.get(),
             kvCasFailures = kvCasFailures.get(),
             kvExpired = kvExpired.get(),
             kvGced = kvGced.get(),
             aeRounds = aeRounds.get(),
             aePushed = aePushed.get(),
             aePulled = aePulled.get(),
+            aeDeferred = aeDeferred.get(),
+            repairBytes = repairBytes.get(),
             stateSyncOut = stateSyncOut.get(),
             stateSyncIn = stateSyncIn.get(),
             streamErrors = streamErrors.get(),
@@ -320,6 +354,12 @@ data class MetricsSnapshot(
     val replayDrops: Long = 0,
     val skewDrops: Long = 0,
     val malformedDrops: Long = 0,
+    val unencryptedDrops: Long = 0,
+    val memberDrops: Long = 0,
+    val memberImpostors: Long = 0,
+    val kvUnproven: Long = 0,
+    val kvBarred: Long = 0,
+    val oldSessionDrops: Long = 0,
     val kvApplied: Long = 0,
     val chatGapsFound: Long = 0,
     val chatRecovered: Long = 0,
@@ -332,12 +372,17 @@ data class MetricsSnapshot(
     val kvRejectedStale: Long = 0,
     val kvRefused: Long = 0,
     val kvLocalWrites: Long = 0,
+    val confirmOk: Long = 0,
+    val confirmFailed: Long = 0,
+    val confirmServed: Long = 0,
     val kvCasFailures: Long = 0,
     val kvExpired: Long = 0,
     val kvGced: Long = 0,
     val aeRounds: Long = 0,
     val aePushed: Long = 0,
     val aePulled: Long = 0,
+    val aeDeferred: Long = 0,
+    val repairBytes: Long = 0,
     val stateSyncOut: Long = 0,
     val stateSyncIn: Long = 0,
     val streamErrors: Long = 0,

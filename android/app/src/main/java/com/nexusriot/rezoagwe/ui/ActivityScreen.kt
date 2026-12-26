@@ -84,6 +84,7 @@ private fun MetricsCard(m: MetricsSnapshot) {
             MetricRow("digests sent", m.aeRounds)
             MetricRow("entries pushed", m.aePushed)
             MetricRow("entries pulled", m.aePulled)
+            MetricRow("entries deferred", m.aeDeferred)
             MetricRow("snapshots served", m.stateSyncOut)
             MetricRow("snapshots received", m.stateSyncIn)
 
@@ -95,6 +96,8 @@ private fun MetricsCard(m: MetricsSnapshot) {
             MetricRow("replays", m.replayDrops)
             MetricRow("clock skew", m.skewDrops)
             MetricRow("malformed", m.malformedDrops)
+            MetricRow("unencrypted", m.unencryptedDrops)
+            MetricRow("not allowed", m.memberDrops)
         }
     }
 }

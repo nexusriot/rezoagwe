@@ -49,6 +49,20 @@ const val MAX_FRAME_SIZE = 64 shl 20
 private const val DIAL_TIMEOUT_MS = 5_000
 private const val STREAM_TIMEOUT_MS = 10_000
 private const val RETRY_DELAY_MS = 50L
+private const val CLOSE_WAIT_MS = 500L
+
+/** Connects to another node's stream port, or null when that fails. */
+fun dialStream(addr: String): Socket? {
+    val target = UdpTransport.parseAddr(addr) ?: return null
+    return try {
+        Socket().apply {
+            connect(target, DIAL_TIMEOUT_MS)
+            soTimeout = STREAM_TIMEOUT_MS
+        }
+    } catch (e: IOException) {
+        null
+    }
+}
 
 /**
  * Datagrams and streams on one port.
@@ -92,10 +106,10 @@ class UdpTransport(
     /** False when the TCP port was taken, which drops state sync back to datagrams. */
     val streamsAvailable: Boolean get() = server != null
 
-    init {
-        thread(name = "rezoagwe-udp", isDaemon = true) { readLoop() }
-        server?.let { thread(name = "rezoagwe-tcp", isDaemon = true) { acceptLoop(it) } }
-    }
+    private val loops = listOfNotNull(
+        thread(name = "rezoagwe-udp", isDaemon = true) { readLoop() },
+        server?.let { thread(name = "rezoagwe-tcp", isDaemon = true) { acceptLoop(it) } },
+    )
 
     fun send(addr: String, data: ByteArray) {
         if (data.size > MAX_DATAGRAM_PAYLOAD) throw PacketTooLargeException(data.size)
@@ -103,17 +117,7 @@ class UdpTransport(
         socket.send(DatagramPacket(data, data.size, target))
     }
 
-    fun dial(addr: String): Socket? {
-        val target = parseAddr(addr) ?: return null
-        return try {
-            Socket().apply {
-                connect(target, DIAL_TIMEOUT_MS)
-                soTimeout = STREAM_TIMEOUT_MS
-            }
-        } catch (e: IOException) {
-            null
-        }
-    }
+    fun dial(addr: String): Socket? = dialStream(addr)
 
     fun close() {
         running = false
@@ -122,6 +126,10 @@ class UdpTransport(
             server?.close()
         } catch (_: IOException) {
         }
+        // The system frees the port once the threads blocked on it have let go,
+        // and a restart binds it again at once. Bounded: one may be busy with a
+        // packet, and it may be the one closing.
+        loops.forEach { if (it !== Thread.currentThread()) it.join(CLOSE_WAIT_MS) }
     }
 
     private fun readLoop() {

@@ -855,3 +855,24 @@ func TestLoopbackRecognisesEverySpelling(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairsThatBackUpAreReported(t *testing.T) {
+	warned := func(d Snapshot) string {
+		for _, c := range Checks(d, time.Now()) {
+			if strings.Contains(c.Title, "backing up") {
+				return c.Title + ": " + c.Detail
+			}
+		}
+		return ""
+	}
+	slow := Repair{Addr: "10.0.0.9:3137", Queued: 12, OldestSec: 61, BytesPerSec: 700}
+	if got := warned(Snapshot{Repairs: []Repair{{Addr: "x", Queued: 900, OldestSec: 59}}}); got != "" {
+		t.Errorf("warned about an ordinary wait: %s", got)
+	}
+	if got := warned(Snapshot{Repairs: []Repair{slow}}); !strings.Contains(got, "10.0.0.9:3137") || strings.Contains(got, "-repair-rate") {
+		t.Errorf("%q", got)
+	}
+	if got := warned(Snapshot{Repairs: []Repair{slow}, RepairRate: 1000}); !strings.Contains(got, "-repair-rate") {
+		t.Errorf("a configured limit is not named: %q", got)
+	}
+}

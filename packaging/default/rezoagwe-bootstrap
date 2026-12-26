@@ -2,8 +2,14 @@
 #
 #   -port     UDP and TCP port to listen on (default 9999)
 #   -cluster  cluster name; nodes only talk to their own cluster
-#   -psk      pre-shared key authenticating every packet
 #
-# Without a -psk the framing key comes from the cluster name alone: that keeps
-# two clusters on one network apart, but provides no secrecy.
+# Keys go below rather than among the arguments, which every user of this machine
+# can read. This file should be readable by root only.
+#
+#   REZOAGWE_PSK          pre-shared key encrypting every packet. Without it the
+#                         key comes from the cluster name alone: that keeps two
+#                         clusters on one network apart, but provides no secrecy.
+#   REZOAGWE_STORAGE_KEY  encrypts the roster on disk. Keep a copy elsewhere.
+#REZOAGWE_PSK=""
+#REZOAGWE_STORAGE_KEY=""
 REZOAGWE_BOOTSTRAP_ARGS="-port 9999"

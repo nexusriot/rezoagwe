@@ -5,19 +5,29 @@ const { EventEmitter } = require('node:events');
 
 const W = require('../proto/wire');
 const { Kind, KVAction, ChatKind, versionEqual } = W;
-const { Codec, DecodeError, DecodeException, keyFingerprint } = require('../proto/codec');
+const { Codec, DecodeError, DecodeException, prepareKey } = require('../proto/codec');
+const { invitationCode } = require('../proto/invite');
+const { qrRows } = require('../proto/qr');
+const { Role, chatAuthor, valueSigner, namedSigner } = require('../proto/identity');
 const { UdpTransport, PacketTooLargeError } = require('../net/udp');
 const { StoreRefusal } = require('./refusal');
-const { renderTyped } = require('../proto/typed');
-const { writeFrame, readFrame, frameWithLength } = require('../net/framing');
+const { renderTyped, normalizeTyped } = require('../proto/typed');
+const { describeValue } = require('../proto/value');
+const { writeFrame, writeFrameWait, readFrame, frameWithLength, FrameStream } = require('../net/framing');
 const { normalizeAddr, validPeerAddr, joinHostPort, localIpv4, splitHostPort, sameHost, stickyHost } = require('../net/addr');
 const { KvStore, REFUSAL, MAX_VERSION_COUNTER } = require('./kvstore');
 const { ChatTracker, ChatOutcome } = require('./chatseq');
+const { ChatHistory, chatPath, messageOf } = require('./chathistory');
+const { confirm, confirmFor, describe } = require('./confirm');
 const { Metrics } = require('./metrics');
 const { Persister } = require('./persistence');
+const { RepairQueues } = require('./repairqueue');
+const { MemberList, parseWriters, parseReaders } = require('./members');
+const { LockedError } = require('./vault');
+const { plainLeftovers } = require('./profiles');
+const Writer = require('./writer');
 const { buildTopology, placeGraph } = require('./topology');
 
-const CHAT_RING = 500;
 const ACTIVITY_RING = 300;
 const STATE_SYNC_CHAT_LINES = 200;
 
@@ -36,14 +46,12 @@ const STRANGER_QUIET_WINDOW_MS = 300_000;
 
 /** How many peers a joining node pulls state from. Go's stateSyncPeers. */
 const STATE_SYNC_PEERS = 3;
+/** How long a joiner waits for anything more from one peer before it also asks the next. */
+const STATE_SYNC_STAGGER_MS = 2000;
 
 /** One answer in a tree exchange carries at most this many nodes, and lists at most this many entries beyond its first leaf. */
 const TREE_MAX_NODES = 512;
 const TREE_MAX_ENTRIES = 1024;
-
-/** Soft byte budget and entry cap for one anti-entropy batch. */
-const BATCH_BYTES = 48 * 1024;
-const BATCH_ENTRIES = 64;
 
 /**
  * How many diverging keys a consistency report names per peer.
@@ -65,6 +73,12 @@ const DEFAULTS = {
   nick: 'desktop',
   seeds: [],
   psk: '',
+  /** Other keys whose packets are accepted, while the cluster changes to a new one. */
+  acceptPsks: [],
+  /** Also talks to nodes from before encryption. */
+  allowUnencrypted: false,
+  /** Member ids whose decisions about members count, or 'self'. Without any, whoever has the psk belongs. */
+  admins: [],
   cluster: 'rezoagwe',
   gossipIntervalMs: 10_000,
   heartbeatIntervalMs: 5_000,
@@ -78,6 +92,10 @@ const DEFAULTS = {
   digestBatch: 128,
   maxPush: 128,
   maxPull: 128,
+  /** Lines of chat to keep. Up to 500 are in the state file; more go into a file of their own. */
+  chatHistory: 0,
+  // The most bytes a second anti-entropy may send, all peers together, 0 for no limit.
+  repairRate: 0,
 };
 
 /**
@@ -96,9 +114,14 @@ class NodeEngine extends EventEmitter {
     super();
     this.config = { ...DEFAULTS, ...config };
     this.dataFile = dataFile || null;
- this.peerLimits=new Map(); this.repairsActive=0;
+    this.peerLimits = new Map();
+    this.repairs = new RepairQueues(this, this.config.repairRate);
     /** Peers that said they understand Kind.TREE. */
     this.peerTrees = new Set();
+    /** Everything a peer said it can do; none for one that has said nothing yet. */
+    this.peerCaps = new Map();
+    /** The hashes of the member lists peers go by, '' for one that checks nobody. */
+    this.peerLists = new Map();
     // Injectable so the multi-node tests can run a whole cluster in memory over
     // a lossy network instead of on real sockets.
     this.listen = opts.listen || ((port, o) => UdpTransport.listen(port, o));
@@ -109,18 +132,25 @@ class NodeEngine extends EventEmitter {
     this.seenAt = '';
 
     this.persister = this.dataFile
-      ? new Persister(this.dataFile, { durability: this.config.durability, onError: (e) => this.logActivity(`persist failed: ${e.message}`) })
+      ? new Persister(this.dataFile, { durability: this.config.durability, vault: opts.vault, onError: (e) => this.logActivity(`persist failed: ${e.message}`) })
       : null;
 
     let saved = null;
     if (this.persister) {
       try {
         saved = this.persister.load();
+        try {
+          KvStore.checkState(saved && saved.entries);
+        } catch (e) {
+          this.persister.protect(e);
+          throw e;
+        }
       } catch (e) {
         // A corrupt state file must not stop the node: losing the store is bad,
         // refusing to start is worse.
         saved = null;
-        this.loadError = e.message;
+        if (e instanceof LockedError) this.locked = `${this.dataFile}: ${e.message}`;
+        else this.loadError = e.message;
       }
     }
 
@@ -128,9 +158,23 @@ class NodeEngine extends EventEmitter {
     // moves to another port is still the same writer, and its version tiebreak
     // has to stay stable or its old and new writes sort oddly against each other.
     this.nodeId = (saved && saved.node_id) || crypto.randomUUID();
-    this.store = new KvStore(this.nodeId, { nowSec: () => Math.floor(this.now() / 1000), limits: this.config.limits });
+    this.store = new KvStore(this.nodeId, { nowMs: () => this.now(), nowSec: () => Math.floor(this.now() / 1000), limits: this.config.limits });
+    const writer = this.persister && !this.locked ? Writer.take(this.dataFile, saved) : '';
+    this.store.writer = writer || Writer.newWriterId();
+    // With no state there is a new identity, and nothing published under it.
+    this.store.behind = !!(saved && saved.node_id) && !writer;
     this.metrics = new Metrics();
-    this.codec = new Codec(this.config.psk, this.config.cluster, { now: this.now });
+    this.openMembers(opts.vault);
+    this.store.privacy = this.members;
+    this.store.sign = (u) => this.members.self.signValue(this.config.cluster, u);
+    this.codec = new Codec(this.config.psk, this.config.cluster, {
+      accept: this.config.acceptPsks, allowUnencrypted: this.config.allowUnencrypted, now: this.now,
+      identity: this.members.self, alwaysSign: this.members.managed,
+    });
+    /** Why the rendezvous that answered last gave no list of nodes, or ''. */
+    this.rosterRefused = '';
+    this.useKeys();
+    this.store.textOnly = this.config.allowUnencrypted;
 
     this.transport = null;
     this.timers = [];
@@ -156,7 +200,10 @@ class NodeEngine extends EventEmitter {
     // of links between two nodes that are not us, and so the only way the app can
     // draw the cluster rather than just our corner of it.
     this.gossipViews = new Map();
-    this.chatLog = [];
+    this.talk = new ChatHistory({
+      file: this.dataFile && !this.locked ? chatPath(this.dataFile) : '', keep: this.config.chatHistory,
+      vault: opts.vault, syncs: !!this.persister && this.persister.syncs,
+    });
     this.activityLog = [];
     this.persistGen = 0;
     // One cursor per peer. A shared cursor divided the keyspace among whichever
@@ -168,32 +215,82 @@ class NodeEngine extends EventEmitter {
     this.heardAtMs = new Map();
     // This node's own broadcast counter; chatGaps follows everyone else's.
     this.chatSeq = 0;
+    /** Whether chatSeq has had its fresh start. See writer.js. */
+    this.chatSkipped = false;
     this.chatGaps = new ChatTracker();
     this.startedAtMs = 0;
+    /** Whether everything is new here, so that none of it is news. */
+    this.newcomer = !saved;
     this.nick = this.config.nick;
 
     if (saved) {
       this.store.loadState(saved.clock, saved.entries);
-      for (const entry of saved.chat || []) {
-        try {
-          this.chatLog.push(W.decodeChatEntry(entry));
-        } catch {
-          // one unreadable line is not worth discarding the conversation
-        }
-      }
+      this.rulesChanged();
       // Persisted for the same reason the node id is: a restart that began
       // counting again at 1 would make every peer read the whole conversation
       // as a gap.
       this.chatSeq = Number(saved.chat_seq) || 0;
-      // The log on disk knows how far each author had got. Without this the
-      // tracker starts blank and anything said while this node was down is
-      // lost in silence.
-      this.chatGaps.seed(this.chatLog);
+      if (this.store.behind) {
+        // At once rather than with the next line, so that heartbeats give the
+        // peers the new run's start and its first line can be missed.
+        this.chatSeq = Writer.freshStart(this.chatSeq, this.now());
+        this.chatSkipped = true;
+      }
     }
+    this.openChat((saved && saved.chat) || []);
+    // The log on disk knows how far each author had got. Without this the
+    // tracker starts blank and anything said while this node was down is
+    // lost in silence.
+    this.chatGaps.seed(this.chatLog);
     this.store.setOnChange(() => this.persist());
     // A freshly generated identity has to reach disk even before the first
     // write, or a restart before any write would mint another one.
-    if (this.persister && (!saved || saved.node_id !== this.nodeId)) this.persist();
+    if (this.persister && (!saved || saved.node_id !== this.nodeId || this.persister.rewrite || this.talk.owed)) this.persist();
+  }
+
+  /** Every line this node keeps, oldest first. */
+  get chatLog() { return this.talk.lines; }
+
+  set chatLog(lines) { this.talk.lines = lines; }
+
+  openChat(saved) {
+    const lines = [];
+    for (const entry of saved) {
+      try {
+        lines.push(W.decodeChatEntry(entry));
+      } catch {
+        // one unreadable line is not worth discarding the conversation
+      }
+    }
+    if (this.persister) this.persister.also = () => this.talk.save();
+    try {
+      this.talk.open(lines);
+    } catch (e) {
+      this.chatError = e.message;
+    }
+  }
+
+  /**
+   * Loads this node's key and the member list. Without them it does not start:
+   * a mistyped administrator must not mean that nobody is checked.
+   */
+  openMembers(vault) {
+    const { admins, cluster, nick, psk, allowUnencrypted } = this.config;
+    const cfg = { cluster, nick, psk, node: this.nodeId, now: this.now };
+    try {
+      if (!this.locked) {
+        this.members = new MemberList({ ...cfg, admins, vault, path: this.dataFile ? `${this.dataFile}.members` : '' });
+        if (this.members.managed && allowUnencrypted) {
+          throw new Error('Administrators and "Allow nodes that do not encrypt yet" exclude each other: such nodes '
+            + 'cannot prove who they are');
+        }
+        return;
+      }
+    } catch (e) {
+      if (e instanceof LockedError) this.locked = e.message;
+      else this.membersError = e.message;
+    }
+    this.members = new MemberList(cfg);
   }
 
   /** The address peers are told to reach this node at. */
@@ -240,6 +337,11 @@ class NodeEngine extends EventEmitter {
    */
   async start() {
     if (this.transport) return;
+    // Starting empty would throw away a state that is perfectly good, for want of a key.
+    if (this.locked) throw new LockedError(this.locked);
+    if (this.membersError) throw new Error(this.membersError);
+    // Left by a stop in this same process; from here on it could go stale.
+    if (this.persister) Writer.take(this.dataFile, null);
     const transport = await this.listen(this.config.port, {
       onError: (what, e) => this.logActivity(`${what}: ${e.message}`),
     });
@@ -272,11 +374,13 @@ class NodeEngine extends EventEmitter {
    */
   async stop() {
     const transport = this.transport;
-    if (!transport) { if (this.persister) await this.persister.flush(); return; }
+    if (!transport) { await this.saveLast(); return; }
     await this.broadcast(Kind.GOODBYE, W.encodeGoodbye({ from: this.addr, nick: this.nick }));
+    this.members.keepContacts(this.gossipPeers());
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     this.transport = null;
+    this.repairs.cancelAll();
     await transport.close();
     this.peers.clear();
     this.heardAtMs.clear();
@@ -285,9 +389,26 @@ class NodeEngine extends EventEmitter {
     this.impostors.clear();
     this.rendezvous.clear();
     this.gossipViews.clear();
-    if (this.persister) await this.persister.flush();
+    await this.saveLast();
     this.publishPeers();
     this.publishStatus();
+  }
+
+  /** The save a shutdown waits for, and with it the word to the next start that nothing is missing. */
+  async saveLast() {
+    if (!this.persister) return;
+    this.members.flush();
+    // The clock also moves on updates that change nothing, which save nothing.
+    this.persist();
+    await this.persister.flush();
+    const { error, pending } = this.persister.health;
+    // Still behind, having written nothing since it started: the next start is too.
+    if (error || pending || this.store.behind) return;
+    try {
+      Writer.leave(this.dataFile, { writer: this.store.writer, node_id: this.nodeId, clock: this.store.clock, chat_seq: this.chatSeq });
+    } catch (e) {
+      this.logActivity(`writer id not kept: ${e.message}`);
+    }
   }
 
   every(ms, fn) {
@@ -302,10 +423,19 @@ class NodeEngine extends EventEmitter {
 
   // ---- outbound --------------------------------------------------------
 
-  async sendFrame(addr, kind, body) {
+  /** Sends a message in the form, or forms, the peer understands. */
+  async sendMessage(addr, msg) {
+    for (const pkt of this.framesFor(addr, msg)) await this.sendFrame(addr, msg.kind, pkt);
+  }
+
+  /** What to send one peer: nothing if it may not have it. */
+  framesFor(addr, msg) {
+    return this.maySend(addr, msg.kind) ? msg.frames(normalizeAddr(addr)) : [];
+  }
+
+  async sendFrame(addr, kind, pkt) {
     const transport = this.transport;
     if (!transport) return;
-    const pkt = this.codec.encodeBody(kind, body);
     try {
       await transport.send(addr, pkt);
       this.metrics.sent(kind, pkt.length);
@@ -327,10 +457,10 @@ class NodeEngine extends EventEmitter {
    * Delivers one already-encoded frame over a stream, reporting whether the
    * peer took it.
    *
-   * One-way: unlike exchangeStream there is no reply to wait for, so the
+   * One-way: unlike roundTrip there is no reply to wait for, so the
    * connection closes as soon as the frame is written.
    */
-  async sendStream(addr, kind, pkt) {
+  async sendStream(addr, kind, pkt, connected = () => {}) {
     const transport = this.transport;
     if (!transport || !transport.streamsAvailable) return false;
     let conn;
@@ -339,6 +469,7 @@ class NodeEngine extends EventEmitter {
     } catch {
       return false;
     }
+    connected(conn);
     try {
       // end(frame, cb) rather than write(frame): it flushes and then sends the
       // FIN, and the callback is the only signal that the bytes actually left.
@@ -348,7 +479,9 @@ class NodeEngine extends EventEmitter {
       // This path exists for exactly the frames big enough to hit that.
       await new Promise((resolve, reject) => {
         conn.once('error', reject);
-        conn.end(frameWithLength(pkt), () => resolve());
+        // The callback also runs, with the reason, when a stalled peer gets the
+        // connection destroyed.
+        conn.end(frameWithLength(pkt), (e) => (e ? reject(e) : resolve()));
       });
       this.metrics.sent(kind, pkt.length);
       this.metrics.sentTo(normalizeAddr(addr), pkt.length);
@@ -366,19 +499,13 @@ class NodeEngine extends EventEmitter {
   }
 
   send(addr, kind, value) {
-    return this.sendFrame(addr, kind, JSON.stringify(value));
+    return this.sendMessage(addr, this.codec.message(kind, value));
   }
 
-  /**
-   * Sends one serialised body to every known peer.
-   *
-   * The body is serialised once but framed per peer, so each gets its own nonce:
-   * a shared nonce is harmless (the replay cache is per receiver) but a fresh one
-   * costs nothing and keeps the frames independent.
-   */
+  /** Sends one message to every known peer. It is serialised and encrypted once: replay caches are per receiver. */
   async broadcast(kind, value) {
-    const body = typeof value === 'string' ? value : JSON.stringify(value);
-    await Promise.all([...this.peers.keys()].map((addr) => this.sendFrame(addr, kind, body)));
+    const msg = this.codec.message(kind, value);
+    await Promise.all([...this.peers.keys()].map((addr) => this.sendMessage(addr, msg)));
   }
 
   peerAddrs() {
@@ -386,7 +513,7 @@ class NodeEngine extends EventEmitter {
   }
 
   helloMessage() {
-    return W.encodeHello({ from: this.addr, nick: this.nick, id: this.nodeId, chatSeq: this.chatSeq, limits:{max_value_bytes:this.store.limits.maxValueBytes,max_keys:this.store.limits.maxKeys}, caps: [W.CAP_TREE] });
+    return W.encodeHello({ from: this.addr, nick: this.nick, id: this.nodeId, chatSeq: this.chatSeq, limits:{max_value_bytes:this.store.limits.maxValueBytes,max_keys:this.store.limits.maxKeys}, caps: [W.CAP_TREE, W.CAP_SEALED, W.CAP_SIGNED, W.CAP_HISTORY, W.CAP_CONFIRM, W.CAP_MAPS, W.CAP_RULES, W.CAP_KEYS, W.CAP_PRIVATE], members: this.members.hash, rules: this.members.ruleHash, private: this.members.privateHash, session: this.codec.sessionKey(), key: this.keyState() });
   }
 
   /** Changes the storage limits of a running node, and tells the peers, who warn when limits differ. */
@@ -394,6 +521,11 @@ class NodeEngine extends EventEmitter {
     this.config = { ...this.config, limits };
     this.store.setLimits(limits);
     await this.helloAllPeers();
+  }
+
+  setRepairRate(rate) {
+    this.config = { ...this.config, repairRate: rate };
+    this.repairs.setRate(rate);
   }
 
   helloAllPeers() {
@@ -448,8 +580,11 @@ class NodeEngine extends EventEmitter {
 
   removePeer(addr) {
     this.peers.delete(addr);
+    this.repairs.cancel(addr);
     this.peerLimits.delete(addr);
     this.peerTrees.delete(addr);
+    this.peerCaps.delete(addr);
+    this.peerLists.delete(addr);
     this.heardAtMs.delete(addr);
     for (const [id, mapped] of [...this.idToAddr]) if (mapped === addr) this.idToAddr.delete(id);
     for (const [id, b] of [...this.idBindings]) if (b.addr === addr) this.idBindings.delete(id);
@@ -543,6 +678,20 @@ class NodeEngine extends EventEmitter {
 
   // ---- local operations ------------------------------------------------
 
+  /** Refuses a local write that every other node would refuse. */
+  requireWriter(key = '') {
+    if (this.membersError) throw new Error(this.membersError);
+    if (this.members.writable) {
+      if (!key || this.members.mayChange(key, this.members.self.member)) return;
+      const r = this.members.ruleFor(key);
+      throw new StoreRefusal(REFUSAL.BARRED, key,
+        `this node may not write here: only ${this.members.writersOf(r)} may change keys that start with ${preview(r.prefix)}`);
+    }
+    throw new StoreRefusal({
+      [Role.READER]: REFUSAL.READ_ONLY_MEMBER, [Role.REMOVED]: REFUSAL.REMOVED_MEMBER,
+    }[this.members.selfRole] || REFUSAL.NOT_APPROVED, key);
+  }
+
   /** Writes a key and replicates it. A non-zero ttl expires it on every replica at the same instant. */
   async set(key, value, ttlSeconds = 0) {
     return this.write(key, value, ttlSeconds, null);
@@ -557,12 +706,13 @@ class NodeEngine extends EventEmitter {
   }
 
   async write(key, value, ttlSeconds, expect) {
+    this.requireWriter(key);
     // Asked before the write rather than inferred after it: a null return says
     // only that nothing landed, and the caller owes the user the difference
     // between "someone got there first" and "no peer could ever receive this".
     // Safe to ask separately because nothing else runs in between — this is
     // one synchronous stretch up to the store call.
-    const refusal = this.store.admit(key, value);
+    const refusal = this.store.admitWrite(key, value);
     if (refusal) throw new StoreRefusal(refusal, key);
 
     // Whole seconds only. A TTL of 1.5 used to produce expires_at 1762300000.5,
@@ -593,27 +743,62 @@ class NodeEngine extends EventEmitter {
 
   /** Sends one update to every peer, a typed one under a kind of its own. */
   replicate(u) {
+    if (this.members.managed && u.version.node !== this.nodeId) {
+      // Out of an import: passed on, not written here.
+      return this.broadcast(u.type ? Kind.TYPED : Kind.KV_BATCH, W.encodeKVBatch({ updates: [u] }));
+    }
     if (u.type) return this.broadcast(Kind.TYPED, W.encodeKVBatch({ updates: [u] }));
     return this.broadcast(Kind.KV, W.encodeKVUpdate(u));
   }
 
   /** Adds delta to a counter, creating it at zero. Concurrent increments on other nodes all count. */
   increment(key, delta = 1) {
-    return this.operated(key, this.store.increment(key, delta));
+    return this.operated(key, () => this.store.increment(key, delta));
   }
 
   /** Adds an element to a set, creating it empty. */
   addElement(key, elem) {
-    return this.operated(key, this.store.addElement(key, elem));
+    return this.operated(key, () => this.store.addElement(key, elem));
   }
 
   /** Removes an element from a set; an add on another node that this one has not seen survives. */
   removeElement(key, elem) {
-    return this.operated(key, this.store.removeElement(key, elem));
+    return this.operated(key, () => this.store.removeElement(key, elem));
+  }
+
+  /**
+   * Gives one field of a map a value, creating the map empty. Fields set elsewhere
+   * at the same time stay; of two values for the same field one wins.
+   */
+  setField(key, name, value) {
+    for (const addr of this.peerAddrs()) {
+      const caps = this.peerCaps.get(addr);
+      if (caps && !caps.has(W.CAP_MAPS)) return Promise.reject(new StoreRefusal(REFUSAL.NO_MAPS, key));
+    }
+    return this.operated(key, () => this.store.setField(key, name, value));
+  }
+
+  /** Removes one field of a map. Removing one that is not there is not an error. */
+  removeField(key, name) {
+    return this.operated(key, () => this.store.removeField(key, name));
+  }
+
+  /** Has peers save what this node holds for a key; see confirm.js. Null means that there is nothing. */
+  async confirmKey(key, opts) {
+    const [u] = this.store.updatesFor([key]);
+    return u ? confirm(this, u, opts) : null;
+  }
+
+  /** Resolves once everything changed so far is in the state file. */
+  async saveNow() {
+    if (!this.persister) throw new Error('this node keeps nothing on disk');
+    await this.persister.saved(this.persistGen);
   }
 
   /** Returns the entry as it now reads, or null when there is none. */
-  async operated(key, { update, refusal }) {
+  async operated(key, operation) {
+    this.requireWriter(key);
+    const { update, refusal } = operation();
     if (refusal) throw new StoreRefusal(refusal, key);
     const entry = this.store.entry(key);
     if (update) await this.published(update);
@@ -621,6 +806,7 @@ class NodeEngine extends EventEmitter {
   }
 
   async remove(key, expect) {
+    this.requireWriter(key);
     const update = this.store.remove(key, { expect });
     if (!update) {
       this.metrics.kvCasFailures++;
@@ -671,6 +857,7 @@ class NodeEngine extends EventEmitter {
    * a merge passed over it in silence.
    */
   async importEntries(data, asLocalWrites) {
+    this.requireWriter();
     const file = JSON.parse(data);
     const entries = Array.isArray(file.entries) ? file.entries : [];
     let applied = 0;
@@ -689,8 +876,11 @@ class NodeEngine extends EventEmitter {
       }
       if (asLocalWrites) {
         if (u.action === KVAction.DELETE) {
-          if (!(await this.delete(u.key))) {
-            refuse(`${preview(u.key)}: the delete was refused`);
+          try {
+            if (!(await this.delete(u.key))) throw new StoreRefusal(REFUSAL.CLOCK_EXHAUSTED, u.key);
+          } catch (e) {
+            if (!(e instanceof StoreRefusal)) throw e;
+            refuse(e.message);
             continue;
           }
         } else {
@@ -710,7 +900,12 @@ class NodeEngine extends EventEmitter {
         }
         applied++;
       } else {
-        const outcome = this.store.applyWithReason(u);
+        if ((file.cluster || '') !== this.config.cluster) { // signed for the other one
+          delete u.by;
+          delete u.sig;
+          delete u.was;
+        }
+        const outcome = this.merge(u);
         if (outcome.applied) {
           applied++;
           await this.replicate(u);
@@ -729,18 +924,20 @@ class NodeEngine extends EventEmitter {
 
   /** Installs a counter or a set from a file as a local write, replacing what is there. */
   async seedTyped(u) {
+    this.requireWriter(u.key);
     const update = this.store.write(u.key, u.value, { type: u.type, replace: true });
-    if (!update) throw new StoreRefusal(this.store.admit(u.key, u.value) || REFUSAL.BAD_TYPED_STATE, u.key);
+    if (!update) throw new StoreRefusal(this.store.admitWrite(u.key, u.value) || REFUSAL.BAD_TYPED_STATE, u.key);
     await this.published(update);
   }
 
   /** set, but over a counter or a set as well: seeding means the file wins. */
   async seedPlain(u, ttl) {
+    this.requireWriter(u.key);
     if (!this.store.wrongType(u.key)) {
       await this.set(u.key, u.value, ttl);
       return;
     }
-    const refusal = this.store.admit(u.key, u.value);
+    const refusal = this.store.admitWrite(u.key, u.value);
     if (refusal) throw new StoreRefusal(refusal, u.key);
     const update = this.store.write(u.key, u.value, { replace: true, expiresAt: u.expiresAt });
     if (!update) throw new StoreRefusal(REFUSAL.CLOCK_EXHAUSTED, u.key);
@@ -757,12 +954,28 @@ class NodeEngine extends EventEmitter {
     return this.sendChatMessage(text, true);
   }
 
+  /**
+   * Looks through lines a peer holds for one of this node's own that it does not
+   * know it said, and starts a new run of numbers if there is one. Once is
+   * enough, and two nodes sharing an identity would never stop.
+   */
+  checkChatSeq(entries) {
+    for (const e of entries) {
+      if (e.node !== this.nodeId || !(e.seq > this.chatSeq) || this.chatSkipped) continue;
+      this.chatSeq = Writer.freshStart(Math.min(e.seq, Number.MAX_SAFE_INTEGER), this.now());
+      this.chatSkipped = true;
+    }
+  }
+
   async sendChatMessage(text, action) {
     const ts = Math.floor(this.now() / 1000);
     const seq = ++this.chatSeq;
     // The sequence goes into the log as well as onto the wire: this node is
     // the only one that can answer a pull for its own seq 7, and it answers it
     // out of here.
+    const line = this.members.self.signChat({
+      sender: this.addr, nick: this.nick, text, ts, action, seq, node: this.nodeId,
+    });
     this.appendChat({
       ts,
       sender: this.addr,
@@ -772,10 +985,10 @@ class NodeEngine extends EventEmitter {
       to: '',
       seq,
       node: this.nodeId,
+      key: line.key,
+      sig: line.sig,
     });
-    await this.broadcast(Kind.CHAT, W.encodeChatMessage({
-      sender: this.addr, nick: this.nick, text, ts, action, seq, node: this.nodeId,
-    }));
+    await this.broadcast(Kind.CHAT, W.encodeChatMessage(line));
   }
 
   /**
@@ -786,10 +999,65 @@ class NodeEngine extends EventEmitter {
    * asking immediately would turn every reorder into a round trip.
    */
   async pullChatGaps() {
-    for (const plan of this.chatGaps.pullPlans()) {
-      this.metrics.chatPullsSent++;
-      await this.send(plan.addr, Kind.CHAT_PULL,
-        W.encodeChatPull({ from: this.addr, seqs: plan.seqs }));
+    const { plans, lost } = this.chatGaps.pullPlans((addr) => this.peers.has(addr), (author, addr) => this.historian(author, addr) !== '');
+    if (lost) {
+      this.metrics.chatLost += lost;
+      this.logActivity(`gave up on ${lost} chat line(s) this node missed: nobody here has them`);
+    }
+    for (const { author, addr, seqs, others } of plans) {
+      if (seqs.length) {
+        this.metrics.chatPullsSent++;
+        await this.send(addr, Kind.CHAT_PULL, W.encodeChatPull({ from: this.addr, seqs }));
+      }
+      if (others.length) {
+        this.metrics.chatPullsSent++;
+        await this.send(this.historian(author, addr), Kind.CHAT_PULL, W.encodeChatPull({ from: this.addr, seqs: others, author }));
+      }
+    }
+  }
+
+  /** A peer, any one, that can be asked for the lines of an author. An author known only by address has none to ask. */
+  historian(author, addr) {
+    if (author === addr) return '';
+    const can = this.peerAddrs().filter((p) => p !== addr && this.peerCaps.get(p)?.has(W.CAP_HISTORY));
+    return can.length ? can[Math.floor(Math.random() * can.length)] : '';
+  }
+
+  /** Passes on lines of another author, as they were signed. */
+  async answerForAuthor(req) {
+    const messages = this.talk.of(req.author, req.seqs.slice(0, W.MAX_CHAT_PULL)).map(messageOf);
+    if (!messages.length) return;
+    this.metrics.chatPullsServed++;
+    await this.send(req.from, Kind.CHAT_BACKLOG, W.encodeChatBacklog({ from: this.addr, author: req.author, messages }));
+  }
+
+  /**
+   * Takes lines of an author from somebody else, if they are missing here and
+   * prove themselves: by a member who writes under that node id or, with nobody to
+   * say who belongs, by the key that author was known by before.
+   */
+  takeForAuthor(reply) {
+    let known = '';
+    for (const m of reply.messages) {
+      if (!m.node || m.node !== reply.author || !this.chatGaps.waiting(m.node, m.seq)) {
+        this.metrics.chatUnsolicited++;
+        continue;
+      }
+      const author = chatAuthor(m);
+      if (this.members.managed) {
+        if (!this.members.wrote(m.node, author)) {
+          this.metrics.memberDrops++;
+          continue;
+        }
+      } else {
+        known ||= this.talk.member(m.node) || this.members.memberAt(normalizeAddr(this.idToAddr.get(m.node) || ''));
+        if (!author || author !== known) {
+          this.metrics.chatUnsolicited++;
+          this.logActivity(`ignored a chat line that ${this.peerName(reply.from)} says is by ${this.writerName(m.node)}: it does not prove it`);
+          continue;
+        }
+      }
+      this.acceptChat(m);
     }
   }
 
@@ -843,6 +1111,7 @@ class NodeEngine extends EventEmitter {
       to: '',
       seq: m.seq,
       node: m.node,
+      ...(m.sig ? { key: m.key, sig: m.sig } : {}),
     };
     // A repaired line is older than everything that followed it, so it goes
     // back where it was said rather than at the bottom.
@@ -854,12 +1123,15 @@ class NodeEngine extends EventEmitter {
   /**
    * Answers a peer asking for lines of ours it never received.
    *
-   * Only our own broadcasts are served. A third party's copy of someone else's
-   * seq 7 is hearsay — it would propagate whatever that node happened to hold,
-   * including nothing.
+   * Or, when the request names another author, for lines of theirs that carry
+   * their signature. Without one a copy is hearsay.
    */
   async handleChatPull(req) {
     if (!req.from || req.seqs.length === 0) return;
+    if (req.author && req.author !== this.nodeId) {
+      await this.answerForAuthor(req);
+      return;
+    }
     const wanted = req.seqs.slice(0, W.MAX_CHAT_PULL);
     // Ownership is decided by node id, not address: the id is what the
     // sequence numbering belongs to and it outlives a restart or a change of
@@ -879,10 +1151,10 @@ class NodeEngine extends EventEmitter {
       const e = mine.get(s);
       if (!e) unavailable.push(s);
       else {
-        messages.push({
+        messages.push(this.members.self.signChat({
           sender: e.sender, nick: e.nick, text: e.text, ts: e.ts,
           action: e.kind === ChatKind.ACTION, seq: e.seq, node: this.nodeId,
-        });
+        }));
       }
     }
     this.metrics.chatPullsServed++;
@@ -892,6 +1164,10 @@ class NodeEngine extends EventEmitter {
 
   /** Folds a backlog into the log, and records what the author cannot supply. */
   handleChatBacklog(reply) {
+    if (reply.author) {
+      this.takeForAuthor(reply);
+      return;
+    }
     for (const m of reply.messages) {
       // A repair repairs; it never introduces. See ChatTracker.expecting for
       // what accepting an unasked-for line costs.
@@ -902,11 +1178,10 @@ class NodeEngine extends EventEmitter {
         );
         continue;
       }
-      this.acceptChat(m);
+      if (this.authentic(m)) this.acceptChat(m);
     }
     if (reply.unavailable.length) {
       this.chatGaps.markUnavailable(reply.from, reply.unavailable);
-      this.metrics.chatLost += reply.unavailable.length;
       this.logActivity(
         `${this.nickOf(reply.from)} can no longer supply ${reply.unavailable.length} chat line(s) this node missed`,
       );
@@ -924,16 +1199,7 @@ class NodeEngine extends EventEmitter {
    * one author are separated by their sequence.
    */
   insertChat(entry) {
-    let i = this.chatLog.length;
-    while (i > 0) {
-      const prev = this.chatLog[i - 1];
-      const older = prev.ts < entry.ts
-        || (prev.ts === entry.ts && !(prev.sender === entry.sender && (prev.seq || 0) > (entry.seq || 0)));
-      if (older) break;
-      i--;
-    }
-    this.chatLog.splice(i, 0, entry);
-    while (this.chatLog.length > CHAT_RING) this.chatLog.shift();
+    this.talk.insert(entry.ts ? entry : { ...entry, ts: Math.floor(this.now() / 1000) });
     this.persist();
     this.publishChat();
   }
@@ -987,7 +1253,38 @@ class NodeEngine extends EventEmitter {
       case '?':
         this.system('commands: /nick <name>  /me <text>  /msg <peer> <text>  /peers  '
           + '/keys  /get <key>  /set <key> <value>  /setttl <key> <seconds> <value>  /del <key>  '
-          + '/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>');
+          + '/incr <key> [amount]  /sadd <key> <element>  /srem <key> <element>  /hset <key> <field> <value>  /hdel <key> <field>  '
+          + '/confirm <key>  /search <text>  /members  /approve <member> [reader]  /remove <member> [key]  /invite [reader|rendezvous]  /invites  /uninvite <id>  /key  /changekey  /rules  /rule <prefix> <member…|anyone|admins|off>  /private [<prefix> <member…|admins|off>]  /vouch');
+        break;
+      case 'members':
+        this.describeMembers();
+        break;
+      case 'invite':
+      case 'invites':
+      case 'uninvite':
+      case 'key':
+      case 'changekey':
+        await this.joiningFromChat(cmd.toLowerCase(), rest);
+        break;
+      case 'rules':
+        this.describeRules();
+        break;
+      case 'rule':
+        await this.ruleFromChat(rest.split(/\s+/).filter(Boolean));
+        break;
+      case 'private':
+        await this.privateFromChat(rest.split(/\s+/).filter(Boolean));
+        break;
+      case 'vouch':
+        try {
+          this.system(vouchText(await this.vouch()));
+        } catch (e) {
+          this.system(`nothing was signed: ${e.message}`);
+        }
+        break;
+      case 'approve':
+      case 'remove':
+        await this.decideFromChat(cmd.toLowerCase(), ...split2(rest));
         break;
       case 'nick':
         if (!rest) this.system('usage: /nick <name>');
@@ -1021,8 +1318,8 @@ class NodeEngine extends EventEmitter {
           this.system('usage: /get <key>');
           break;
         }
-        const value = this.store.get(rest);
-        this.system(value === undefined ? `${rest} is not set` : `${rest} = ${value}`);
+        const e = this.store.entry(rest);
+        this.system(!e ? `${rest} is not set` : `${rest} = ${e.private === 'locked' ? '(private: this node is not one of its readers)' : e.value}`);
         break;
       }
       case 'set': {
@@ -1058,16 +1355,68 @@ class NodeEngine extends EventEmitter {
         else await this.typedFromChat(key, () => this.removeElement(key, elem));
         break;
       }
+      case 'hset': {
+        const [key, more] = split2(rest);
+        const [name, value] = split2(more);
+        if (!key || !name) this.system('usage: /hset <key> <field> <value>');
+        else await this.typedFromChat(key, () => this.setField(key, name, value));
+        break;
+      }
+      case 'hdel': {
+        const [key, name] = split2(rest);
+        if (!key || !name) this.system('usage: /hdel <key> <field>');
+        else await this.typedFromChat(key, () => this.removeField(key, name));
+        break;
+      }
+      case 'confirm':
+        if (!rest) this.system('usage: /confirm <key>');
+        else { // not awaited: it waits for peers
+          this.confirmKey(rest)
+            .then((c) => this.system(c ? `${preview(rest)}: ${describe(c)}` : `${preview(rest)} is not set`))
+            .catch((e) => this.logActivity(`confirm: ${e.message}`));
+        }
+        break;
+      case 'search':
+        if (!rest) this.system('usage: /search <text>');
+        else this.searchChat(rest);
+        break;
       case 'del':
       case 'delete':
         if (!rest) this.system('usage: /del <key>');
         else {
-          const done = await this.delete(rest);
-          this.system(done ? `deleted ${rest}` : `${preview(rest)} was not deleted: the store refused it`);
+          try {
+            const done = await this.delete(rest);
+            this.system(done ? `deleted ${rest}` : `${preview(rest)} was not deleted: the store refused it`);
+          } catch (e) {
+            if (!(e instanceof StoreRefusal)) throw e;
+            this.system(`${preview(rest)} was not deleted: ${StoreRefusal.explain(e.reason)}`);
+          }
         }
         break;
       default:
         this.system(`unknown command: /${cmd} (try /help)`);
+    }
+  }
+
+  searchChat(text) {
+    const most = 20;
+    const found = [];
+    for (let before = ''; found.length <= most;) {
+      const { lines, next } = this.talk.page({ before, query: text, limit: 200 });
+      for (const e of lines.reverse()) if (e.kind !== ChatKind.SYSTEM) found.push(e);
+      if (!next) break;
+      before = next;
+    }
+    if (!found.length) {
+      this.system(`nothing here holds "${preview(text)}"`);
+      return;
+    }
+    this.system(`lines with "${preview(text)}"${found.length > most ? `, the newest ${most}` : ''}:`);
+    for (const e of found.slice(0, most).reverse()) {
+      const when = new Date(e.ts * 1000);
+      const two = (n) => String(n).padStart(2, '0');
+      const stamp = `${when.getFullYear()}-${two(when.getMonth() + 1)}-${two(when.getDate())} ${two(when.getHours())}:${two(when.getMinutes())}`;
+      this.system(`${stamp} <${e.nick || e.sender}> ${e.text}`);
     }
   }
 
@@ -1087,7 +1436,7 @@ class NodeEngine extends EventEmitter {
   async typedFromChat(key, operation) {
     try {
       const entry = await operation();
-      this.system(entry ? `${key} = ${entry.value}` : `${key} is not set`);
+      this.system(entry ? `${key} = ${describeValue(entry.value)}` : `${key} is not set`);
     } catch (e) {
       if (!(e instanceof StoreRefusal)) throw e;
       this.system(`${preview(key)} was not changed: ${StoreRefusal.explain(e.reason)}`);
@@ -1100,8 +1449,7 @@ class NodeEngine extends EventEmitter {
   }
 
   appendChat(entry) {
-    this.chatLog.push(entry);
-    while (this.chatLog.length > CHAT_RING) this.chatLog.shift();
+    this.talk.add(entry);
     this.persist();
     this.publishChat();
   }
@@ -1129,30 +1477,53 @@ class NodeEngine extends EventEmitter {
     try {
       frame = this.codec.decode(packet.data);
     } catch (e) {
-      const reason = e instanceof DecodeException ? e.reason : DecodeError.MALFORMED;
-      if (reason === DecodeError.BAD_MAC) this.metrics.authFailures++;
-      else if (reason === DecodeError.REPLAY) this.metrics.replayDrops++;
-      else if (reason === DecodeError.CLOCK_SKEW) this.metrics.skewDrops++;
-      else this.metrics.malformedDrops++;
-      // Attributed to the socket source: a rejected frame is exactly the case
-      // where the sender's claim about who it is cannot be trusted.
-      this.metrics.rejectedFrom(source);
+      this.reject(e, source);
       return;
     }
+    const body = parseBody(frame.body);
+    // A chat line names its author, who may not be the peer that sent it.
+    this.codec.heard((frame.kind !== Kind.CHAT && senderOf(body)) || source, frame);
     this.metrics.received(frame.kind, packet.data.length);
     this.metrics.receivedFrom(source, packet.data.length);
     // A roster only ever comes from a rendezvous service, which is not a peer and
     // never will be. Remember where it came from so the diagnostics stop
     // reporting the configured seed as an unknown source.
     if (frame.kind === Kind.BOOTSTRAP_ROSTER) this.rendezvous.add(source);
-    this.dispatch(frame.kind, frame.body).catch((e) => this.logActivity(`dispatch: ${e.message}`));
+    if (frame.kind === Kind.RENDEZVOUS) {
+      this.rendezvous.add(source);
+      if (body) this.handleRendezvous(source, frame, W.decodeRendezvous(body)).catch(() => {});
+      return;
+    }
+    if (!this.admit(frame, body)) return;
+    this.dispatch(frame.kind, body).catch((e) => this.logActivity(`dispatch: ${e.message}`));
   }
 
-  async dispatch(kind, bodyBuf) {
-    let body;
-    try {
-      body = JSON.parse(bodyBuf.toString('utf8'));
-    } catch {
+  /** Counts a packet that could not be opened. source is '' for a stream. */
+  reject(e, source = '') {
+    const reason = e instanceof DecodeException ? e.reason : DecodeError.MALFORMED;
+    if (reason === DecodeError.OLD_SESSION) { // the next hello tells its sender this node's new key
+      this.metrics.oldSessionDrops++;
+      return;
+    }
+    if (reason === DecodeError.TWIN) return; // the message arrived; this is its other form
+    if (reason === DecodeError.UNENCRYPTED) {
+      // Genuine, so the body can say who needs upgrading.
+      this.metrics.unencryptedDrops++;
+      this.codec.heard(senderOf(parseBody(e.frame.body)) || source, e.frame);
+      return;
+    }
+    if (reason === DecodeError.BAD_MAC) this.metrics.authFailures++;
+    else if (reason === DecodeError.REPLAY) this.metrics.replayDrops++;
+    else if (reason === DecodeError.CLOCK_SKEW) this.metrics.skewDrops++;
+    else this.metrics.malformedDrops++;
+    // Attributed to the socket source: a rejected frame is exactly the case
+    // where the sender's claim about who it is cannot be trusted.
+    if (source) this.metrics.rejectedFrom(source);
+  }
+
+  /** body is a parsed message, or undefined when it did not parse. */
+  async dispatch(kind, body) {
+    if (body === undefined) {
       this.metrics.malformedDrops++;
       return;
     }
@@ -1178,13 +1549,13 @@ class NodeEngine extends EventEmitter {
           await this.handleStateRequest(W.decodeStateRequest(body));
           break;
         case Kind.STATE_RESPONSE:
-          this.mergeState(W.decodeStateResponse(body));
+          await this.mergeState(W.decodeStateResponse(body));
           break;
         case Kind.PEER_GOSSIP:
           await this.handleGossip(W.decodePeerGossip(body));
           break;
         case Kind.HELLO:
-          this.handleHello(W.decodeHello(body));
+          await this.handleHello(W.decodeHello(body));
           break;
         case Kind.GOODBYE:
           this.handleGoodbye(W.decodeGoodbye(body));
@@ -1194,6 +1565,12 @@ class NodeEngine extends EventEmitter {
           break;
         case Kind.TREE:
           await this.handleTree(W.decodeTreeDigest(body));
+          break;
+        case Kind.MEMBERS:
+          await this.handleMembers(W.decodeMembers(body));
+          break;
+        case Kind.KEYS:
+          await this.handleKeys(W.decodeKeys(body));
           break;
         case Kind.PULL_REQUEST:
           await this.handlePull(W.decodePullRequest(body));
@@ -1364,33 +1741,16 @@ class NodeEngine extends EventEmitter {
     return { differences: diffs, moreDifferences: 0 };
   }
 
-  /**
-   * One framed round trip that hands the answer back, rather than dispatching it
-   * like exchangeStream does. A consistency check needs the reply, not a side
-   * effect.
-   */
+  /** Asks a peer for its summary. A consistency check needs the reply itself, not a side effect. */
   async requestFingerprint(peer, buckets = []) {
-    let conn;
     try {
-      conn = await this.transport.dial(peer);
-      const pkt = this.codec.encode(Kind.FINGERPRINT, W.encodeFingerprint({ from: this.addr, buckets, digestVersion: 2 }));
-      writeFrame(conn, pkt);
-      this.metrics.sent(Kind.FINGERPRINT, pkt.length);
-
-      const raw = await readFrame(conn);
-      const frame = this.codec.decode(raw);
-      this.metrics.received(frame.kind, raw.length);
-      if (frame.kind !== Kind.FINGERPRINT_REPLY) return null;
-      return W.decodeFingerprintReply(JSON.parse(frame.body.toString('utf8')));
+      const frame = await this.roundTrip(peer, Kind.FINGERPRINT,
+        W.encodeFingerprint({ from: this.addr, buckets, digestVersion: 2 }));
+      if (!frame || frame.kind !== Kind.FINGERPRINT_REPLY) return null;
+      return W.decodeFingerprintReply(frame.body);
     } catch (e) {
       this.metrics.streamErrors++;
       return null;
-    } finally {
-      if (conn) {
-        try {
-          conn.end();
-        } catch (e) { /* already gone */ }
-      }
     }
   }
 
@@ -1418,6 +1778,12 @@ class NodeEngine extends EventEmitter {
     await this.send(req.from, Kind.FINGERPRINT_REPLY, W.encodeFingerprintReply(this.fingerprintReply()));
   }
 
+  /** Reports a change somebody else made, for notices.js. */
+  noticeKey(u) {
+    if (u.version.node === this.nodeId) return; // from before a restart
+    this.emit('notice', { kind: 'key', key: u.key, deleted: u.action === KVAction.DELETE, by: this.writerName(u.version.node) });
+  }
+
   /**
    * Merges one remote update, counting and narrating the outcome.
    *
@@ -1426,12 +1792,13 @@ class NodeEngine extends EventEmitter {
    * when replication bugs hide.
    */
   applyRemote(u) {
-    const { applied, refusal } = this.store.applyWithReason(u);
+    const { applied, refusal } = this.merge(u);
     if (applied) {
+      this.noticeKey(u);
       this.metrics.kvApplied++;
       const who = this.writerName(u.version.node);
       if (u.action === KVAction.DELETE) this.logActivity(`${who} deleted ${preview(u.key)} (v${u.version.counter})`);
-      else this.logActivity(`${who} set ${preview(u.key)} = ${preview(renderTyped(u.type, u.value))} (v${u.version.counter})`);
+      else this.logActivity(`${who} set ${preview(u.key)} = ${preview(describeValue(renderTyped(u.type, u.value)))} (v${u.version.counter})`);
       return true;
     }
     // "Stale" and "refused" are not the same event and must not share a
@@ -1440,7 +1807,7 @@ class NodeEngine extends EventEmitter {
     // diagnostics reported it healthy — the one node in the cluster that could
     // not converge was the one claiming nothing was wrong.
     if (refusal !== null) {
-      this.metrics.kvRefused++;
+      if (refusal !== REFUSAL.UNPROVEN && refusal !== REFUSAL.BARRED) this.metrics.kvRefused++;
       this.logActivity(
         `refused ${u.action} for ${u.key} (v${u.version.counter} from ` +
           `${this.writerName(u.version.node)}): ${StoreRefusal.explain(refusal)}`,
@@ -1455,6 +1822,7 @@ class NodeEngine extends EventEmitter {
   }
 
   async handleChat(m) {
+    if (!this.authentic(m)) return;
     this.touchPeer(m.sender);
     if (m.nick) this.setPeerNick(m.sender, m.nick);
     if (!this.acceptChat(m)) return;
@@ -1472,46 +1840,70 @@ class NodeEngine extends EventEmitter {
     this.appendChat({
       ts: m.ts, sender: m.sender, nick: m.nick, text: m.text, kind: ChatKind.DIRECT, to: this.addr,
     });
+    this.emit('notice', { kind: 'message', sender: m.sender, nick: m.nick || this.nickOf(m.sender), text: m.text });
   }
 
   async handleStateRequest(req) {
     this.touchPeer(req.from);
+    if (!this.maySend(req.from, Kind.STATE_RESPONSE)) return;
     this.metrics.stateSyncOut++;
+    if (req.session) this.codec.learnSession(normalizeAddr(req.from), req.session);
     // The datagram path has to stay inside one packet, so it ships a bounded
     // slice of the store. A peer that used the stream path gets everything.
-    await this.send(req.from, Kind.STATE_RESPONSE, W.encodeStateResponse(this.stateResponse(DATAGRAM_SYNC_LIMIT)));
+    await this.send(req.from, Kind.STATE_RESPONSE, W.encodeStateResponse(this.stateResponse(req.have, DATAGRAM_SYNC_LIMIT)));
   }
 
   /**
    * Merges a peer snapshot under last-write-wins rather than overwriting, so a
    * local edit made before the sync arrived is not clobbered by a stale value.
    */
-  mergeState(resp) {
-    this.metrics.stateSyncIn++;
+  async mergeState(resp) {
+    const got = newTally();
+    await this.takeState(resp, got);
+    this.finishState(got);
+  }
+
+  /** Merges one part of an answer, adding to the tally of the whole. */
+  async takeState(resp, got) {
     let changed = false;
-    const typed = resp.typed || [];
-    for (const u of [...resp.kv, ...typed]) {
-      const { applied, refusal } = this.store.applyWithReason(u);
+    let checked = 0;
+    got.parts++;
+    got.entries += resp.kv.length + resp.typed.length;
+    for (const u of [...resp.kv, ...resp.typed]) {
+      // Checking signatures takes a while, and the window has to stay alive.
+      if (this.members.managed && ++checked % 500 === 0) await new Promise(setImmediate);
+      const { applied, refusal } = this.merge(u);
       if (applied) {
+        if (!this.newcomer) this.noticeKey(u); // it happened while this node was away
         this.metrics.kvApplied++;
         changed = true;
+      } else if (refusal === REFUSAL.UNPROVEN || refusal === REFUSAL.BARRED) {
+        got.unproven++;
       } else if (refusal !== null) {
         this.metrics.kvRefused++;
       } else {
         this.metrics.kvRejectedStale++;
       }
     }
-    if (resp.chat.length) {
-      this.mergeChat(resp.chat);
+    const chat = this.members.managed ? resp.chat.filter((e) => this.provenLine(e)) : resp.chat;
+    if (chat.length) {
+      this.mergeChat(chat);
       // A snapshot delivers history in bulk rather than line by line, so the
       // tracker has to be told what it holds — otherwise this node keeps
       // asking the author for lines it now has.
-      this.chatGaps.seed(resp.chat);
+      this.chatGaps.seed(chat);
+      this.checkChatSeq(chat);
     }
     if (changed) {
-      this.logActivity(`state sync merged ${resp.kv.length + typed.length} entries`);
+      got.changed = true;
       this.publishEntries();
     }
+  }
+
+  finishState({ parts, entries, unproven, changed }) {
+    if (parts) this.metrics.stateSyncIn++;
+    if (unproven) this.logActivity(`state sync: refused ${unproven} ${plural(unproven)} that no member who may write there signed`);
+    if (changed) this.logActivity(`state sync merged ${entries} entries`);
   }
 
   /**
@@ -1522,33 +1914,7 @@ class NodeEngine extends EventEmitter {
    * on identity and put back in time order rather than appended wholesale.
    */
   mergeChat(history) {
-    const key = (e) => `${e.ts}\u0001${e.sender}\u0001${e.nick}\u0001${e.text}\u0001${e.kind}\u0001${e.to}`;
-    // Counted, not a set. Two identical lines are two things that were said:
-    // nothing in a chat entry distinguishes them, so a set keeps one, and a
-    // snapshot of a conversation where someone said "ok" twice in the same
-    // second arrived here as one "ok".
-    const held = new Map();
-    for (const e of this.chatLog) {
-      const k = key(e);
-      held.set(k, (held.get(k) || 0) + 1);
-    }
-    const offered = new Map();
-    for (const e of history) {
-      const k = key(e);
-      offered.set(k, (offered.get(k) || 0) + 1);
-    }
-    let grew = false;
-    for (const entry of history) {
-      const k = key(entry);
-      const have = held.get(k) || 0;
-      if (offered.get(k) <= have) continue; // we already hold as many as the snapshot has
-      held.set(k, have + 1);
-      this.chatLog.push(entry);
-      grew = true;
-    }
-    if (!grew) return;
-    this.chatLog.sort((a, b) => a.ts - b.ts);
-    while (this.chatLog.length > CHAT_RING) this.chatLog.shift();
+    if (!this.talk.merge(history)) return;
     this.persist();
     this.publishChat();
   }
@@ -1573,10 +1939,15 @@ class NodeEngine extends EventEmitter {
     }
   }
 
-  handleHello(h) {
+  async handleHello(h) {
+    this.peerLists.set(h.from, h.members);
+    if (h.caps.includes(W.CAP_SIGNED)) this.codec.understandsSigned(normalizeAddr(h.from));
  if(h.limits)this.peerLimits.set(h.from,h.limits);else this.peerLimits.delete(h.from);
+    this.peerCaps.set(h.from, new Set(h.caps));
     if (h.caps.includes(W.CAP_TREE)) this.peerTrees.add(h.from);
     else this.peerTrees.delete(h.from);
+    if (h.caps.includes(W.CAP_SEALED)) this.codec.understands(normalizeAddr(h.from));
+    if (this.members.managed) await this.greetedWithKey(h);
     this.touchPeer(h.from);
     if (h.nick) this.setPeerNick(h.from, h.nick);
     if (h.id) this.setNodeId(h.id, h.from);
@@ -1590,6 +1961,9 @@ class NodeEngine extends EventEmitter {
       this.setPeerNick(h.from, h.nick);
       this.announceJoin(h.from, h.nick);
     }
+    await this.offerMembers(h);
+    // Until it has this node's, what it sends is only as safe as the shared key.
+    if (this.codec.learnSession(normalizeAddr(h.from), h.session)) await this.send(h.from, Kind.HELLO, this.helloMessage());
   }
 
   /** Keeps the sender's advertised peer list, which is what makes a cluster-wide graph possible. */
@@ -1609,10 +1983,726 @@ class NodeEngine extends EventEmitter {
    * removal (which forgets it) so the "left" line reads the same as an eviction.
    */
   handleGoodbye(g) {
+    this.codec.learnSession(normalizeAddr(g.from), ''); // its key is gone with it
     if (!this.peers.has(g.from)) return;
     const nick = g.nick || this.nickOf(g.from);
     this.removePeer(g.from);
     this.announceLeave(g.from, nick);
+  }
+
+  // ---- members ---------------------------------------------------------
+
+  /**
+   * Decides whether an opened frame is acted on. What a member passes on for
+   * others (repairs, state, chat history) is taken on that member's word; what
+   * they send as their own has to be their own.
+   */
+  admit(frame, body, claimed = senderOf(body)) {
+    const { kind, member } = frame;
+    const { members, metrics } = this;
+    members.learn(member, frame.public);
+    if (kind === Kind.MEMBERS || (kind >= Kind.BOOTSTRAP_REGISTER && kind <= Kind.BOOTSTRAP_ROSTER)) return true; // proves itself, or is from a rendezvous
+    if (!members.managed) {
+      if (member && kind !== Kind.CHAT && claimed) members.at(claimed, member); // only to show who is where
+      return true;
+    }
+    const impostor = (why) => {
+      metrics.memberDrops++;
+      metrics.memberImpostors++;
+      this.logActivity(`refused a ${W.kindName(kind)} from ${preview(claimed)}: member ${member} ${why}`);
+      return false;
+    };
+    if (!member || !members.belongs(member)) {
+      if (kind === Kind.HELLO && body) this.meet(frame, W.decodeHello(body)).catch(() => {});
+      metrics.memberDrops++;
+      return false;
+    }
+    // Who sent it is known. What it says about that has to agree.
+    if (kind !== Kind.CHAT && claimed && !members.at(claimed, member)) return impostor('claims the address of another');
+    const claims = (id) => typeof id !== 'string' || members.claim(id, member);
+    if ((kind === Kind.HELLO || kind === Kind.PEER_GOSSIP) && !claims(body && body.id)) {
+      return impostor('claims the node id of another');
+    }
+    if (kind === Kind.KV && !claims(body && body.version && body.version.node)) return impostor('writes as another');
+    if ([Kind.KV, Kind.KV_BATCH, Kind.TYPED, Kind.STATE_RESPONSE].includes(kind) && !members.mayWrite(member)) {
+      metrics.memberDrops++;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether a chat line is by the member whose node id it bears. It may have come
+   * through others.
+   */
+  authentic(m) {
+    if (!this.members.managed) return true;
+    const author = chatAuthor(m);
+    if (author && this.members.belongs(author) && m.node && this.members.claim(m.node, author)) return true;
+    this.metrics.memberDrops++;
+    return false;
+  }
+
+  // ---- signed values ---------------------------------------------------
+  //
+  // With administrators, a value has to prove who it is from, whoever passes it
+  // on. Without them nothing is checked, but values are signed all the same, so
+  // that they can prove themselves once there are. Go's pkg/discovery/node/proof.go.
+
+  /** Applies an update that came from elsewhere, if it proves itself. */
+  merge(u) {
+    if (this.members.managed && this.store.wants(u)) {
+      const signer = this.provenSigner(u);
+      if (!signer) {
+        this.metrics.kvUnproven++;
+        return { applied: false, refusal: REFUSAL.UNPROVEN };
+      }
+      if (!this.members.mayChange(u.key, signer)) {
+        this.metrics.kvBarred++;
+        return { applied: false, refusal: REFUSAL.BARRED };
+      }
+    }
+    return this.store.applyWithReason(u);
+  }
+
+  /** The member an update is shown to be from, if they may write the key, or ''. */
+  proven(u) {
+    const signer = this.provenSigner(u);
+    return this.members.mayChange(u.key, signer) ? signer : '';
+  }
+
+  provenSigner(u) {
+    // It says that it has expired, and has not.
+    if (u.action === KVAction.DELETE && u.expiresAt > this.now() / 1000 + EXPIRY_SLACK_SEC) return '';
+    if (u.type) {
+      try {
+        if (normalizeTyped(u.type, u.value) !== u.value) return ''; // what is stored is the canonical form
+      } catch {
+        return '';
+      }
+    }
+    const member = valueSigner(this.config.cluster, u);
+    if (!this.members.wrote(writtenAs(u), member)) return '';
+    this.members.claim(writtenAs(u), member);
+    return member;
+  }
+
+  /** proven without the arithmetic, for what this node holds: that was checked when it came, or is from before. */
+  likelyProven(u) {
+    const signer = namedSigner(u);
+    return this.members.wrote(writtenAs(u), signer) && this.members.mayChange(u.key, signer);
+  }
+
+  /** Leaves out what every other node would refuse. */
+  provable(updates) {
+    return this.members.managed ? updates.filter((u) => this.likelyProven(u)) : updates;
+  }
+
+  /** The keys that provable leaves out, except because of a write rule. */
+  unproven() {
+    return this.members.managed
+      ? this.store.unlike((u) => this.likelyProven(u) || !this.members.mayChange(u.key, namedSigner(u))) : [];
+  }
+
+  /** Whether a line of somebody's history is by its author. */
+  provenLine(e) {
+    if (!e.node || (e.kind !== ChatKind.MESSAGE && e.kind !== ChatKind.ACTION)) return false;
+    return this.members.wrote(e.node, chatAuthor({ ...e, action: e.kind === ChatKind.ACTION }));
+  }
+
+  /**
+   * Who a stored key is from: { member, nick, proven, barred, writers, readers }, or
+   * null when there is no such key. writers says who may change it, if a write rule
+   * does, and readers who can read its values, if they are private.
+   */
+  signature(key) {
+    const [u] = this.store.updatesFor([key]);
+    if (!u) return null;
+    const member = valueSigner(this.config.cluster, u);
+    return {
+      member, nick: member ? this.members.nickOf(member) : '',
+      proven: !!member && this.members.managed && !!this.proven(u),
+      barred: !!member && this.members.managed && !this.members.mayChange(key, member),
+      readers: this.members.privateFor(key) ? this.members.readersOf(this.members.privateFor(key)) : '',
+      writers: this.members.ruleFor(key) ? this.members.writersOf(this.members.ruleFor(key)) : '',
+    };
+  }
+
+  /**
+   * Signs what this node holds and no member is shown to have written, under new
+   * versions, so that other nodes take it. That says this node's owner believes
+   * the values, and nothing about where they came from.
+   */
+  async vouch(keys = null) {
+    this.requireWriter();
+    const mine = (key) => !this.members.managed || this.members.mayChange(key, this.members.self.member);
+    keys ??= this.store.unlike((u) => !mine(u.key));
+    const good = (u) => (this.members.managed ? this.proven(u) : valueSigner(this.config.cluster, u)) !== '';
+    const signed = [];
+    let refused = 0;
+    let checked = 0;
+    for (const key of new Set(keys)) {
+      if (++checked % 500 === 0) await new Promise(setImmediate);
+      const [u] = this.store.updatesFor([key]);
+      if (!u || good(u)) continue;
+      if (mine(key) && this.store.vouch(key)) signed.push(key);
+      else refused++;
+    }
+    if (signed.length) {
+      this.metrics.kvLocalWrites += signed.length;
+      this.logActivity(vouchText({ signed: signed.length, refused }));
+      for (const peer of this.peerAddrs()) this.repairs.add(peer, signed);
+      this.publishEntries();
+      this.publishMembers();
+    }
+    return { signed: signed.length, refused };
+  }
+
+  membersOverview() {
+    return { ...this.members.overview(), unproven: this.unproven().length, key: this.keyStatus() };
+  }
+
+  /** Answers a greeting from somebody who does not belong, or not yet. */
+  async meet({ member, key }, h) {
+    if (!h.from) return;
+    if (!member) {
+      // It does not sign because it does not know that this node reads that.
+      if (h.caps.includes(W.CAP_SIGNED)) await this.send(h.from, Kind.HELLO, this.helloMessage());
+      return;
+    }
+    if (!this.members.role(member) && this.codec.replaced(key)) return; // that key was changed to keep somebody out: it is no introduction
+    if (!this.members.role(member) && this.members.wait({ member, nick: h.nick, node: h.id, addr: h.from })) {
+      this.logActivity(`${preview(h.nick)} (${h.from}) asks to join: member ${member}`);
+      this.publishMembers();
+      if (this.members.isAdmin) this.emit('notice', { kind: 'join', nick: h.nick, member });
+    }
+    await this.offerMembers(h);
+  }
+
+  /** Sends the list to a peer that has another. */
+  async offerMembers(h) {
+    const list = this.members.offer(normalizeAddr(h.from), h);
+    if (list) await this.send(h.from, Kind.MEMBERS, W.encodeMembers({ from: this.addr, ...list }));
+  }
+
+  async handleMembers(m) {
+    const { selfRole, hash } = this.members;
+    try {
+      this.members.merge(m.records);
+    } catch (e) {
+      this.logActivity(`the member list could not be saved: ${e.message}`);
+    }
+    let ruled = false;
+    try {
+      ruled = this.members.mergeRules(m.rules);
+    } catch (e) {
+      ruled = true;
+      this.logActivity(`the write rules could not be saved: ${e.message}`);
+    }
+    if (ruled) {
+      this.rulesChanged();
+      this.logActivity('the write rules changed');
+    }
+    let secret = false;
+    try {
+      secret = this.members.mergePrivate(m.private);
+    } catch (e) {
+      secret = true;
+      this.logActivity(`who can read private values could not be saved: ${e.message}`);
+    }
+    if (secret) {
+      this.logActivity('who can read private values changed');
+      this.publishEntries(); // some can be read now, or no longer
+    }
+    if (this.members.hash === hash) {
+      if (ruled || secret) await this.shareRules();
+      return;
+    }
+    await this.membersChanged(selfRole);
+    if (m.from) await this.send(m.from, Kind.HELLO, this.helloMessage()); // it may be nobody's peer yet
+  }
+
+  /** The member list and the rules as they are passed on. */
+  memberList() {
+    return W.encodeMembers({ from: this.addr, records: this.members.sorted(), rules: this.members.sortedRules(), private: this.members.sortedPrivate() });
+  }
+
+  /** Has the store go by the write rules as they are now. */
+  rulesChanged() {
+    this.store.setBar(this.members.inForce.size ? (u) => !this.members.mayChange(u.key, namedSigner(u)) : null);
+  }
+
+  async shareRules() {
+    await this.broadcast(Kind.MEMBERS, this.memberList());
+    await this.helloAllPeers();
+    this.publishMembers();
+  }
+
+  /**
+   * Decides who may change the keys under a prefix; see MemberList.setRule. Values
+   * that others wrote there before would stop counting, so this node signs those it
+   * holds as its own. Returns the rule and how many those were.
+   */
+  async setRule(prefix, writers, off = false) {
+    const rule = this.members.setRule(prefix, writers, off);
+    this.logActivity(off ? `no write rule for ${preview(prefix)} any more`
+      : `only ${this.members.writersOf(rule)} may change keys that start with ${preview(prefix)}`);
+    this.rulesChanged();
+    await this.shareRules();
+    const keys = [...this.store.barred].filter((k) => k.startsWith(prefix));
+    const adopted = keys.length ? (await this.vouch(keys)).signed : 0;
+    return { rule, adopted };
+  }
+
+  /** Peers whose version does not know write rules, while there are any. They take and pass on what others refuse. */
+  unruled() {
+    if (!this.members.inForce.size) return [];
+    return this.peerAddrs().filter((a) => this.peerCaps.has(a) && !this.peerCaps.get(a).has(W.CAP_RULES)).sort();
+  }
+
+  describeRules() {
+    const { rules } = this.members.overview();
+    if (!rules.length) this.system('no write rules: every writer may change every key');
+    for (const r of rules) this.system(`keys that start with ${preview(r.prefix)}: ${r.who}`);
+  }
+
+  async ruleFromChat([prefix, ...who]) {
+    const to = parseWriters(who);
+    if (!to) {
+      this.system('usage: /rule <prefix> <member…|anyone|admins|off>; the prefix * is every key');
+      return;
+    }
+    try {
+      const { adopted } = await this.setRule(prefix === '*' ? '' : prefix, to.writers, to.off);
+      if (adopted) this.system(`${adopted} value(s) that others wrote there were signed as this node's, so that they still count`);
+    } catch (e) {
+      this.system(`nothing was changed: ${e.message}`);
+      return;
+    }
+    this.describeRules();
+  }
+
+  // ---- private values --------------------------------------------------
+  //
+  // Go's pkg/discovery/node/private.go.
+
+  /**
+   * Decides who can read the values under a prefix (MemberList.setReaders) and
+   * rewrites those that are there, so that the decision holds for them too. What
+   * somebody read or kept before, nobody can take back. Returns { rule, rewritten,
+   * typed, failed, failure }.
+   */
+  async setReaders(prefix, readers, off = false) {
+    const rule = this.members.setReaders(prefix, readers, off);
+    this.logActivity(off ? `values under ${preview(prefix)} are not private any more`
+      : `only ${this.members.readersOf(rule)} can read values under ${preview(prefix)}`);
+    return { rule, ...(await this.privateChanged(prefix)) };
+  }
+
+  /** Tells the others of a rule made here and rewrites the values. */
+  async privateChanged(prefix) {
+    await this.shareRules(); // first: a reader could not read the values without it
+    const out = { rewritten: 0, typed: 0, failed: 0, failure: '' };
+    const done = [];
+    let checked = 0;
+    for (const key of this.store.keys().filter((k) => k.startsWith(prefix))) {
+      if (++checked % 500 === 0) await new Promise(setImmediate);
+      const e = this.store.store.get(key);
+      if (!e || e.deleted) continue;
+      if (e.type) {
+        if (this.members.privateFor(key)) out.typed++;
+        continue;
+      }
+      if (this.members.sealedRight(key, e.value)) continue;
+      const { update, refusal } = this.store.reseal(key);
+      if (update) done.push(key);
+      else if (!out.failed++) out.failure = `${preview(key)}: ${StoreRefusal.explain(refusal)}`;
+    }
+    out.rewritten = done.length;
+    if (done.length) {
+      this.metrics.kvLocalWrites += done.length;
+      for (const peer of this.peerAddrs()) this.repairs.add(peer, done);
+    }
+    this.publishEntries();
+    this.publishMembers();
+    return out;
+  }
+
+  /** Takes a removed member out of the readers. */
+  async dropReader(member) {
+    const { prefixes, error } = this.members.readersWithout(member);
+    if (error) this.logActivity(`${member} can still read some private values: ${error}`);
+    for (const p of prefixes) {
+      const { failed, failure } = await this.privateChanged(p);
+      if (failed) this.logActivity(`${failed} value(s) under ${preview(p)} could not be encrypted anew, first ${failure}`);
+    }
+  }
+
+  /** Peers whose version encrypts nothing, while something is private. */
+  unprivate() {
+    if (!this.members.privateInForce.size) return [];
+    return this.peerAddrs().filter((a) => this.peerCaps.has(a) && !this.peerCaps.get(a).has(W.CAP_PRIVATE)).sort();
+  }
+
+  async privateFromChat([prefix, ...who]) {
+    if (prefix !== undefined) {
+      const to = parseReaders(who);
+      if (!to) {
+        this.system('usage: /private <prefix> <member…|admins|off>');
+        return;
+      }
+      try {
+        this.system(readersText(prefix, to.off, await this.setReaders(prefix, to.readers, to.off)));
+      } catch (e) {
+        this.system(`nothing was changed: ${e.message}`);
+      }
+      return;
+    }
+    const rules = this.members.listPrivate();
+    if (!rules.length) this.system('nothing is private: every member can read every value');
+    for (const r of rules) this.system(`values under ${preview(r.prefix)}: only ${r.who} can read them`);
+  }
+
+  /** Acts on a new list and passes it on. */
+  async membersChanged(before) {
+    const list = this.memberList();
+    for (const addr of this.peerAddrs()) {
+      const member = this.members.memberAt(normalizeAddr(addr));
+      if (!member || this.members.role(member) !== Role.REMOVED) continue;
+      const nick = this.nickOf(addr);
+      await this.send(addr, Kind.MEMBERS, W.encodeMembers({ from: this.addr, records: this.members.only(member) }));
+      this.removePeer(addr);
+      this.announceLeave(addr, nick);
+    }
+    await this.broadcast(Kind.MEMBERS, list);
+    const role = this.members.selfRole;
+    if (role !== before) {
+      const now = {
+        [Role.REMOVED]: 'an administrator removed this node from the cluster',
+        [Role.READER]: 'this node is a read-only member of the cluster',
+        [Role.WRITER]: 'this node is a member of the cluster',
+      }[role];
+      if (now) this.system(now);
+    }
+    this.publishMembers();
+    await this.helloAllPeers();
+    if (!before || before === Role.REMOVED) this.requestStateFromPeers().catch((e) => this.logActivity(`state sync: ${e.message}`));
+  }
+
+  // ---- invitations and the pre-shared key ------------------------------
+  //
+  // Go's pkg/discovery/node/joining.go.
+
+  /** Lets this node into the cluster of an invitation, before it is started. */
+  async useInvitation(v) {
+    if (this.locked) throw new LockedError(this.locked);
+    if (this.membersError) throw new Error(this.membersError);
+    if (this.transport) throw new Error('stop the node first');
+    const transport = await this.listen(this.config.port, { onError: () => {} });
+    try {
+      await this.members.useInvitation(v, { nick: this.nick, node: this.nodeId }, (addr) => transport.dial(addr));
+    } finally {
+      await transport.close();
+    }
+    this.useKeys();
+    this.codec.alwaysSign = this.members.managed;
+    if (!this.config.seeds.length) this.config = { ...this.config, seeds: this.members.joined.seeds };
+    // It is in the member list as what it is now, so that has to stay.
+    this.persist();
+    if (this.persister) await this.persister.flush();
+  }
+
+  /** Finds the cluster again without a rendezvous. */
+  lookUpContacts() {
+    if (this.peerAddrs().length) return;
+    for (const c of this.members.contacts) this.addPeer(c);
+  }
+
+  /** Makes an invitation for one device. addrs are where it can reach this node, if not at the address it advertises. */
+  invite({ role, seconds, addrs } = {}) {
+    const at = addrs && addrs.length ? addrs : [this.addr];
+    for (const a of at) {
+      const { host, port } = splitHostPort(a) || {};
+      if (!host || !port || ['0.0.0.0', '::'].includes(host)) throw new Error(`"${a}" is not an address like 192.168.1.5:3137`);
+    }
+    if (this.transport && !this.transport.streamsAvailable) throw new Error('this node cannot be asked, as it has no TCP port');
+    const v = { cluster: this.config.cluster, admin: this.members.self.member, addrs: at };
+    invitationCode({ ...v, secret: Buffer.alloc(16), expires: 0 }); // before anything is kept
+    const { secret, ...i } = this.members.invite(role || undefined, seconds || undefined);
+    const code = invitationCode({ ...v, secret, expires: i.expires });
+    this.logActivity(`made invitation ${i.id} for a ${i.role}, good until ${new Date(i.expires * 1000).toLocaleString()}`);
+    this.publishMembers();
+    return { ...i, code, qr: qrRows(code), addrs: at };
+  }
+
+  cancelInvite(id) {
+    this.members.cancelInvite(id);
+    this.logActivity(`cancelled invitation ${id}`);
+    this.publishMembers();
+  }
+
+  /** Answers a frame that is sealed for an invitation; false when it is none. */
+  async serveInvitation(conn, raw) {
+    const before = this.members.selfRole;
+    let done;
+    try {
+      done = this.members.answerInvitation(raw, { seeds: this.sharedSeeds(), peers: [...this.gossipPeers(), this.addr] });
+    } catch (e) {
+      this.reject(e instanceof DecodeException ? e : new DecodeException(DecodeError.MALFORMED));
+      return true;
+    }
+    if (!done) return false;
+    await writeFrameWait(conn, done.answer);
+    if (done.joined) {
+      const { nick, member, role } = done.joined;
+      this.logActivity(`${preview(nick || 'a device')} joined with an invitation: member ${member}, ${role}`);
+      await this.membersChanged(before);
+    }
+    return true;
+  }
+
+  /** This node's seeds as another device can use them. */
+  sharedSeeds() {
+    const own = (splitHostPort(this.addr) || {}).host;
+    return this.config.seeds.map(splitHostPort).filter((s) => s && s.port)
+      .map(({ host, port }) => joinHostPort(!host || host === 'localhost' || host === '0.0.0.0' || host.startsWith('127.') ? own : host, port));
+  }
+
+  /** Has the codec go by the keys as they stand. */
+  useKeys() {
+    const { current, older, seq } = this.members.keys;
+    // Without proof of who sent it, a replaced key says nothing.
+    const before = this.members.managed ? older : [];
+    if (seq || before.length || current !== this.config.psk) this.codec.setKeys(current, before, this.config.acceptPsks);
+    this.keySeq = seq;
+  }
+
+  /** Names this node's key for the others, once it was changed. */
+  keyState() {
+    return this.keySeq ? { seq: this.keySeq, id: this.codec.fingerprint } : null;
+  }
+
+  /** Makes a new pre-shared key, which the members get by themselves. Only an administrator's node can. */
+  async changeKey() {
+    this.members.changeKey();
+    this.logActivity('changed the pre-shared key; members get the new one by themselves');
+    await this.keyChanged();
+    return this.keyStatus();
+  }
+
+  /** Goes by a key that was changed. Until it is worked out the old one goes on. */
+  keyChanged() {
+    this.keyWork = (this.keyWork || Promise.resolve()).catch(() => {}).then(async () => {
+      await prepareKey(this.members.keys.current, this.config.cluster);
+      this.useKeys();
+      this.emit('keys', this.members.keys);
+      await this.helloAllPeers();
+      await this.registerWithBootstrap();
+      this.publishMembers();
+    });
+    return this.keyWork;
+  }
+
+  /** Compares keys with a member that greeted, and asks for a newer one. */
+  async greetedWithKey(h) {
+    const at = normalizeAddr(h.from);
+    // One that does not know them would not know what to do with a key.
+    await this.compareKeys(h.from, this.members.memberAt(at), h.key, h.caps.includes(W.CAP_KEYS) ? h.session : '');
+    if (h.key && h.key.seq > (this.keySeq || 0)) await this.send(h.from, Kind.HELLO, this.helloMessage());
+  }
+
+  /**
+   * Looks at which key a peer says it has, and gives it the newer ones. session is the
+   * temporary key from the same greeting: a member that was only just heard at an
+   * address must not be answered with one from before.
+   */
+  async compareKeys(addr, member, theirs, session) {
+    const at = normalizeAddr(addr);
+    const t = theirs || { seq: 0, id: '' };
+    const o = this.keyState() || { seq: 0, id: '' };
+    const had = this.codec.keyOf(at);
+    this.codec.saysKey(at, t.id);
+    if (this.keySeq && this.codec.keyOf(at) !== had) this.publishMembers();
+    const role = this.members.role(member);
+    if ((t.seq === o.seq && t.id === o.id) || t.seq > o.seq || !role || role === Role.REMOVED) return;
+    const pkt = this.codec.message(Kind.KEYS, W.encodeKeys({ from: this.addr, records: this.members.ring.changes })).toSession(at, session);
+    if (pkt) await this.sendFrame(addr, Kind.KEYS, pkt);
+  }
+
+  async handleKeys(k) {
+    let changed = true;
+    try {
+      changed = this.members.mergeKeys(k.records);
+    } catch (e) {
+      this.logActivity(`the new pre-shared key could not be saved: ${e.message}`);
+    }
+    if (!changed) return;
+    this.logActivity('an administrator changed the pre-shared key; this node has the new one');
+    await this.keyChanged();
+  }
+
+  /** What a rendezvous that checks members says about itself. */
+  async handleRendezvous(src, frame, r) {
+    if (!this.members.managed || !frame.member) return;
+    const addr = this.config.seeds.includes(r.seed) ? r.seed : src;
+    const at = normalizeAddr(addr);
+    this.codec.heard(at, frame);
+    this.members.at(at, frame.member);
+    if (!this.members.role(frame.member) && !this.codec.replaced(frame.key)
+      && this.members.wait({ member: frame.member, nick: 'rendezvous', node: '', addr, rendezvous: true })) {
+      this.logActivity(`the rendezvous ${addr} asks to join: member ${frame.member}`);
+      this.publishMembers();
+      if (this.members.isAdmin) this.emit('notice', { kind: 'join', nick: 'rendezvous', member: frame.member });
+    }
+    const list = this.members.offer(at, { members: r.members, rules: this.members.ruleHash, caps: [] });
+    if (list) await this.send(addr, Kind.MEMBERS, W.encodeMembers({ from: this.addr, records: list.records }));
+    await this.compareKeys(addr, frame.member, r.key, r.session);
+  }
+
+  /** How far a change of the key has come: { id, seq, at, behind: [{ addr, nick, old, rendezvous }], away: [names] }. */
+  keyStatus() {
+    const { seq, at } = this.members.keys;
+    const out = { id: this.codec.fingerprint, seq, at, behind: [], away: [] };
+    if (!seq) return out;
+    const here = new Set([this.members.self.member]);
+    for (const addr of this.peerAddrs()) {
+      const a = normalizeAddr(addr);
+      here.add(this.members.memberAt(a));
+      const has = this.codec.keyOf(a);
+      if (!has || has === out.id) continue;
+      const caps = this.peerCaps.get(addr);
+      out.behind.push({ addr, nick: this.nickOf(addr), old: !!caps && !caps.has(W.CAP_KEYS), rendezvous: false });
+    }
+    let unnamed = false; // a rendezvous that has not said which member it is
+    for (const seed of this.config.seeds) {
+      const a = normalizeAddr(seed);
+      const who = this.members.memberAt(a);
+      here.add(who);
+      unnamed ||= !who;
+      if (this.codec.keyOf(a) !== out.id) out.behind.push({ addr: seed, nick: '', old: false, rendezvous: true });
+    }
+    out.behind.sort((a, b) => (a.addr < b.addr ? -1 : 1));
+    out.away = this.members.overview().members
+      .filter((m) => m.role !== Role.REMOVED && !here.has(m.member) && !(unnamed && m.role === Role.RENDEZVOUS))
+      .map((m) => m.nick || m.member);
+    return out;
+  }
+
+  /** Shuts a member out, and with changeKey changes the key it knows. */
+  async removeMember(member, changeKey = false) {
+    const r = await this.setMember(member, Role.REMOVED);
+    if (changeKey) await this.changeKey();
+    return r;
+  }
+
+  describeInvites() {
+    const { invites } = this.members.overview();
+    if (!invites.length) this.system('no invitations');
+    for (const i of invites) {
+      this.system(`${i.id}  ${i.role}  ${i.used ? `used by ${preview(i.nick || i.member)}`
+        : i.expires * 1000 > this.now() ? `open until ${new Date(i.expires * 1000).toLocaleString()}` : 'expired'}`);
+    }
+  }
+
+  describeKey(k = this.keyStatus()) {
+    this.system(k.seq ? `key ${k.id}: change ${k.seq}, made ${new Date(k.at * 1000).toLocaleString()}` : `key ${k.id}: it was never changed here`);
+    for (const b of k.behind) this.system(`${b.nick || b.addr}: ${keyBehind(b)}`);
+    if (k.away.length) this.system(`not here, and given the key when they return: ${k.away.join(', ')}`);
+    if (k.seq && !k.behind.length && !k.away.length) this.system('every member has it');
+  }
+
+  /** The chat commands about invitations and the key. */
+  async joiningFromChat(cmd, rest) {
+    try {
+      if (cmd === 'invite') {
+        const i = this.invite({ role: rest.toLowerCase() });
+        // Not here: other members are given these lines with the chat history.
+        this.logActivity(`the code of invitation ${i.id}: ${i.code}`);
+        this.system(`invitation ${i.id} lets in one ${i.role}, once, until ${new Date(i.expires * 1000).toLocaleString()}; its code is in the activity feed`);
+      } else if (cmd === 'invites') this.describeInvites();
+      else if (cmd === 'uninvite') {
+        this.cancelInvite(rest);
+        this.system(`invitation ${rest} cannot be used any more`);
+      } else if (cmd === 'changekey') this.describeKey(await this.changeKey());
+      else this.describeKey();
+    } catch (e) {
+      this.system(`nothing was changed: ${e.message}`);
+    }
+  }
+
+  /** Gives a member a role. Only an administrator's node can, and other nodes follow within seconds. */
+  async setMember(member, role) {
+    const { waiting } = this.members.overview();
+    const before = this.members.selfRole;
+    const r = this.members.decide(member, role);
+    this.logActivity(`${preview(r.nick || 'member')} ${r.member} is now: ${r.role}`);
+    await this.membersChanged(before);
+    if (r.role === Role.REMOVED) await this.dropReader(r.member); // now that it is nobody's peer any more
+    const asked = waiting.find((w) => w.member === r.member);
+    if (asked) {
+      // It is nobody's peer yet, and hears of this now instead of at its next hello.
+      await this.send(asked.addr, Kind.MEMBERS, this.memberList());
+      await this.send(asked.addr, Kind.HELLO, this.helloMessage());
+    }
+    return r;
+  }
+
+  /**
+   * Keeps what the cluster holds from addresses no member was heard at. Requests
+   * may go out: the answer says who gave it.
+   */
+  maySend(addr, kind) {
+    if (!this.members.managed) return true;
+    switch (kind) {
+      case Kind.HELLO:
+      case Kind.GOODBYE:
+      case Kind.MEMBERS:
+      case Kind.STATE_REQUEST:
+      case Kind.FINGERPRINT:
+      case Kind.BOOTSTRAP_REGISTER:
+      case Kind.BOOTSTRAP_DISCOVER:
+        return true;
+      case Kind.KV:
+      case Kind.KV_BATCH:
+      case Kind.TYPED:
+      case Kind.STATE_RESPONSE:
+        if (!this.members.writable) return false; // everybody would refuse it
+        break;
+      default:
+    }
+    return this.members.trusted(normalizeAddr(addr));
+  }
+
+  /** Members that have no administrators set. They take part, and let in whoever has the pre-shared key. */
+  unchecking() {
+    if (!this.members.managed) return [];
+    return this.peerAddrs().filter((a) => this.peerLists.get(a) === '').sort();
+  }
+
+  describeMembers() {
+    const o = this.members.overview();
+    this.system(`this node is member ${o.self}`);
+    if (!o.managed) this.system('no administrator is set, so everybody with the pre-shared key belongs');
+    for (const m of o.members) this.system(`${m.member}  ${m.role}  ${preview(m.nick)}`);
+    for (const w of o.waiting) this.system(`${w.member}  waiting  ${preview(w.nick)} (${w.addr})`);
+  }
+
+  async decideFromChat(cmd, member, given) {
+    const role = cmd === 'remove' ? Role.REMOVED : given || Role.WRITER;
+    if (!member || (cmd === 'approve' && role === Role.REMOVED) || (cmd === 'remove' && given && given !== 'key')) {
+      this.system('usage: /approve <member> [reader], or /remove <member> [key] (key also changes the pre-shared key)');
+      return;
+    }
+    try {
+      const r = role === Role.REMOVED ? await this.removeMember(member, given === 'key') : await this.setMember(member, role);
+      this.system(`${preview(r.nick)} ${r.member} is now: ${r.role}`);
+    } catch (e) {
+      this.system(`nothing was changed: ${e.message}`);
+    }
+  }
+
+  publishMembers() {
+    this.emit('members', this.membersOverview());
   }
 
   // ---- anti-entropy ----------------------------------------------------
@@ -1683,10 +2773,11 @@ class NodeEngine extends EventEmitter {
 
   /** Sends a peer what it lacks and asks for what this node does. */
   async exchange(peer, push, pull) {
+    push = this.provable(push);
     if (push.length) {
       this.metrics.aePushed += push.length;
       this.logActivity(`anti-entropy: pushing ${push.length} ${plural(push.length)} to ${this.peerName(peer)}`);
-      await this.sendUpdates(peer, push);
+      this.repairs.add(peer, push.map((u) => u.key));
     }
     if (pull.length) {
       this.metrics.aePulled += pull.length;
@@ -1697,49 +2788,17 @@ class NodeEngine extends EventEmitter {
 
   async handlePull(req) {
     this.touchPeer(req.from);
-    const updates = this.store.updatesFor(req.keys);
-    if (updates.length) await this.sendUpdates(req.from, updates);
-  }
-
-  /** Ships updates as batches, split on a byte budget so a repair of large values still fits a datagram. */
-  async sendUpdates(addr, updates) {
-    if(this.repairsActive>=2){this.logActivity('Repair capacity busy; retry on next anti-entropy round');return;}
-    this.repairsActive++;
-    try { await this.sendRepair(addr,updates); } finally {this.repairsActive--;}
-  }
-  /** Typed values travel under a kind of their own; see Kind.TYPED. */
-  async sendRepair(addr, updates) {
-    await this.sendBatches(addr, Kind.KV_BATCH, updates.filter((u) => !u.type));
-    await this.sendBatches(addr, Kind.TYPED, updates.filter((u) => u.type));
-  }
-  async sendBatches(addr, kind, updates) {
-    const limits=this.peerLimits.get(addr);
-    let batch = [];
-    let size = 0;
-    const flush = async () => {
-      if (!batch.length) return;
-      const payload = W.encodeKVBatch({ updates: batch });
-      batch = [];
-      size = 0;
-      await this.send(addr, kind, payload);
-      await new Promise(resolve=>setImmediate(resolve));
-    };
-    for (const u of updates) {
-      // Rough per-entry overhead for the JSON keys and the version object.
-      if(u.action===KVAction.SET && limits?.max_value_bytes>0 && Buffer.byteLength(u.value||'')>limits.max_value_bytes)continue;
-      const entrySize = Buffer.byteLength(JSON.stringify(W.encodeKVUpdate(u)))+1;
-      if (batch.length && (size + entrySize > BATCH_BYTES || batch.length >= BATCH_ENTRIES)) await flush();
-      batch.push(u);
-      size += entrySize;
-    }
-    await flush();
+    this.repairs.add(req.from, req.keys);
   }
 
   // ---- state sync & bootstrap ------------------------------------------
 
-  /** Builds a snapshot for a joining peer. A limit of 0 means the whole store, safe only on a stream. */
-  stateResponse(limit) {
-    const updates = this.store.updates();
+  /**
+   * Builds a snapshot for a joining peer, without what its summary shows it
+   * has. A limit of 0 means all of it, safe only on a stream.
+   */
+  stateResponse(have, limit) {
+    const updates = this.provable(this.store.updates(have));
     // Direct messages are stripped: handing a joining node someone else's private
     // conversation because it asked for history would be a quiet privacy leak.
     const chat = this.chatLog.filter((e) => e.kind !== ChatKind.DIRECT).slice(-STATE_SYNC_CHAT_LINES);
@@ -1748,34 +2807,51 @@ class NodeEngine extends EventEmitter {
   }
 
   /**
-   * Serves one inbound stream. A stream carries exactly one request frame and one
-   * response frame, which is all state sync needs and keeps the connection
-   * short-lived.
+   * Serves one inbound stream. A stream carries exactly one request and its
+   * answer, one frame or, of a store, several.
    */
   async serveStream(conn) {
     try {
       const raw = await readFrame(conn);
-      const frame = this.codec.decode(raw);
+      if (await this.serveInvitation(conn, raw)) return;
+      let frame;
+      try {
+        frame = this.codec.decode(raw);
+      } catch (e) {
+        this.reject(e);
+        return;
+      }
+      const body = parseBody(frame.body);
+      if (frame.kind !== Kind.CHAT) this.codec.heard(senderOf(body), frame);
       this.metrics.received(frame.kind, raw.length);
+      if (!this.admit(frame, body)) return;
       if (frame.kind === Kind.STATE_REQUEST) {
-        const req = W.decodeStateRequest(JSON.parse(frame.body.toString('utf8')));
+        const req = W.decodeStateRequest(body);
         this.touchPeer(req.from);
+        this.codec.answerTo(frame, req.session);
+        if (!this.maySend(req.from, Kind.STATE_RESPONSE)) return; // a read-only node's copy is nobody's source
         this.metrics.stateSyncOut++;
-        // A stream has no datagram ceiling: send the whole store.
-        const pkt = this.codec.encode(Kind.STATE_RESPONSE, W.encodeStateResponse(this.stateResponse(0)));
+        await this.serveState(req, async (resp) => {
+          const pkt = this.codec.message(Kind.STATE_RESPONSE, W.encodeStateResponse(resp)).reply(frame);
+          await writeFrameWait(conn, pkt);
+          this.metrics.sent(Kind.STATE_RESPONSE, pkt.length);
+        });
+      } else if (frame.kind === Kind.CONFIRM) {
+        const answer = await confirmFor(this, W.decodeConfirm(body), frame.member);
+        const pkt = this.codec.message(Kind.CONFIRMED, W.encodeConfirmed(answer)).reply(frame);
         writeFrame(conn, pkt);
-        this.metrics.sent(Kind.STATE_RESPONSE, pkt.length);
+        this.metrics.sent(Kind.CONFIRMED, pkt.length);
       } else if (frame.kind === Kind.FINGERPRINT) {
-        const req = W.decodeFingerprint(JSON.parse(frame.body.toString('utf8')));
+        const req = W.decodeFingerprint(body);
         this.touchPeer(req.from);
         // A stream has no datagram ceiling, so this is where a request that
         // named buckets gets the keys in them answered.
-        const pkt = this.codec.encode(Kind.FINGERPRINT_REPLY,
-          W.encodeFingerprintReply(this.fingerprintReply(req.buckets, req.digestVersion)));
+        const pkt = this.codec.message(Kind.FINGERPRINT_REPLY,
+          W.encodeFingerprintReply(this.fingerprintReply(req.buckets, req.digestVersion))).reply(frame);
         writeFrame(conn, pkt);
         this.metrics.sent(Kind.FINGERPRINT_REPLY, pkt.length);
       } else {
-        await this.dispatch(frame.kind, frame.body);
+        await this.dispatch(frame.kind, body);
       }
     } catch (e) {
       this.metrics.streamErrors++;
@@ -1796,72 +2872,208 @@ class NodeEngine extends EventEmitter {
     }
   }
 
+  /**
+   * Answers a state request on a stream. A joiner that reads parts gets parts; to
+   * any other the whole store has to go in one frame. The app gets a turn between
+   * two parts.
+   */
+  async serveState(req, reply) {
+    if (!req.chunks) {
+      await reply(this.stateResponse(req.have, 0));
+      return;
+    }
+    const keys = this.store.keysBeyond(req.have);
+    const chat = this.talk.shared(req.chatSince, Math.min(req.chatLines, W.MAX_CHAT_HISTORY));
+    let at = 0;
+    let said = 0;
+    for (;;) {
+      const { updates, next } = this.store.updatesFrom(keys, at, W.STATE_CHUNK_ENTRIES, W.STATE_CHUNK_BYTES);
+      at = next;
+      const sent = this.provable(updates);
+      const resp = { kv: sent.filter((u) => !u.type), typed: sent.filter((u) => u.type), chat: [] };
+      if (at === keys.length) {
+        for (let size = 0; said < chat.length && resp.chat.length < W.STATE_CHUNK_ENTRIES && size < W.STATE_CHUNK_BYTES; said++) {
+          size += Buffer.byteLength(chat[said].text) + 300;
+          resp.chat.push(chat[said]);
+        }
+      }
+      resp.more = at < keys.length || said < chat.length;
+      if (!resp.more || sent.length || resp.chat.length) await reply(resp); // else none of these can be passed on
+      if (!resp.more) return;
+      await new Promise(setImmediate);
+    }
+  }
+
   /** One framed request/response round trip. Resolves false when the stream path is unavailable. */
   async exchangeStream(peer, kind, value) {
-    const transport = this.transport;
-    if (!transport) return false;
-    let conn;
-    try {
-      conn = await transport.dial(peer);
-    } catch {
-      return false;
-    }
-    try {
-      const pkt = this.codec.encode(kind, value);
-      writeFrame(conn, pkt);
-      this.metrics.sent(kind, pkt.length);
-      const raw = await readFrame(conn);
-      const frame = this.codec.decode(raw);
-      this.metrics.received(frame.kind, raw.length);
-      await this.dispatch(frame.kind, frame.body);
-      return true;
-    } catch (e) {
+    const frame = await this.roundTrip(peer, kind, value);
+    if (!frame) return false;
+    await this.dispatch(frame.kind, frame.body);
+    return true;
+  }
+
+  /**
+   * Sends a request over a stream and resolves the answer, or null. A peer that
+   * may be from before encryption hangs up on an encrypted request, and is then
+   * asked again in the form it knows.
+   *
+   * An answer in several frames is read with next, which is given each of them
+   * and says whether there is another. failed is told of whatever went wrong.
+   */
+  async roundTrip(peer, kind, value, { timeoutMs, next, failed = () => {} } = {}) {
+    const addr = normalizeAddr(peer);
+    const problem = (e) => {
       this.metrics.streamErrors++;
-      return false;
-    } finally {
+      failed(e);
+    };
+    let last = null;
+    for (const pkt of this.framesFor(addr, this.codec.message(kind, value))) {
+      if (!this.transport) return null;
+      let conn;
       try {
-        conn.end();
-        if (conn.destroy) conn.destroy();
-      } catch {
-        // already gone
+        conn = await this.transport.dial(peer);
+      } catch (e) {
+        failed(e);
+        return null;
+      }
+      const frames = new FrameStream(conn);
+      conn.on('error', () => {}); // one that comes after the last frame was read
+      try {
+        let raw;
+        try {
+          writeFrame(conn, pkt);
+          this.metrics.sent(kind, pkt.length);
+          raw = await frames.next(timeoutMs);
+          last = null;
+        } catch (e) {
+          last = e;
+          continue;
+        }
+        for (;;) {
+          let frame;
+          try {
+            frame = this.codec.decode(raw);
+          } catch (e) {
+            this.reject(e);
+            failed(e);
+            break;
+          }
+          this.codec.heard(addr, frame);
+          this.metrics.received(frame.kind, raw.length);
+          const body = parseBody(frame.body);
+          if (!this.admit(frame, body, '')) {
+            failed(new Error('the answer is not from a member'));
+            return null;
+          }
+          const answer = { ...frame, body };
+          if (!next || !(await next(answer))) return answer;
+          try {
+            raw = await frames.next(timeoutMs);
+          } catch (e) {
+            problem(e);
+            return answer;
+          }
+        }
+      } finally {
+        frames.close();
+        try {
+          conn.end();
+          if (conn.destroy) conn.destroy();
+        } catch {
+          // already gone
+        }
       }
     }
+    if (last) problem(last);
+    return null;
   }
 
   /**
    * Pulls a peer's snapshot, preferring the stream path so the response is not
    * capped by the datagram size. A store or chat history larger than a datagram
-   * used to sync as nothing at all: the send simply failed.
+   * used to sync as nothing at all: the send simply failed. progress is told of
+   * every part that arrives.
    */
-  async requestStateFrom(peer) {
-    const req = W.encodeStateRequest({ from: this.addr });
-    if (await this.exchangeStream(peer, Kind.STATE_REQUEST, req)) return;
-    await this.send(peer, Kind.STATE_REQUEST, req);
+  async requestStateFrom(peer, progress = () => {}) {
+    const request = {
+      from: this.addr, have: this.store.tree().summary(), chunks: true, session: this.codec.sessionKey(), ...this.talk.wanted(),
+    };
+    const got = newTally();
+    let broken = null;
+    let more = false;
+    await this.roundTrip(peer, Kind.STATE_REQUEST, W.encodeStateRequest(request), {
+      failed: (e) => { broken = e; },
+      next: async (frame) => {
+        more = false;
+        broken = null;
+        if (frame.kind !== Kind.STATE_RESPONSE || !frame.body) {
+          await this.dispatch(frame.kind, frame.body);
+          return false;
+        }
+        const resp = W.decodeStateResponse(frame.body);
+        await this.takeState(resp, got);
+        progress();
+        // An empty part that is not the last would let a peer keep this up.
+        more = resp.more && resp.kv.length + resp.typed.length + resp.chat.length > 0;
+        return more;
+      },
+    }).catch((e) => { broken = e; });
+    this.finishState(got);
+    if (got.parts) {
+      // What a broken transfer brought is kept, and the next request, to this
+      // peer or another, says so.
+      if (broken || more) this.logActivity(`state sync from ${this.peerName(peer)} broke off after ${got.entries} entries: ${broken ? broken.message : 'stopped'}`);
+      else this.talk.full = true;
+      return;
+    }
+    // Deeper than two levels would not fit a datagram.
+    if (broken) await this.send(peer, Kind.STATE_REQUEST, W.encodeStateRequest({ from: this.addr, have: this.store.tree().summary(2), session: this.codec.sessionKey() }));
   }
 
   /**
    * Pulls the snapshots of a few random peers and merges them. One peer's
    * snapshot carries that peer's gaps; what several hold between them carries
-   * far fewer, and merging is safe in any order. The pulls run at once, so a
-   * peer that does not answer costs only itself.
+   * far fewer, and merging is safe in any order.
+   *
+   * They are asked in turn, because each request says what the joiner holds by
+   * then: the first peer sends the store and the others only what it lacked. One
+   * from which nothing has come for STATE_SYNC_STAGGER_MS holds up the next no
+   * longer.
    */
   async requestStateFromPeers() {
-    const peers = shuffled(this.peerAddrs()).slice(0, STATE_SYNC_PEERS);
-    await Promise.all(peers.map((p) => this.requestStateFrom(p)));
+    const pulls = [];
+    for (const p of shuffled(this.peerAddrs()).slice(0, STATE_SYNC_PEERS)) {
+      await new Promise((resolve) => {
+        let quiet = setTimeout(resolve, STATE_SYNC_STAGGER_MS);
+        const pull = this.requestStateFrom(p, () => {
+          clearTimeout(quiet);
+          quiet = setTimeout(resolve, STATE_SYNC_STAGGER_MS);
+        }).finally(() => {
+          clearTimeout(quiet);
+          resolve();
+        });
+        pulls.push(pull);
+      });
+    }
+    await Promise.all(pulls);
   }
 
   /** Contacts bootstrap, greets everyone learned, and pulls a few peers' stores. */
   async join() {
     await this.registerWithBootstrap();
     await this.discoverFromBootstrap();
+    this.lookUpContacts();
     await this.helloAllPeers();
     await this.requestStateFromPeers();
   }
 
   async registerWithBootstrap() {
-    const reg = W.encodeBootstrapRegister({ from: this.addr, nick: this.nick });
+    const { managed, hash: members } = this.members;
     for (const seed of this.config.seeds) {
-      if (seed) await this.send(seed, Kind.BOOTSTRAP_REGISTER, reg);
+      if (!seed) continue;
+      await this.send(seed, Kind.BOOTSTRAP_REGISTER, W.encodeBootstrapRegister({
+        from: this.addr, nick: this.nick, ...(managed ? { members, key: this.keyState(), seed } : {}),
+      }));
     }
   }
 
@@ -1892,6 +3104,7 @@ class NodeEngine extends EventEmitter {
    */
   async applyRoster(roster) {
     if (roster.seenAt) this.seenAt = roster.seenAt;
+    this.rosterRefused = roster.refused;
     let learned = false;
     for (const p of roster.peers) {
       const isNew = this.addPeer(p.addr);
@@ -1935,8 +3148,12 @@ class NodeEngine extends EventEmitter {
     await this.registerWithBootstrap();
     // Alone? The initial join may have raced bootstrap's startup or lost its
     // packet — re-ask bootstrap.
-    if (!this.peerAddrs().length) await this.discoverFromBootstrap();
+    if (!this.peerAddrs().length) {
+      await this.discoverFromBootstrap();
+      this.lookUpContacts();
+    }
     await this.helloAllPeers();
+    this.members.flush();
     this.publishStatus();
   }
 
@@ -1993,7 +3210,7 @@ class NodeEngine extends EventEmitter {
         node_id: this.nodeId,
         clock,
         entries,
-        chat: this.chatLog.map(W.encodeChatEntry),
+        chat: this.talk.recent().map(W.encodeChatEntry),
         chat_seq: this.chatSeq,
       };
     });
@@ -2005,13 +3222,14 @@ class NodeEngine extends EventEmitter {
   }
 
   publishPeers() {
+    this.publishMembers();
     this.emit('peers', [...this.peers.values()].sort((a, b) => (a.addr < b.addr ? -1 : 1)));
     this.publishStatus();
     this.publishTopology();
   }
 
   publishChat() {
-    this.emit('chat', this.chatLog.slice());
+    this.emit('chat', this.talk.recent());
   }
 
   publishMetrics() {
@@ -2064,8 +3282,13 @@ class NodeEngine extends EventEmitter {
     this.emit('status', this.status());
   }
 
+  /** The recent conversation, oldest first; chatPage has the rest. */
   chat() {
-    return this.chatLog.slice();
+    return this.talk.recent();
+  }
+
+  chatPage(req) {
+    return this.talk.page(req);
   }
 
   activity() {
@@ -2158,14 +3381,21 @@ class NodeEngine extends EventEmitter {
       nick: this.nick,
       nodeId: this.nodeId,
       cluster: this.config.cluster,
-      keyFingerprint: keyFingerprint(this.config.psk, this.config.cluster),
-      pskSet: this.config.psk.length > 0,
+      keyFingerprint: this.codec.fingerprint,
+      pskSet: this.members.keys.current.length > 0,
+      key: this.keyStatus(),
+      rosterRefused: this.rosterRefused,
+      allowUnencrypted: this.codec.allowUnencrypted,
+      acceptedKeys: this.codec.acceptedKeys(),
+      links: this.codec.linkStates(),
       configuredPort: this.config.port,
       boundPort: this.transport ? this.transport.port : 0,
       streamListener: this.transport ? this.transport.streamsAvailable : false,
       advertiseHost: this.config.advertiseHost,
       localIpv4: localIpv4(),
       advertiseMismatch: this.advertiseMismatch(),
+      repairs: this.repairs.stats(),
+      repairRate: this.config.repairRate,
       running: this.isRunning,
       startedAtMs: this.startedAtMs,
       uptimeSec: this.startedAtMs === 0 ? 0 : Math.floor((this.now() - this.startedAtMs) / 1000),
@@ -2187,12 +3417,52 @@ class NodeEngine extends EventEmitter {
       activityLines: this.activityLog.length,
       dataFile: this.dataFile || '',
       loadError: this.loadError || '',
+      chatError: this.chatError || '',
+      locked: this.locked || '',
+      members: this.membersOverview(),
+      unchecking: this.unchecking(),
+      unproven: this.unproven(),
+      barred: [...this.store.barred].sort(),
+      unruled: this.unruled(),
+      exposed: this.members.privateInForce.size ? this.store.exposed() : [],
+      unprivate: this.unprivate(),
+      plainFiles: this.persister && this.persister.vault.seals ? plainLeftovers(this.dataFile) : [],
       persistence: this.persister ? { ...this.persister.health } : { enabled: false },
     };
   }
 }
 
+/** What choosing readers did, in a sentence or two. */
+function readersText(prefix, off, r) {
+  let s = off ? `"${prefix}" is not private any more: ${r.rewritten} value(s) decrypted` : `"${prefix}" is private: ${r.rewritten} value(s) encrypted`;
+  if (r.typed) s += `; ${r.typed} counter(s), sets or maps there stay readable for everybody`;
+  if (r.failed) s += `; ${r.failed} value(s) stay as they were, first ${r.failure}`;
+  return s;
+}
+
+/** How far another node's clock may be ahead when it says that a value has expired. */
+const EXPIRY_SLACK_SEC = 60;
+
+/**
+ * The node id a value's signer has to own. The version of a counter or a set is
+ * that of its latest operation, which need not be the signer's.
+ */
+const writtenAs = (u) => (u.type ? '' : u.version.node);
+
+/** Why a node that is here does not have the new key. */
+function keyBehind({ old, rendezvous }) {
+  if (rendezvous) return 'it has not said that it has this key. It only gets it if it checks members and was approved';
+  if (old) return 'its version cannot take a new key, so it is talked to with the old one. Upgrade it';
+  return 'it does not have this key yet';
+}
+
+const vouchText = (r) => `signed ${r.signed} key(s) as this node's`
+  + (r.refused ? `; ${r.refused} refused, by a write rule or because the version counter is exhausted` : '');
+
 /** A copy in random order. */
+/** What the parts of one state answer came to. */
+const newTally = () => ({ parts: 0, entries: 0, unproven: 0, changed: false });
+
 function shuffled(items) {
   const out = [...items];
   for (let i = out.length - 1; i > 0; i--) {
@@ -2225,15 +3495,27 @@ function plural(n) {
   return n === 1 ? 'entry' : 'entries';
 }
 
+/** A message body, or undefined when it is not JSON. */
+function parseBody(buf) {
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The address a body says it comes from, which is the one the cluster knows the peer by. */
+function senderOf(body) {
+  const addr = body && (body.from || body.sender);
+  return typeof addr === 'string' && addr ? normalizeAddr(addr) : '';
+}
+
 module.exports = {
   NodeEngine,
   DEFAULTS,
   split2,
   preview,
-  CHAT_RING,
   ACTIVITY_RING,
   DATAGRAM_SYNC_LIMIT,
   STRANGER_QUIET_WINDOW_MS,
-  BATCH_BYTES,
-  BATCH_ENTRIES,
 };

@@ -35,12 +35,20 @@ coverage.html
 # Runtime journals and retained corruption evidence; keep exports/JSON fixtures visible.
 *.wal
 *.corrupt-*
+*.locked-*
 *.profile-owner
 *.migrated
 *.migrated-*
+# The counter writer id a clean shutdown leaves beside the state file
+*.writer
+# Recent changes, for watchers to go on from after a restart
+*.events
+# The node's own key and the member list, kept beside the state file
+*.members
 # Disk-backed storage (-durability disk), and what it is renamed to on the way out
 *.db/
 *.db.retired-*
+*.db.damaged-*
 # what `-snapshot-dir .` rotates in the working directory (rezoagwe-<stamp>.json)
 rezoagwe-[0-9]*-[0-9]*.json
 

@@ -18,10 +18,6 @@ import com.nexusriot.rezoagwe.proto.KVAction
 import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.Kind
 import com.nexusriot.rezoagwe.proto.Version
-import java.io.IOException
-import java.net.DatagramSocket
-import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.SocketException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,8 +46,6 @@ private class NetworkOnMainThreadException : RuntimeException()
 
 class NodeEngineTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    /** Ports already handed out, so one is never issued twice. */
-    private val issuedPorts = mutableSetOf<Int>()
     private val engines = mutableListOf<NodeEngine>()
     private val servers = mutableListOf<BootstrapServer>()
 
@@ -60,37 +54,6 @@ class NodeEngineTest {
         engines.forEach { runCatching { it.stop() } }
         servers.forEach { runCatching { it.stop() } }
         scope.cancel()
-    }
-
-    /**
-     * A port free for both sockets the engine binds, and not one already handed
-     * out.
-     *
-     * Checking only TCP left the suite able to pick a number whose UDP half was
-     * taken, which failed as a BindException in an unrelated test. Handing the
-     * same number out twice does the same thing for the same reason: nothing
-     * holds the port between this call and the `start()` that binds it, so two
-     * engines in one test could be given one port, the second would fail to
-     * bind, and the test that depended on it failed looking like a protocol
-     * bug. Remembering what has been issued is what makes the answer true by
-     * the time it is used.
-     */
-    private fun freePort(): Int {
-        repeat(40) {
-            val candidate = ServerSocket(0).use { it.localPort }
-            if (!issuedPorts.add(candidate)) return@repeat
-            val usable = try {
-                DatagramSocket(null).use { udp ->
-                    udp.reuseAddress = true
-                    udp.bind(InetSocketAddress(candidate))
-                    true
-                }
-            } catch (e: IOException) {
-                false
-            }
-            if (usable) return candidate
-        }
-        throw AssertionError("no free port for both TCP and UDP")
     }
 
     /** Long intervals: the tests drive gossip explicitly, so a round is a step the test took. */
@@ -1149,5 +1112,32 @@ class NodeEngineTest {
             diff!!.sameVersion,
         )
         assertEquals("both sides should report the identical version", diff.local, diff.remote)
+    }
+
+    /** Lists published after their lock was released could end with an older one on screen. */
+    @Test fun `what is shown last is what is there last`() {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        val e = NodeEngine(NodeConfig(port = 0), null, scope)
+        val log = NodeEngine::class.java.getDeclaredField("activityLog").apply { isAccessible = true }.get(e) as List<*>
+        val threads = 8
+        val barrier = java.util.concurrent.CyclicBarrier(threads + 1)
+        val rounds = 4000
+        repeat(threads) { t ->
+            kotlin.concurrent.thread(isDaemon = true) {
+                repeat(rounds) { round ->
+                    barrier.await()
+                    e.import("""{"entries":[{"action":"set","key":"k$t","value":"v","version":{"counter":${round + 1},"node":"x"}}]}""", false)
+                    barrier.await()
+                }
+            }
+        }
+        var stale = 0
+        repeat(rounds) {
+            barrier.await() // go
+            barrier.await() // all done
+            if (log.toList() != e.activity.value) stale++
+            if (e.store.entries() != e.entries.value) stale++
+        }
+        org.junit.Assert.assertEquals("rounds that ended with an old list on screen", 0, stale)
     }
 }

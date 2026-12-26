@@ -278,7 +278,7 @@ func TestSeenAtIsObservedNotClaimed(t *testing.T) {
 	}
 
 	var roster pb.BootstrapRoster
-	s.handle(pb.KindBootstrapDiscover, body, "10.0.0.1:3137", func(reply []byte) {
+	s.handle(pb.Frame{Kind: pb.KindBootstrapDiscover, Body: body, Encrypted: true}, "10.0.0.1:3137", func(reply []byte) {
 		if _, err := pb.NewCodec("", "").DecodeInto(reply, &roster); err != nil {
 			t.Fatalf("decode roster: %v", err)
 		}

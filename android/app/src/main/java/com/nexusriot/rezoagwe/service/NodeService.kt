@@ -15,14 +15,16 @@ import com.nexusriot.rezoagwe.R
 import com.nexusriot.rezoagwe.core.BootstrapStatus
 import com.nexusriot.rezoagwe.core.NodeStatus
 import com.nexusriot.rezoagwe.core.Runtime
-import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
@@ -44,6 +46,7 @@ class NodeService : Service() {
         createChannel()
         startForeground(NOTIFICATION_ID, buildNotification("starting…"))
         watchState()
+        NoticePoster(this, scope).start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -73,38 +76,19 @@ class NodeService : Service() {
         return START_STICKY
     }
 
-    /**
-     * Android 15 caps a dataSync foreground service at six hours per day, then
-     * calls this and expects stopSelf() within seconds — a service that does
-     * not stop is an app crash (RemoteServiceException), the whole process
-     * with it. A node meant to run indefinitely reached that every day.
-     *
-     * So stop cleanly: the roles send their goodbyes (peers drop this node at
-     * once instead of waiting out the eviction window) and the service ends.
-     * The user starts it again from the app. Moving to a service type without
-     * the cap is the lasting fix; this keeps the cap from being a crash.
-     */
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        // Not on this service's scope: stopSelf leads to onDestroy, which
-        // cancels it, and a coroutine not yet started never sends the goodbyes.
-        val context = applicationContext
-        thread(name = "rezoagwe-timeout-stop") {
-            Runtime.stopNode(context)
-            Runtime.stopBootstrap(context)
-        }
-        stopSelf()
-    }
-
     override fun onDestroy() {
         watcher?.cancel()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun watchState() {
-        val engine = Runtime.engine(this)
-        val bootstrap = Runtime.bootstrap(this)
-        watcher = notificationTextFlow(engine.status, bootstrap.status).onEach { text ->
+        Runtime.init(this)
+        // Applying settings can replace either, and the service outlives that.
+        val node = Runtime.engineFlow.filterNotNull().flatMapLatest { it.status }
+        val boot = Runtime.bootstrapFlow.filterNotNull().flatMapLatest { it.status }
+        watcher = notificationTextFlow(node, boot).onEach { text ->
             notificationManager().notify(NOTIFICATION_ID, buildNotification(text))
         }.launchIn(scope)
 
@@ -113,7 +97,7 @@ class NodeService : Service() {
         // a watcher that looked only at that would stop the service before the
         // restore it was restarted for.
         scope.launch {
-            keepAliveFlow(engine.status, bootstrap.status) { Runtime.anyRoleWanted(this@NodeService) }
+            keepAliveFlow(node, boot) { Runtime.anyRoleWanted(this@NodeService) }
                 .collect { alive -> if (!alive) stopSelf() }
         }
     }

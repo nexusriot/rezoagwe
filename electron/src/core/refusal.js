@@ -12,8 +12,9 @@ const { REFUSAL } = require('./kvstore');
  * absent, the UI showing nothing at all.
  */
 class StoreRefusal extends Error {
-  constructor(reason, key) {
-    super(`${key}: ${StoreRefusal.explain(reason)}`);
+  /** detail replaces the usual explanation. */
+  constructor(reason, key, detail = '') {
+    super(`${key ? `${key}: ` : ''}${detail || StoreRefusal.explain(reason)}`);
     this.name = 'StoreRefusal';
     this.reason = reason;
     this.key = key;
@@ -24,7 +25,9 @@ class StoreRefusal extends Error {
     switch (reason) {
       case REFUSAL.NOT_REPRESENTABLE:
         return 'not valid text — it holds an unpaired surrogate, which every peer '
-          + 'would store as something else. Encode binary values (base64) first';
+          + 'would store as something else';
+      case REFUSAL.BINARY_NOT_YET:
+        return 'a binary value cannot be stored while nodes that do not encrypt are allowed: they could not read it';
       case REFUSAL.UNSHIPPABLE:
         return 'too large to replicate to any peer — no setting makes a value this big travel';
       case REFUSAL.TOO_LARGE:
@@ -42,7 +45,25 @@ class StoreRefusal extends Error {
       case REFUSAL.COUNT_OVERFLOW:
         return 'the counter is at the largest value the protocol can carry';
       case REFUSAL.TYPED_TTL:
-        return 'a counter or a set cannot expire';
+        return 'a counter, a set or a map cannot expire';
+      case REFUSAL.NO_MAPS:
+        return "a peer's version has no maps yet, so it would never hold this one; update it first";
+      case REFUSAL.NOT_APPROVED:
+        return 'this node may not write: it is waiting for an administrator to approve it';
+      case REFUSAL.READ_ONLY_MEMBER:
+        return 'this node may not write: it is a read-only member';
+      case REFUSAL.REMOVED_MEMBER:
+        return 'this node may not write: an administrator removed it';
+      case REFUSAL.UNPROVEN:
+        return 'no member signed it';
+      case REFUSAL.BARRED:
+        return 'the member who signed it may not change this key';
+      case REFUSAL.PRIVATE_TYPED:
+        return 'values are private here, and a counter, a set or a map cannot be';
+      case REFUSAL.NO_PRIVATE_KEY:
+        return 'the rule that makes it private has no key to encrypt it with';
+      case REFUSAL.LOCKED:
+        return 'it is encrypted with a key this node does not have';
       case REFUSAL.CLOCK_EXHAUSTED:
         return 'the version counter is exhausted';
       default:

@@ -1,5 +1,6 @@
 // Package server is the rezoagwe rendezvous service: it knows the set of node
-// addresses and nothing else — no KV data, no chat.
+// addresses, with administrators also who belongs, and nothing else — no KV data,
+// no chat.
 package server
 
 import (
@@ -12,8 +13,10 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/nexusriot/rezoagwe/pkg/bootstrap/model"
+	"github.com/nexusriot/rezoagwe/pkg/members"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 	"github.com/nexusriot/rezoagwe/pkg/transport"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // streamTimeout bounds one request/response exchange on a stream.
@@ -24,7 +27,16 @@ type Config struct {
 	NodeTimeout time.Duration
 	DataPath    string
 	PSK         string
-	Cluster     string
+	// AcceptPSKs and AllowUnencrypted are those of node.Config.
+	AcceptPSKs       []string
+	AllowUnencrypted bool
+	Cluster          string
+	// Vault encrypts the roster on disk. Nil stores it as it is.
+	Vault *vault.Vault
+	// Admins are the member ids whose decisions count. With any, only members get
+	// the list of nodes, and the rendezvous has to be approved as one to be given a
+	// pre-shared key that was changed.
+	Admins []string
 
 	// Transport is injectable for tests; nil means UDP + TCP on :Port.
 	Transport transport.Transport
@@ -36,6 +48,10 @@ type Server struct {
 	streams transport.StreamLimiter
 	Model   *model.Model
 
+	// Members is who belongs. It checks nobody without administrators.
+	Members *members.List
+
+	cfg   Config
 	codec *pb.Codec
 	tr    transport.Transport
 
@@ -54,6 +70,14 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Cluster == "" {
 		cfg.Cluster = pb.DefaultCluster
 	}
+	m, err := model.Open(cfg.Port, cfg.NodeTimeout, cfg.DataPath, cfg.Vault)
+	if err != nil {
+		return nil, err
+	}
+	list, err := openMembers(cfg, false)
+	if err != nil {
+		return nil, err
+	}
 	tr := cfg.Transport
 	if tr == nil {
 		udp, err := transport.ListenUDP(fmt.Sprintf(":%d", cfg.Port))
@@ -62,13 +86,21 @@ func New(cfg Config) (*Server, error) {
 		}
 		tr = udp
 	}
-	return &Server{
-		Model:   model.NewModel(cfg.Port, cfg.NodeTimeout, cfg.DataPath),
-		codec:   pb.NewCodec(cfg.PSK, cfg.Cluster),
+	o := pb.CodecOptions{
+		PSK: cfg.PSK, Cluster: cfg.Cluster, Accept: cfg.AcceptPSKs, AllowUnencrypted: cfg.AllowUnencrypted,
+	}
+	if list.Managed() {
+		o.Identity, o.AlwaysSign = list.Identity(), true
+	}
+	s := &Server{
+		Model: m, Members: list, cfg: cfg,
+		codec:   pb.NewCodecWith(o),
 		tr:      tr,
 		stop:    make(chan struct{}),
 		streams: transport.NewStreamLimiter(transport.MaxInboundStreams),
-	}, nil
+	}
+	s.useKeys()
+	return s, nil
 }
 
 // OnChange registers a callback fired whenever the roster changes.
@@ -119,15 +151,15 @@ func (s *Server) packetLoop() {
 			if !ok {
 				return
 			}
-			kind, body, err := s.codec.Decode(pkt.Data)
+			f, err := s.codec.Open(pkt.Data)
 			if err != nil {
 				// An unauthenticated packet is not a protocol event worth
 				// reporting: on an open port it is background noise.
-				log.Debugf("drop %s packet from %s: %s", kind, pkt.From, err)
+				log.Debugf("drop %s packet from %s: %s", f.Kind, pkt.From, err)
 				continue
 			}
-			s.handle(kind, body, pkt.From, func(reply []byte) {
-				s.tr.Send(replyAddr(pkt.From, body, kind), reply)
+			s.handle(f, pkt.From, func(reply []byte) {
+				s.tr.Send(replyAddr(pkt.From, f.Body, f.Kind), reply)
 			})
 		}
 	}
@@ -180,7 +212,7 @@ func (s *Server) serveStream(conn net.Conn) {
 		log.Debugf("read stream frame: %s", err)
 		return
 	}
-	kind, body, err := s.codec.Decode(frame)
+	f, err := s.codec.Open(frame)
 	if err != nil {
 		log.Debugf("drop stream frame: %s", err)
 		return
@@ -191,7 +223,7 @@ func (s *Server) serveStream(conn net.Conn) {
 	if remote := conn.RemoteAddr(); remote != nil {
 		from = remote.String()
 	}
-	s.handle(kind, body, from, func(reply []byte) {
+	s.handle(f, from, func(reply []byte) {
 		if err := transport.WriteFrameTo(conn, streamTimeout, reply); err != nil {
 			log.Debugf("write stream reply: %s", err)
 		}
@@ -203,7 +235,8 @@ func (s *Server) serveStream(conn net.Conn) {
 //
 // from is the source address the transport observed, which is reported back in
 // the roster: it is the one thing about a node that only this service knows.
-func (s *Server) handle(kind pb.MessageKind, body []byte, from string, reply func([]byte)) {
+func (s *Server) handle(f pb.Frame, from string, reply func([]byte)) {
+	kind, body := f.Kind, f.Body
 	switch kind {
 	case pb.KindBootstrapRegister:
 		var reg pb.BootstrapRegister
@@ -211,6 +244,12 @@ func (s *Server) handle(kind pb.MessageKind, body []byte, from string, reply fun
 			return
 		}
 		if reg.From == "" {
+			return
+		}
+		if s.Members.Managed() {
+			s.introduce(f, reg, reply)
+		}
+		if s.refuses(f, reg.From) != "" {
 			return
 		}
 		if s.Model.RegisterNode(reg.From, reg.Nick) {
@@ -224,17 +263,31 @@ func (s *Server) handle(kind pb.MessageKind, body []byte, from string, reply fun
 		}
 		// A node that asks for the roster is alive: record it, so discovery
 		// alone is enough to join even if the REGISTER was lost.
-		if req.From != "" && s.Model.RegisterNode(req.From, "") {
+		refused := s.refuses(f, req.From)
+		if refused == "" && req.From != "" && s.Model.RegisterNode(req.From, "") {
 			s.notify()
 		}
 		roster := s.Model.Roster(req.From)
+		if refused != "" {
+			roster.Peers, roster.Refused = s.administrators(roster.Peers, refused, s.codec.Replaced(f.Key)), refused
+		}
 		roster.SeenAt = from
-		pkt, err := s.codec.Encode(pb.KindBootstrapRoster, roster)
+		pkt, err := s.codec.Message(pb.KindBootstrapRoster, roster).Reply(f)
 		if err != nil {
 			log.Errorf("encode roster: %s", err)
 			return
 		}
 		reply(pkt)
+	case pb.KindMembers:
+		var m pb.Members
+		if err := json.Unmarshal(body, &m); err == nil {
+			s.takeMembers(m)
+		}
+	case pb.KindKeys:
+		var k pb.Keys
+		if err := json.Unmarshal(body, &k); err == nil && s.Members.Belongs(f.Member) {
+			s.takeKeys(k)
+		}
 	default:
 		log.Debugf("unexpected kind on bootstrap: %s", kind)
 	}

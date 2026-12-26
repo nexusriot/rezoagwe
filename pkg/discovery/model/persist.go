@@ -11,6 +11,8 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // Persister writes the KV store to a JSON file. Writes are serialized and
@@ -27,9 +29,16 @@ type Persister struct {
 	lastGen        uint64
 	epoch          uint64
 	durableEpoch   uint64 // the newest epoch known to be synced to disk
+	savedEpoch     uint64 // and the newest known to be written
 	health         PersistenceHealth
 	blocked        bool
 	disk           *diskLog // nil unless mode is a disk one
+	vault          *vault.Vault
+	// chat brings the chat history up to date, if there is one.
+	chat func() error
+	// rewrite says that some of what was read is not stored the way it would be
+	// now, so that the next save has to write everything again.
+	rewrite bool
 }
 
 // syncs reports whether a completed save has been fsynced.
@@ -92,7 +101,14 @@ func (p *Persister) saveWith(gen, epoch uint64, write func() error) {
 	if p.blocked {
 		return
 	}
-	if err := write(); err != nil {
+	err := error(nil)
+	if p.chat != nil {
+		err = p.chat()
+	}
+	if err == nil {
+		err = write()
+	}
+	if err != nil {
 		p.healthMu.Lock()
 		p.health.Pending = true
 		p.health.Durable = false
@@ -105,6 +121,7 @@ func (p *Persister) saveWith(gen, epoch uint64, write func() error) {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
 	p.health.LastSuccess = time.Now().UnixMilli()
+	p.savedEpoch = max(p.savedEpoch, epoch)
 	p.health.Durable = p.syncs() && p.epoch == epoch
 	if p.health.Durable {
 		p.health.LastDurable = p.health.LastSuccess
@@ -135,7 +152,7 @@ func (p *Persister) writeAtomic(state PersistState) error {
 		return err
 	}
 	tmp := p.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, p.vault.Seal(vault.State, data), 0o600); err != nil {
 		return err
 	}
 	// Rename is atomic on the same filesystem: a reader sees either the old
@@ -213,6 +230,17 @@ func (p *Persister) loadFile() (PersistState, bool, error) {
 		p.protect(err)
 		return PersistState{}, false, err
 	}
+	data, current, err := p.vault.Open(vault.State, data)
+	if errors.Is(err, vault.ErrLocked) {
+		err = fmt.Errorf("%s: %w", p.path, err)
+		p.block(err)
+		return PersistState{}, false, err
+	}
+	if err != nil {
+		p.protect(err)
+		return PersistState{}, false, err
+	}
+	p.rewrite = p.rewrite || !current
 	var state PersistState
 	if err := json.Unmarshal(data, &state); err != nil {
 		p.protect(err)
@@ -252,6 +280,8 @@ func sanitizeAddr(addr string) string {
 
 // PersistenceHealth distinguishes in-memory success from a completed disk save.
 type PersistenceHealth struct {
+	// Encrypted says that what is saved is encrypted.
+	Encrypted    bool   `json:"encrypted"`
 	Mode         string `json:"mode"`
 	Durable      bool   `json:"durable"`
 	LastDurable  int64  `json:"last_durable_ms"`
@@ -260,6 +290,9 @@ type PersistenceHealth struct {
 	LastSuccess  int64  `json:"last_success_ms"`
 	Error        string `json:"error,omitempty"`
 	RecoveryFile string `json:"recovery_file,omitempty"`
+	// Damaged is where the disk log was set aside, as it was, when damaged
+	// records had to be left out of it on this start.
+	Damaged string `json:"damaged,omitempty"`
 }
 
 func (p *Persister) Health() PersistenceHealth {
@@ -281,6 +314,18 @@ func (p *Persister) durableSince(epoch uint64) error {
 	}
 	return fmt.Errorf("persistence mode %s does not sync to disk", p.mode)
 }
+
+// saved reports whether the state as of epoch has been written, and synced.
+func (p *Persister) saved(epoch uint64) (written, synced bool, err error) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	written, synced = p.savedEpoch >= epoch, p.syncs() && p.durableEpoch >= epoch
+	if !written && p.health.Error != "" {
+		err = errors.New(p.health.Error)
+	}
+	return written, synced, err
+}
+
 func (p *Persister) MarkDirty() {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()

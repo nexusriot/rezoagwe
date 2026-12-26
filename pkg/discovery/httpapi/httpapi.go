@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,9 @@ import (
 	"github.com/nexusriot/rezoagwe/pkg/discovery/diagnostics"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/node"
+	"github.com/nexusriot/rezoagwe/pkg/members"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // maxBody caps a request body: a PUT value or an import file.
@@ -62,11 +65,19 @@ type Config struct {
 	Token string
 	// TLSCert and TLSKey serve HTTPS. A token over plain HTTP is a token on the
 	// wire, so the two belong together on any network worth authenticating on.
+	//
+	// TLSAuto as TLSCert, without a TLSKey, makes a certificate and keeps it in
+	// TLSFile, encrypted by Vault if there is one. With no TLSFile it lasts as long
+	// as the gateway.
 	TLSCert string
 	TLSKey  string
+	TLSFile string
+	Vault   *vault.Vault
 	// ReadOnly refuses every mutating request, which is what makes a gateway
 	// safe to expose to a dashboard or a scraper.
 	ReadOnly bool
+	// Web serves a page for browsers under /ui/. It needs a Token.
+	Web bool
 }
 
 // Server wraps an http.Server bound to a node.
@@ -78,15 +89,27 @@ type Server struct {
 	// loopback is set when the listener only accepts local connections, which
 	// is what lets refuseBrowsers pin the Host header.
 	loopback bool
+	own      *ownCert // with TLSAuto
 }
 
 // Serve starts the gateway and returns immediately.
 func Serve(cfg Config, n *node.Node) (*Server, error) {
-	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+	auto := cfg.TLSCert == TLSAuto && cfg.TLSKey == ""
+	if !auto && (cfg.TLSCert == "") != (cfg.TLSKey == "") {
 		return nil, fmt.Errorf("TLS needs both a certificate and a key")
 	}
+	if cfg.Web && cfg.Token == "" {
+		return nil, ErrWebNeedsToken
+	}
 	var tlsConfig *tls.Config
-	if cfg.TLSCert != "" {
+	var own *ownCert
+	if auto {
+		var err error
+		if own, err = newOwnCert(cfg.TLSFile, cfg.Vault, certHosts(n.Addr())); err != nil {
+			return nil, fmt.Errorf("make a gateway TLS certificate: %w", err)
+		}
+		tlsConfig = &tls.Config{GetCertificate: own.get}
+	} else if cfg.TLSCert != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
 		if err != nil {
 			return nil, fmt.Errorf("load gateway TLS certificate: %w", err)
@@ -97,7 +120,7 @@ func Serve(cfg Config, n *node.Node) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{node: n, addr: ln.Addr().String(), cfg: cfg}
+	s := &Server{node: n, addr: ln.Addr().String(), cfg: cfg, own: own}
 	s.loopback = isLoopbackListener(ln.Addr())
 	s.http = &http.Server{
 		Handler:           s.mux(),
@@ -114,6 +137,15 @@ func Serve(cfg Config, n *node.Node) (*Server, error) {
 
 // TLS reports whether the gateway is serving HTTPS.
 func (s *Server) TLS() bool { return s.cfg.TLSCert != "" }
+
+// Certificate says how to recognise a certificate this node made: its fingerprint,
+// as browsers show it, and the pin for rezoagwectl. Both are empty without TLSAuto.
+func (s *Server) Certificate() (fingerprint, pin string) {
+	if s.own == nil {
+		return "", ""
+	}
+	return s.own.fingerprints()
+}
 
 // URL is the base address a client should use.
 func (s *Server) URL() string {
@@ -140,7 +172,11 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("DELETE /kv/{key...}", s.handleDelete)
 	mux.HandleFunc("POST /counter/{key...}", s.handleCounter)
 	mux.HandleFunc("POST /set/{key...}", s.handleSet)
+	mux.HandleFunc("POST /map/{key...}", s.handleMap)
+	mux.HandleFunc("POST /confirm/{key...}", s.handleConfirm)
 	mux.HandleFunc("GET /history/{key...}", s.handleHistory)
+	mux.HandleFunc("GET /signature/{key...}", s.handleSignature)
+	mux.HandleFunc("POST /vouch", s.handleVouch)
 	mux.HandleFunc("GET /chat", s.handleChatGet)
 	mux.HandleFunc("POST /chat", s.handleChatPost)
 	mux.HandleFunc("GET /export", s.handleExport)
@@ -150,11 +186,32 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("POST /repair/preview", s.handleRepairPreview)
 	mux.HandleFunc("POST /restore/preview", s.handleRestorePreview)
 	mux.HandleFunc("POST /restore/apply", s.handleRestoreApply)
+	mux.HandleFunc("GET /restore/jobs", s.handleRestoreJobs)
+	mux.HandleFunc("POST /restore/jobs", s.handleRestoreStart)
+	mux.HandleFunc("GET /restore/jobs/{id}", s.handleRestoreJob)
+	mux.HandleFunc("POST /restore/jobs/{id}/cancel", s.handleRestoreCancel)
 	mux.HandleFunc("POST /repair/apply", s.handleRepairApply)
+	mux.HandleFunc("GET /members", s.handleMembers)
+	mux.HandleFunc("POST /members/{member}", s.handleSetMember)
+	mux.HandleFunc("POST /invites", s.handleInvite)
+	mux.HandleFunc("DELETE /invites/{id}", s.handleUninvite)
+	mux.HandleFunc("GET /key", s.handleKey)
+	mux.HandleFunc("POST /key", s.handleChangeKey)
+	mux.HandleFunc("GET /rules", s.handleRules)
+	mux.HandleFunc("POST /rules", s.handleSetRule)
+	mux.HandleFunc("GET /private", s.handlePrivate)
+	mux.HandleFunc("POST /private", s.handleSetReaders)
+	mux.HandleFunc("GET /hooks", s.handleHooks)
 	mux.HandleFunc("GET /topology", s.handleTopology)
 	mux.HandleFunc("GET /diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("GET /consistency", s.handleConsistency)
-	return s.count(s.refuseBrowsers(s.authenticate(s.guardWrites(mux))))
+	mux.HandleFunc("GET /session", s.handleSession)
+	mux.HandleFunc("GET /events", s.handleEvents)
+	api := s.refuseBrowsers(s.authenticate(s.guardWrites(mux)))
+	if s.cfg.Web {
+		api = s.web(api)
+	}
+	return s.count(s.thisHost(api))
 }
 
 // refuseBrowsers keeps web pages off the gateway.
@@ -167,10 +224,11 @@ func (s *Server) mux() http.Handler {
 // further: the page's own hostname is re-pointed at 127.0.0.1, the request is
 // then same-origin, and GET /export can be read back.
 //
-// No legitimate client of this gateway is a browser — rezoagwectl, the Go
-// client, curl and Prometheus send no Origin — so:
+// The only browser with business here is the one showing the gateway's own page
+// (web.go), when that is on. Its requests come from this origin and carry the
+// token. rezoagwectl, the Go client, curl and Prometheus send no Origin. So:
 //   - any request carrying an Origin header, or a Sec-Fetch-Site other than
-//     "none", is refused;
+//     "none", is refused, unless it is from that page;
 //   - on a loopback-only listener the Host header must name a loopback
 //     address or "localhost", which is what defeats rebinding there.
 //
@@ -178,6 +236,10 @@ func (s *Server) mux() http.Handler {
 // so only the first rule applies to it; that is what -http-token is for.
 func (s *Server) refuseBrowsers(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.ownPage(r) {
+			h.ServeHTTP(w, r)
+			return
+		}
 		if r.Header.Get("Origin") != "" {
 			writeErr(w, http.StatusForbidden, "browser requests are refused (Origin %q)", r.Header.Get("Origin"))
 			return
@@ -186,6 +248,14 @@ func (s *Server) refuseBrowsers(h http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, "browser requests are refused (Sec-Fetch-Site %q)", site)
 			return
 		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// thisHost refuses requests for another name on a loopback listener.
+func (s *Server) thisHost(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if s.loopback && !loopbackHost(r.Host) {
 			writeErr(w, http.StatusMisdirectedRequest, "host %q is not this loopback gateway", r.Host)
 			return
@@ -443,6 +513,17 @@ type kvItem struct {
 	Version   string `json:"version"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 	Type      string `json:"type,omitempty"`
+	// Enc is "b64" when Value is base64, because the bytes are not text.
+	Enc string `json:"enc,omitempty"`
+	// Private is "open" for a private value, and "locked" for one this node cannot
+	// read. Value is empty then.
+	Private string `json:"private,omitempty"`
+}
+
+func newItem(e model.Entry) kvItem {
+	it := kvItem{Key: e.Key, Version: formatVersion(e.Version), ExpiresAt: e.ExpiresAt, Type: e.Type, Private: string(e.Private)}
+	it.Value, it.Enc = pb.EncodeValue(e.Value)
+	return it
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -451,21 +532,16 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		s.handleWatch(w, r, prefix)
 		return
 	}
-	entries := s.node.Entries()
-	out := make([]kvItem, 0, len(entries))
-	for _, e := range entries {
-		if prefix != "" && !strings.HasPrefix(e.Key, prefix) {
-			continue
-		}
-		out = append(out, kvItem{
-			Key:       e.Key,
-			Value:     e.Value,
-			Version:   formatVersion(e.Version),
-			ExpiresAt: e.ExpiresAt,
-			Type:      e.Type,
-		})
+	q := r.URL.Query()
+	if q.Has("after") {
+		s.handlePage(w, r, prefix)
+		return
 	}
-	if r.URL.Query().Has("limit") {
+	if q.Has("contains") {
+		writeErr(w, 400, "contains needs a page: give after, empty for the first one")
+		return
+	}
+	if q.Has("limit") {
 		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
 		if err != nil || limit < 1 || limit > 500 {
 			writeErr(w, 400, "limit must be 1–500")
@@ -479,31 +555,60 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		total := len(out)
-		if offset > total {
-			offset = total
-		}
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		out = out[offset:end]
-		if r.URL.Query().Get("preview") == "true" {
-			for i := range out {
-				if len(out[i].Value) > 512 {
-					v := out[i].Value[:512]
-					for !utf8.ValidString(v) {
-						v = v[:len(v)-1]
-					}
-					out[i].Value = v
-					out[i].Truncated = true
-				}
-			}
-		}
-		writeJSON(w, 200, map[string]interface{}{"entries": out, "total": total, "offset": offset, "limit": limit})
+		entries, total := s.node.Model.Store.PageAt(prefix, offset, limit)
+		writeJSON(w, 200, map[string]interface{}{"entries": items(entries, q.Get("preview") == "true"),
+			"total": total, "offset": min(offset, total), "limit": limit})
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	entries := s.node.Entries()
+	if prefix != "" {
+		entries = slices.DeleteFunc(entries, func(e model.Entry) bool { return !strings.HasPrefix(e.Key, prefix) })
+	}
+	writeJSON(w, http.StatusOK, items(entries, false))
+}
+
+// pageLimit reads the size of a page.
+func pageLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	raw := r.URL.Query().Get("limit")
+	if raw == "" {
+		return 100, true
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < 1 || limit > 500 {
+		writeErr(w, 400, "limit must be 1–500")
+		return 0, false
+	}
+	return limit, true
+}
+
+// handlePage lists the keys after one of them, so that writes between two pages
+// neither hide a key nor show one twice.
+func (s *Server) handlePage(w http.ResponseWriter, r *http.Request, prefix string) {
+	limit, ok := pageLimit(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	page := s.node.Model.Store.PageAfter(prefix, q.Get("contains"), q.Get("after"), limit)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"entries": items(page.Entries, q.Get("preview") == "true"), "next": page.Next, "limit": limit})
+}
+
+// items renders entries, with preview only the start of long values.
+func items(entries []model.Entry, preview bool) []kvItem {
+	out := make([]kvItem, 0, len(entries))
+	for _, e := range entries {
+		it := newItem(e)
+		if preview && len(it.Value) > 512 {
+			v := it.Value[:512] // still whole base64: a multiple of four
+			for !utf8.ValidString(v) {
+				v = v[:len(v)-1]
+			}
+			it.Value, it.Truncated = v, true
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 // watchPing is how often an idle stream writes a comment. A watch on a quiet
@@ -548,13 +653,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, prefix stri
 			if prefix != "" && !strings.HasPrefix(e.Key, prefix) {
 				continue
 			}
-			baseline = append(baseline, kvItem{
-				Key:       e.Key,
-				Value:     e.Value,
-				Version:   formatVersion(e.Version),
-				ExpiresAt: e.ExpiresAt,
-				Type:      e.Type,
-			})
+			baseline = append(baseline, newItem(e))
 		}
 		fmt.Fprintf(w, "id: %s\n", watcher.Cursor)
 		if !writeEvent(w, "snapshot", baseline) {
@@ -622,7 +721,7 @@ func writeEvent(w http.ResponseWriter, name string, v interface{}) bool {
 	return err == nil
 }
 
-// etagOf identifies what a read of the entry returned. For a counter or a set
+// etagOf identifies what a read of the entry returned. For a typed value
 // the version is not enough: merging a peer's state can change the value under
 // the same one, and a poller would be told nothing had happened.
 func etagOf(e model.Entry) string {
@@ -643,8 +742,12 @@ func (s *Server) handleCounter(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	key := r.PathValue("key")
+	ask, ok := confirmOf(w, r)
+	if !ok {
+		return
+	}
 	e, err := s.node.Increment(key, by)
-	s.finishTyped(w, key, e, err)
+	s.finishTyped(w, key, e, err, ask)
 }
 
 // handleSet adds the body to a set, or removes it with ?op=remove, and answers
@@ -664,11 +767,110 @@ func (s *Server) handleSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.PathValue("key")
+	ask, ok := confirmOf(w, r)
+	if !ok {
+		return
+	}
 	e, err := op(key, string(body))
-	s.finishTyped(w, key, e, err)
+	s.finishTyped(w, key, e, err, ask)
 }
 
-func (s *Server) finishTyped(w http.ResponseWriter, key string, e model.Entry, err error) {
+// handleMap gives the field named in ?field= the body as its value, or removes it
+// with ?op=remove, and answers with the fields.
+func (s *Server) handleMap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	op := s.node.SetField
+	switch raw := q.Get("op"); raw {
+	case "", "set":
+	case "remove":
+		op = func(key, name, _ string) (model.Entry, error) { return s.node.RemoveField(key, name) }
+	default:
+		writeErr(w, http.StatusBadRequest, "op must be set or remove, got %q", raw)
+		return
+	}
+	if !q.Has("field") {
+		writeErr(w, http.StatusBadRequest, "name the field with ?field=")
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	ask, ok := confirmOf(w, r)
+	if !ok {
+		return
+	}
+	key := r.PathValue("key")
+	e, err := op(key, q.Get("field"), string(body))
+	s.finishTyped(w, key, e, err, ask)
+}
+
+// confirmOf reads how many other nodes have to save a write before it is
+// answered. Nil means none.
+func confirmOf(w http.ResponseWriter, r *http.Request) (*node.ConfirmOptions, bool) {
+	want, timeout := r.Header.Get("X-Rezoagwe-Confirm"), r.Header.Get("X-Rezoagwe-Confirm-Timeout")
+	if want == "" {
+		return nil, true
+	}
+	return parseConfirm(w, want, timeout, r.Header.Get("X-Rezoagwe-Durability") == "durable")
+}
+
+func parseConfirm(w http.ResponseWriter, want, timeout string, synced bool) (*node.ConfirmOptions, bool) {
+	opt := &node.ConfirmOptions{Synced: synced}
+	if want != "all" {
+		n, err := strconv.Atoi(want)
+		if err != nil || n < 1 {
+			writeErr(w, http.StatusBadRequest, "how many nodes have to confirm must be a number from 1, or all; got %q", want)
+			return nil, false
+		}
+		opt.Copies = n
+	}
+	if timeout != "" {
+		d, err := time.ParseDuration(timeout)
+		if err != nil || d <= 0 || d > node.MaxConfirmTimeout {
+			writeErr(w, http.StatusBadRequest, "malformed confirm timeout %q: up to %s", timeout, node.MaxConfirmTimeout)
+			return nil, false
+		}
+		opt.Timeout = d
+	}
+	return opt, true
+}
+
+// answerConfirmation reports a write whose confirmation was asked for. The write
+// itself stands either way.
+func answerConfirmation(w http.ResponseWriter, c node.Confirmation) {
+	w.Header().Set("X-Rezoagwe-Confirmed", strconv.Itoa(c.Confirmed))
+	if !c.OK {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"error":        "written here, but not confirmed: " + c.String(),
+			"confirmation": c,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+// handleConfirm has other nodes save what this one holds for a key.
+func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	copies := q.Get("copies")
+	if copies == "" {
+		copies = "all"
+	}
+	opt, ok := parseConfirm(w, copies, q.Get("timeout"), q.Get("synced") == "true")
+	if !ok {
+		return
+	}
+	key := r.PathValue("key")
+	c, ok := s.node.ConfirmKey(key, *opt)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "no such key: %s", key)
+		return
+	}
+	answerConfirmation(w, c)
+}
+
+func (s *Server) finishTyped(w http.ResponseWriter, key string, e model.Entry, err error, ask *node.ConfirmOptions) {
 	if err != nil {
 		writeRefusal(w, key, err)
 		return
@@ -683,6 +885,14 @@ func (s *Server) finishTyped(w http.ResponseWriter, key string, e model.Entry, e
 		w.Header().Set("ETag", etagOf(e))
 	}
 	w.Header().Set("X-Rezoagwe-Type", e.Type)
+	if ask != nil {
+		c, _ := s.node.ConfirmKey(key, *ask)
+		if !c.OK {
+			answerConfirmation(w, c)
+			return
+		}
+		w.Header().Set("X-Rezoagwe-Confirmed", strconv.Itoa(c.Confirmed))
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	io.WriteString(w, e.Value)
 }
@@ -699,6 +909,14 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	if e.Type != "" {
 		w.Header().Set("X-Rezoagwe-Type", e.Type)
 	}
+	if e.Private != model.NotPrivate {
+		w.Header().Set("X-Rezoagwe-Private", string(e.Private))
+	}
+	if e.Private == model.PrivateLocked {
+		// An empty value would be a wrong one.
+		writeErr(w, http.StatusForbidden, "%s is private, and this node is not one of its readers", key)
+		return
+	}
 	if e.ExpiresAt > 0 {
 		w.Header().Set("X-Rezoagwe-Expires", strconv.FormatInt(e.ExpiresAt, 10))
 	}
@@ -708,7 +926,11 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if pb.IsBinary(e.Value) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	} else {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	io.WriteString(w, e.Value)
 }
 
@@ -724,6 +946,10 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.PathValue("key")
 	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	ask, ok := confirmOf(w, r)
 	if !ok {
 		return
 	}
@@ -751,7 +977,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", `"`+formatVersion(u.Version)+`"`)
-		s.finishPut(w, r)
+		s.finishPut(w, r, u, ask)
 		return
 	}
 	u, err := s.node.Set(key, string(body), ttl)
@@ -760,7 +986,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", `"`+formatVersion(u.Version)+`"`)
-	s.finishPut(w, r)
+	s.finishPut(w, r, u, ask)
 }
 
 // writeRefusal turns the reason a write did not land into a status a client
@@ -773,20 +999,22 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 // re-read and try again.
 func writeRefusal(w http.ResponseWriter, key string, err error) {
 	switch {
+	case errors.Is(err, members.ErrNotWriter):
+		writeErr(w, http.StatusForbidden, "%s", err)
 	case errors.Is(err, model.ErrVersionMismatch):
 		writeErr(w, http.StatusPreconditionFailed, "version mismatch for %s", key)
-	case errors.Is(err, model.ErrWrongType):
+	case errors.Is(err, model.ErrWrongType), errors.Is(err, members.ErrPrivate):
 		writeErr(w, http.StatusConflict, "%s: %s", key, err)
 	case errors.Is(err, pb.ErrCountOverflow):
 		writeErr(w, http.StatusUnprocessableEntity, "%s: %s", key, err)
 	case errors.Is(err, model.ErrNotRepresentable):
-		// 422, not 400: the request is well-formed, and the body is exactly
-		// the bytes the client meant to send. What cannot be processed is
-		// storing them — every replica would hold something else.
+		// 422, not 400: the request is well-formed. What cannot be processed is
+		// storing it — every replica would hold it under another name.
 		writeErr(w, http.StatusUnprocessableEntity,
-			"%s (key %q): bodies are JSON on the wire, and a byte that is not valid UTF-8 "+
-				"becomes U+FFFD on every replica while this node keeps the original. "+
-				"Encode binary values (base64) before writing them.", err, key)
+			"%s (key %q): only values may hold bytes that are not valid UTF-8, not keys, "+
+				"elements of a set or fields of a map", err, key)
+	case errors.Is(err, model.ErrBinaryNotYet), errors.Is(err, node.ErrNoMaps):
+		writeErr(w, http.StatusConflict, "%s: %s", key, err)
 	case errors.Is(err, model.ErrUnshippable):
 		writeErr(w, http.StatusRequestEntityTooLarge,
 			"value for %s is too large to replicate: at most %d bytes once encoded",
@@ -802,17 +1030,22 @@ func writeRefusal(w http.ResponseWriter, key string, err error) {
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
+	ask, ok := confirmOf(w, r)
+	if !ok {
+		return
+	}
 	if match, sent := condition(r, "If-Match"); sent {
 		expect, err := parseVersion(match)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "%s", err)
 			return
 		}
-		if _, err := s.node.CompareAndDelete(key, expect); err != nil {
+		u, err := s.node.CompareAndDelete(key, expect)
+		if err != nil {
 			writeRefusal(w, key, err)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		s.finishWrite(w, u, ask)
 		return
 	}
 	// The result is not discarded here for the same reason it is not discarded
@@ -820,8 +1053,17 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	// happen, and answering 204 tells the client otherwise. A key that is not
 	// valid UTF-8 is the case that reaches this — the tombstone would land on
 	// a different key on every replica.
-	if _, err := s.node.Delete(key); err != nil {
+	u, err := s.node.Delete(key)
+	if err != nil {
 		writeRefusal(w, key, err)
+		return
+	}
+	s.finishWrite(w, u, ask)
+}
+
+func (s *Server) finishWrite(w http.ResponseWriter, u pb.KVUpdate, ask *node.ConfirmOptions) {
+	if ask != nil {
+		answerConfirmation(w, s.node.Confirm(u, *ask))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -830,7 +1072,9 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 type historyItem struct {
 	Version string `json:"version"`
 	Value   string `json:"value,omitempty"`
+	Enc     string `json:"enc,omitempty"`
 	Deleted bool   `json:"deleted,omitempty"`
+	Private string `json:"private,omitempty"`
 	Local   bool   `json:"local"`
 	At      int64  `json:"at"`
 }
@@ -840,10 +1084,13 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	h := s.node.History(key)
 	out := make([]historyItem, 0, len(h))
 	for _, e := range h {
+		value, enc := pb.EncodeValue(e.Value)
 		out = append(out, historyItem{
 			Version: formatVersion(e.Version),
-			Value:   e.Value,
+			Value:   value,
+			Enc:     enc,
 			Deleted: e.Deleted,
+			Private: string(e.Private),
 			Local:   e.Local,
 			At:      e.At.Unix(),
 		})
@@ -851,8 +1098,61 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleSignature says who a stored value is from.
+func (s *Server) handleSignature(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	sig, ok := s.node.Signature(key)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "no such key: %s", key)
+		return
+	}
+	writeJSON(w, http.StatusOK, sig)
+}
+
+// handleVouch signs values nobody is shown to have written as this node's own:
+// the ones named, or with an empty body all of them.
+func (s *Server) handleVouch(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "malformed list of keys: %s", err)
+			return
+		}
+		if len(req.Keys) == 0 {
+			writeErr(w, http.StatusBadRequest, "no keys named; send no body to sign all of them")
+			return
+		}
+	}
+	report, err := s.node.Vouch(req.Keys)
+	if err != nil {
+		writeRefusal(w, "", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) handleChatGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.node.Chat())
+	q := r.URL.Query()
+	if !q.Has("before") && !q.Has("q") && !q.Has("limit") {
+		writeJSON(w, http.StatusOK, s.node.Chat())
+		return
+	}
+	limit, ok := pageLimit(w, r)
+	if !ok {
+		return
+	}
+	lines, next, err := s.node.Model.ChatPage(q.Get("before"), q.Get("q"), limit)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "%s", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"lines": lines, "next": next})
 }
 
 func (s *Server) handleChatPost(w http.ResponseWriter, r *http.Request) {
@@ -910,6 +1210,10 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	seed := mode == "seed"
 	res, err := s.node.ImportEntries(data, seed)
+	if errors.Is(err, members.ErrNotWriter) {
+		writeErr(w, http.StatusForbidden, "%s", err)
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "import: %s", err)
 		return
@@ -1007,7 +1311,241 @@ func (s *Server) handleRestoreApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, report)
 }
 
-func (s *Server) finishPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleMembers(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.Members.Overview())
+}
+
+// handleSetMember records an administrator's decision. The node has to be an
+// administrator's: the gateway cannot lend it that.
+func (s *Server) handleSetMember(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Role      string `json:"role"`
+		ChangeKey bool   `json:"change_key"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed role: %s", err)
+		return
+	}
+	if req.ChangeKey && req.Role != pb.RoleRemoved {
+		writeErr(w, http.StatusBadRequest, "change_key goes with the role %s", pb.RoleRemoved)
+		return
+	}
+	var record pb.MemberRecord
+	var err error
+	if req.Role == pb.RoleRemoved {
+		record, err = s.node.RemoveMember(r.PathValue("member"), req.ChangeKey)
+	} else {
+		record, err = s.node.SetMember(r.PathValue("member"), req.Role)
+	}
+	decided(w, record, err)
+}
+
+// decided answers what only an administrator's node can do.
+func decided(w http.ResponseWriter, v any, err error) {
+	switch {
+	case errors.Is(err, members.ErrNotAdmin), errors.Is(err, members.ErrNoReader):
+		writeErr(w, http.StatusForbidden, "%s", err)
+	case errors.Is(err, members.ErrUnknown):
+		writeErr(w, http.StatusNotFound, "%s", err)
+	case err != nil:
+		writeErr(w, http.StatusBadRequest, "%s", err)
+	default:
+		writeJSON(w, http.StatusOK, v)
+	}
+}
+
+// handleInvite makes an invitation for one device. The answer is the only time its
+// code is shown.
+func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Role    string   `json:"role"`
+		Seconds int64    `json:"seconds"`
+		Addrs   []string `json:"addrs"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.Seconds < 0 || req.Seconds > int64(members.MaxInvite/time.Second) {
+		writeErr(w, http.StatusBadRequest, "malformed invitation, or good for too long: %v", err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	i, err := s.node.Invite(req.Role, time.Duration(req.Seconds)*time.Second, req.Addrs)
+	decided(w, i, err)
+}
+
+func (s *Server) handleUninvite(w http.ResponseWriter, r *http.Request) {
+	if err := s.node.CancelInvite(r.PathValue("id")); err != nil {
+		decided(w, nil, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleKey says how far a change of the pre-shared key has come, not the key.
+func (s *Server) handleKey(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.KeyStatus())
+}
+
+func (s *Server) handleChangeKey(w http.ResponseWriter, r *http.Request) {
+	status, err := s.node.ChangeKey()
+	decided(w, status, err)
+}
+
+// handleRules lists the write rules in force.
+func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.Members.Overview().Rules)
+}
+
+// handleSetRule decides who may change the keys under a prefix, on an
+// administrator's node.
+func (s *Server) handleSetRule(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Prefix  *string   `json:"prefix"`
+		Writers *[]string `json:"writers"`
+		Off     bool      `json:"off"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed rule: %s", err)
+		return
+	}
+	// Left out, either would mean something far-reaching.
+	if req.Prefix == nil || (req.Writers == nil) != req.Off {
+		writeErr(w, http.StatusBadRequest, "a rule needs a prefix, and either writers or off")
+		return
+	}
+	var writers []string
+	if req.Writers != nil {
+		writers = *req.Writers
+	}
+	report, err := s.node.SetRule(*req.Prefix, writers, req.Off)
+	decided(w, report, err)
+}
+
+// handlePrivate lists the prefixes whose values only some can read.
+func (s *Server) handlePrivate(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.Members.Overview().Private)
+}
+
+// handleSetReaders decides who can read the values under a prefix, on an
+// administrator's node.
+func (s *Server) handleSetReaders(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Prefix  *string   `json:"prefix"`
+		Readers *[]string `json:"readers"`
+		Off     bool      `json:"off"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed request: %s", err)
+		return
+	}
+	// Left out, either would mean something far-reaching.
+	if req.Prefix == nil || (req.Readers == nil) != req.Off {
+		writeErr(w, http.StatusBadRequest, "give a prefix, and either readers or off")
+		return
+	}
+	var readers []string
+	if req.Readers != nil {
+		readers = *req.Readers
+	}
+	report, err := s.node.SetReaders(*req.Prefix, readers, req.Off)
+	decided(w, report, err)
+}
+
+// handleHooks says how what runs when keys change is doing.
+func (s *Server) handleHooks(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.HookStatus())
+}
+
+func (s *Server) handleRestoreJobs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.node.RestoreJobs())
+}
+
+// handleRestoreStart answers 202: the job goes on after the response, whether or
+// not the caller stays.
+func (s *Server) handleRestoreStart(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ID   string   `json:"id"`
+		Keys []string `json:"keys"`
+		All  bool     `json:"all"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed restore job: %s", err)
+		return
+	}
+	job, err := s.node.StartRestore(req.ID, req.Keys, req.All)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "%s", err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleRestoreJob(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	number := func(name string) (int, bool) {
+		raw := q.Get(name)
+		if raw == "" {
+			return 0, true
+		}
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "%s must be a whole number, not %q", name, raw)
+			return 0, false
+		}
+		return v, true
+	}
+	offset, ok := number("offset")
+	if !ok {
+		return
+	}
+	limit, ok := number("limit")
+	if !ok {
+		return
+	}
+	status := node.RepairStatus(q.Get("status"))
+	switch status {
+	case "", node.RepairRewritten, node.RepairChanged, node.RepairRefused, node.RestorePending, node.RestoreNotAttempted:
+	default:
+		// An unknown status matches nothing, which reads as "no key was refused".
+		writeErr(w, http.StatusBadRequest, "unknown status %q", status)
+		return
+	}
+	job, err := s.node.RestoreJobPage(r.PathValue("id"), offset, limit, status)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "%s", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleRestoreCancel(w http.ResponseWriter, r *http.Request) {
+	job, err := s.node.CancelRestore(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "%s", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) finishPut(w http.ResponseWriter, r *http.Request, u pb.KVUpdate, ask *node.ConfirmOptions) {
 	w.Header().Set("X-Rezoagwe-Accepted", "memory")
 	if r.Header.Get("X-Rezoagwe-Durability") == "durable" {
 		if err := s.node.Model.FlushDurable(); err != nil {
@@ -1016,5 +1554,5 @@ func (s *Server) finishPut(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("X-Rezoagwe-Accepted", "durable")
 	}
-	w.WriteHeader(http.StatusNoContent)
+	s.finishWrite(w, u, ask)
 }

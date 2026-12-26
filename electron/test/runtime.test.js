@@ -48,3 +48,29 @@ test('profile switching waits for an in-flight selected restore',async t=>{
  release();assert.equal((await restore).restored,2);await change;assert.notEqual(runtime.engine,engine);
  await runtime.applySettings({cluster});assert.equal(runtime.engine.store.get('one'),'backup');assert.equal(runtime.engine.store.get('two'),'backup');await runtime.engine.stop();
 });
+
+test('settings are refused while a restore job runs, and shutdown ends the job', async (t) => {
+  const runtime = new Runtime(temp(t));
+  const plans = new RestorePlans();
+  const { cluster } = runtime.settings;
+  const entries = Array.from({ length: 5000 }, (_, i) => ({ action: 'set', key: `k${i}`, value: 'v' }));
+  await assert.rejects(runtime.startRestore(plans, 'nope', null), /expired/);
+  const job = await runtime.startRestore(plans, plans.preview(runtime.engine, { cluster, entries }).id, null);
+  await assert.rejects(runtime.applySettings({ nick: 'other' }), /restore is running/);
+  while (!job.processed) await new Promise((r) => { setImmediate(r); });
+  await runtime.shutdown();
+  assert.equal(job.state, 'cancelled');
+  assert.ok(job.restored > 0 && job.notAttempted > 0);
+});
+
+test('stopping the node ends a running restore first', async (t) => {
+  const runtime = new Runtime(temp(t));
+  t.after(() => runtime.shutdown());
+  const plans = new RestorePlans();
+  const entries = Array.from({ length: 5000 }, (_, i) => ({ action: 'set', key: `k${i}`, value: 'v' }));
+  const plan = plans.preview(runtime.engine, { cluster: runtime.settings.cluster, entries });
+  const job = await runtime.startRestore(plans, plan.id, null);
+  await runtime.stopNode();
+  assert.equal(job.state, 'cancelled');
+  assert.equal(runtime.engine.store.updates().length, job.restored);
+});

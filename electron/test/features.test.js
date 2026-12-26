@@ -15,6 +15,7 @@ const { Persister } = require('../src/core/persistence');
 const { Runtime } = require('../src/core/runtime');
 const { TrayMode, iconPixels, ICON_SIZE } = require('../src/tray');
 const { MemNetwork } = require('../src/net/mem');
+const { settle: turns } = require('./settle');
 
 const HOUR = 3_600_000;
 
@@ -36,7 +37,7 @@ function cluster(t) {
   };
 }
 
-const settle = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+const settle = (ms = 40) => turns(ms);
 
 async function until(what, check) {
   for (let i = 0; i < 150; i++) {
@@ -51,7 +52,9 @@ async function link(a, b) {
   b.addPeer(a.addr);
   await a.helloAllPeers();
   await b.helloAllPeers();
-  await settle();
+  // The greeting is what announces the tree: a round sent before it is read
+  // takes the older exchange, which leaves counters and sets out.
+  await until('the greetings', () => a.peerTrees.has(b.addr) && b.peerTrees.has(a.addr));
 }
 
 const root = (e) => e.store.treeNode('').hash;
@@ -238,6 +241,196 @@ test('a joiner merges the stores of several peers, and one that is gone costs no
   joiner.addPeer('127.0.0.1:3999');
   await joiner.requestStateFromPeers();
   await until('both stores', () => joiner.store.size() === 2);
+});
+
+test('a joiner is sent only what it lacks', async (t) => {
+  const make = cluster(t);
+  const a = await make();
+  const b = await make();
+  const joiner = await make();
+  for (let i = 0; i < 3000; i++) b.store.apply(a.store.write(`k${i}`, 'v'));
+  joiner.addPeer(a.addr);
+  joiner.addPeer(b.addr);
+  await joiner.requestStateFromPeers();
+  await until('the store', () => sameRoot(a, joiner));
+  assert.equal(joiner.metrics.kvRejectedStale, 0, 'entries arrived twice');
+
+  // Rejoining with a few differences costs the entries around them.
+  b.store.write('k7', 'newer');
+  b.store.remove('k8');
+  b.store.increment('hits', 2);
+  await joiner.requestStateFrom(b.addr);
+  await until('the differences', () => sameRoot(b, joiner));
+  assert.ok(joiner.metrics.kvRejectedStale <= 20, `${joiner.metrics.kvRejectedStale} entries it already held`);
+
+  for (const have of ['', 'not base64!', 'AAAA']) assert.equal(b.store.updates(have).length, 3001);
+  assert.equal(b.store.updates(joiner.store.tree().summary()).length, 0);
+});
+
+// ---- counting after lost state ---------------------------------------------------
+
+const share = (from, to) => { for (const u of from.store.updates()) to.apply(u); };
+
+async function engineOn(file) {
+  const e = new NodeEngine({ advertiseHost: '127.0.0.1', port: 3100, nick: 'n', psk: 'k', cluster: 'test' }, file, {
+    listen: async () => new MemNetwork().attach('127.0.0.1:3100'),
+  });
+  await e.start();
+  await e.joining;
+  return e;
+}
+
+test('increments made after a crash or an old state file still count', async (t) => {
+  const file = path.join(temp(t), 'node.json');
+  const peer = new KvStore('peer');
+  let e = await engineOn(file);
+  e.store.increment('hits', 3);
+  await e.stop();
+  const backup = fs.readFileSync(file);
+
+  // Crash: more was published than was saved, and nothing ran on the way out.
+  e = await engineOn(file);
+  await e.persister.flush();
+  e.persister.blocked = true;
+  e.store.increment('hits', 4);
+  share(e, peer);
+  await e.stop();
+  e = await engineOn(file);
+  e.store.increment('hits', 2);
+  share(e, peer);
+  assert.equal(peer.get('hits'), '9');
+
+  // An older file put back over a clean shutdown.
+  await e.stop();
+  fs.writeFileSync(file, backup);
+  e = await engineOn(file);
+  e.store.increment('hits', 1);
+  share(e, peer);
+  assert.equal(peer.get('hits'), '10');
+  await e.stop();
+});
+
+test('a clean restart keeps the writer id, and a running node leaves none behind', async (t) => {
+  const file = path.join(temp(t), 'node.json');
+  let e = await engineOn(file);
+  e.store.addElement('tags', 'x');
+  const { writer } = e.store;
+  for (let i = 0; i < 2; i++) {
+    await e.stop();
+    assert.equal(fs.existsSync(`${file}.writer`), true);
+    e = await engineOn(file);
+    assert.equal(fs.existsSync(`${file}.writer`), false);
+    assert.equal(e.store.writer, writer);
+  }
+  // Stopped and started again without a new process.
+  await e.stop();
+  await e.start();
+  assert.equal(fs.existsSync(`${file}.writer`), false);
+  await e.stop();
+});
+
+test('a write made after lost state is newer than what was lost', async (t) => {
+  const file = path.join(temp(t), 'node.json');
+  const peer = new KvStore('peer');
+  let e = await engineOn(file);
+  e.store.write('k', 'saved');
+  await e.persister.flush();
+  e.persister.blocked = true;
+  e.store.write('k', 'lost');
+  e.store.write('other', 'lost too');
+  share(e, peer);
+  await e.stop();
+
+  // A restart that writes nothing must not make the next one look clean.
+  e = await engineOn(file);
+  await e.stop();
+  assert.equal(fs.existsSync(`${file}.writer`), false);
+
+  e = await engineOn(file);
+  e.store.write('k', 'after');
+  const { counter } = e.store.write('n', '1').version;
+  share(e, peer);
+  for (const u of peer.updates()) e.store.apply(u);
+  for (const s of [e.store, peer]) assert.deepEqual([s.get('k'), s.get('other')], ['after', 'lost too']);
+  await e.stop();
+
+  e = await engineOn(file);
+  assert.equal(e.store.write('n', '2').version.counter, counter + 1, 'a clean restart skips nothing');
+  await e.stop();
+});
+
+test('a node shown a write it lost skips past the rest, once', () => {
+  const store = new KvStore('n');
+  const first = store.write('a', '1');
+  const peer = new KvStore('peer');
+  for (const u of [first, store.write('b', 'lost')]) peer.apply(u);
+  const back = new KvStore('n');
+  back.apply(first);
+  peer.apply(back.write('b', 'new'));
+  assert.equal(peer.get('b'), 'new');
+  const before = back.clock;
+  back.apply({ ...first, version: { ...first.version, counter: before + 10 } });
+  assert.equal(back.write('b', 'newer').version.counter, before + 11);
+});
+
+test('chat numbers and versions are not reused after lost state', async (t) => {
+  const file = path.join(temp(t), 'node.json');
+  let e = await engineOn(file);
+  await e.sendChat('one');
+  await e.stop();
+  e = await engineOn(file);
+  await e.sendChat('two');
+  assert.equal(e.chatSeq, 2, 'a clean restart goes on');
+  await e.persister.flush();
+  fs.copyFileSync(file, `${file}.old`);
+  await e.sendChat('three');
+  await e.stop();
+
+  // Only chat tells the copy from the current state: the clock is the same.
+  const seen = [];
+  for (let i = 0; i < 2; i++) {
+    fs.copyFileSync(`${file}.old`, file);
+    await settle(3); // no process restarts within one millisecond
+    e = await engineOn(file);
+    assert.equal(e.chatSeq % 1024, 0);
+    await e.sendChat('again');
+    seen.push([e.chatSeq, e.store.write('k', 'v').version.counter]);
+    await e.stop();
+  }
+  assert.ok(seen[0][0] > 3 && seen[1][0] > seen[0][0] && seen[1][1] > seen[0][1], `repeated itself: ${seen}`);
+  e = await engineOn(file);
+  assert.equal(e.chatSeq, seen[1][0], 'a clean restart skips nothing');
+  await e.stop();
+});
+
+test('a node shown a chat line it lost starts a fresh run, once', () => {
+  const e = new NodeEngine({ advertiseHost: '127.0.0.1', port: 3999, psk: 'k', cluster: 'test' }, null, {});
+  e.checkChatSeq([{ node: 'peer', seq: 9 }, { node: e.nodeId, seq: 0 }]);
+  assert.equal(e.chatSeq, 0);
+  e.checkChatSeq([{ node: e.nodeId, seq: 4 }]);
+  const start = e.chatSeq;
+  assert.ok(start > 4 && start % 1024 === 0);
+  e.checkChatSeq([{ node: e.nodeId, seq: start + 9 }]);
+  assert.equal(e.chatSeq, start);
+});
+
+test('a writer that finds its own numbers elsewhere starts again', () => {
+  const store = new KvStore('n');
+  store.writer = 'w';
+  store.increment('hits', 3);
+  const old = store.snapshotState();
+  store.increment('hits', 4);
+  const back = new KvStore('n');
+  back.loadState(old.clock, old.entries);
+  back.writer = 'w';
+  for (const u of store.updates()) back.apply(u);
+  assert.notEqual(back.writer, 'w');
+  back.increment('hits', 2);
+  for (const u of back.updates()) store.apply(u);
+  assert.equal(store.get('hits'), '9');
+  const { writer } = back;
+  for (const u of store.updates()) back.apply(u);
+  assert.equal(back.writer, writer, 'its own state coming back is not a loss');
 });
 
 // ---- saving ----------------------------------------------------------------------

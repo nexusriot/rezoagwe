@@ -3,6 +3,7 @@ package com.nexusriot.rezoagwe.core
 import com.nexusriot.rezoagwe.proto.TREE_DEPTH
 import com.nexusriot.rezoagwe.proto.TreeNode
 import java.security.MessageDigest
+import java.util.Base64
 
 internal const val TREE_HASH_BYTES = 16
 
@@ -43,6 +44,36 @@ internal class KeyTree {
         val pos = locate(prefix) ?: return null
         val i = LEVEL_START[prefix.length] + pos
         return TreeNode(prefix, hashes.hex(i * TREE_HASH_BYTES, (i + 1) * TREE_HASH_BYTES), counts[i])
+    }
+
+    /**
+     * One level of the tree, for a state request: the hashes of its nodes in
+     * order, in base64. It takes the shallowest level with a node per key, and
+     * is empty when there is nothing to summarise.
+     */
+    fun summary(maxDepth: Int): String {
+        if (counts[0] == 0) return ""
+        var depth = 1
+        while (depth < maxDepth && (1 shl (4 * depth)) < counts[0]) depth++
+        val from = LEVEL_START[depth] * TREE_HASH_BYTES
+        return Base64.getEncoder().encodeToString(hashes.copyOfRange(from, from + (TREE_HASH_BYTES shl (4 * depth))))
+    }
+
+    /** Every key where this tree differs from a summary of another; null when it is not a summary. */
+    fun keysBeyond(summary: String): List<String>? {
+        val theirs = try {
+            Base64.getDecoder().decode(summary)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val depth = (1..TREE_DEPTH).firstOrNull { theirs.size == TREE_HASH_BYTES shl (4 * it) } ?: return null
+        val from = LEVEL_START[depth] * TREE_HASH_BYTES
+        return (0 until (1 shl (4 * depth))).filter { pos ->
+            (0 until TREE_HASH_BYTES).any { b ->
+                val at = pos * TREE_HASH_BYTES + b
+                theirs[at] != hashes[from + at]
+            }
+        }.flatMap { keysUnder(it.toString(16).padStart(depth, '0')) }
     }
 
     /** Every key under a prefix, unordered. */

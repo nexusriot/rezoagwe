@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -79,6 +80,8 @@ func TestDiskLogMatchesAMemoryStoreThroughCompaction(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	m := diskModel(t, path, "disk")
 	mem := NewKVStore(m.NodeID)
+	writer, _, _ := m.Store.Writer()
+	mem.SetWriter(writer, false)
 	mem.SetClock(func() time.Time { return now })
 	m.Store.SetClock(func() time.Time { return now })
 	for i := 0; i < 3000; i++ {
@@ -261,5 +264,125 @@ func BenchmarkFlushOneChange(b *testing.B) {
 				m.Flush()
 			}
 		})
+	}
+}
+
+// A damaged length in the newest segment looks like a write cut short. Everything
+// after it used to be cut off with it, for good and without a word.
+func TestDamageInTheNewestSegmentCostsOnlyItself(t *testing.T) {
+	old := segmentBytes
+	segmentBytes = 1200
+	defer func() { segmentBytes = old }()
+	for _, mode := range []string{"disk", "snapshot"} { // the latter converts the log
+		t.Run(mode, func(t *testing.T) {
+			path := saved(t, "disk", true) // even a clean stop cannot vouch for it now
+			dir := diskDirOf(path)
+			segs, err := listSegments(dir)
+			if err != nil || len(segs) < 2 {
+				t.Fatalf("segments %v, %v", segs, err)
+			}
+			last := segmentPath(dir, segs[len(segs)-1])
+			damage(t, last, func(b []byte) []byte { b[0] = 0x7f; return b })
+			was := map[string]string{}
+			for p, data := range contents(t, path) {
+				if filepath.Dir(p) == dir {
+					was[filepath.Base(p)] = data
+				}
+			}
+			want, err := InspectState(path, false, nil)
+			if err != nil || want.Outcome != StateRepairs {
+				t.Fatalf("%+v %v", want, err)
+			}
+
+			m := NewModel(Config{NodeAddr: ":1", DataPath: path, Durability: mode})
+			h := m.PersistenceHealth()
+			if m.LoadError != "" || h.Damaged == "" || h.Error != "" {
+				t.Fatalf("%q, %+v", m.LoadError, h)
+			}
+			if m.NodeID != want.NodeID || len(m.ChatLog()) != want.ChatLines || m.Store.Len() != want.Keys {
+				t.Fatalf("started with %d keys as %s, want %+v", m.Store.Len(), m.NodeID, want)
+			}
+			// The copy is the log exactly as it was, and stays so.
+			before := m.Store.Clock()
+			for i := range 20 {
+				u := m.Store.Set("later", wide(fmt.Sprint(i)))
+				if i == 0 && u.Version.Counter < before+minSkip {
+					t.Errorf("version %d after %d: no fresh start", u.Version.Counter, before)
+				}
+				m.Flush()
+			}
+			m.Close()
+			got := map[string]string{}
+			for p, data := range contents(t, filepath.Join(h.Damaged, "x")) {
+				got[filepath.Base(p)] = data
+			}
+			if !reflect.DeepEqual(got, was) {
+				t.Error("the copy differs from the log as it was")
+			}
+			if r, err := RecoverState(h.Damaged, filepath.Join(t.TempDir(), "new.json"), nil); err != nil || r.Keys != want.Keys {
+				t.Errorf("the copy cannot be recovered from: %+v %v", r, err)
+			}
+
+			// And it is over: the next start finds nothing wrong.
+			m = NewModel(Config{NodeAddr: ":1", DataPath: path, Durability: mode})
+			defer m.Close()
+			if h := m.PersistenceHealth(); h.Damaged != "" || m.LoadError != "" || !strings.HasPrefix(first(m, "later"), "19") {
+				t.Errorf("%+v %q", h, m.LoadError)
+			}
+		})
+	}
+}
+
+func first(m *Model, key string) string { v, _ := m.Store.Get(key); return v }
+
+// If the log cannot be set aside, nothing is cut out of it.
+func TestDamageIsNotCutOutWithoutACopy(t *testing.T) {
+	path := saved(t, "disk", false)
+	seg := segmentPath(diskDirOf(path), 1)
+	damage(t, seg, func(b []byte) []byte { b[0] = 0x7f; return b })
+	before, _ := os.ReadFile(seg)
+	if _, err := cutDamage(filepath.Join(diskDirOf(path), "missing"), []uint32{1}, nil); err == nil {
+		t.Fatal("cut without a log")
+	}
+	parent := filepath.Dir(path)
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0o700)
+	if f, err := os.Create(filepath.Join(parent, "probe")); err == nil {
+		f.Close()
+		t.Skip("permissions do not apply to this user")
+	}
+	m := NewModel(Config{NodeAddr: ":1", DataPath: path, Durability: "disk"})
+	defer m.Close()
+	if m.LoadError == "" || !m.persister.blocked {
+		t.Fatal("went on without a copy")
+	}
+	if after, _ := os.ReadFile(seg); !bytes.Equal(before, after) {
+		t.Fatal("the log changed")
+	}
+}
+
+// The newest record alone can be damaged after a clean stop. That it was one is
+// then no longer worth anything: the counts in it would be used again.
+func TestATornRecordEndsTheTrustInACleanStop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.json")
+	peer := NewKVStore("peer")
+	m := diskModel(t, path, "disk")
+	incr(t, m.Store, 3)
+	m.Flush()
+	incr(t, m.Store, 4)
+	share(m.Store, peer)
+	m.Close()
+	damage(t, segmentPath(diskDirOf(path), 1), func(b []byte) []byte { return b[:len(b)-1] })
+	if r, err := InspectState(path, false, nil); err != nil || r.CleanStop {
+		t.Errorf("%+v %v", r, err)
+	}
+	m = diskModel(t, path, "disk")
+	defer m.Close()
+	incr(t, m.Store, 2)
+	share(m.Store, peer)
+	if got := hits(peer); got != "9" {
+		t.Errorf("the peer reads %s, want 9", got)
 	}
 }

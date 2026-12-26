@@ -1,8 +1,8 @@
 'use strict';
 
-// Wire protocol v2, field-for-field with the Go structs in pkg/proto/wire.go.
+// Message bodies, field-for-field with the Go structs in pkg/proto/wire.go. How
+// one becomes a packet is in codec.js.
 //
-// Every packet is kind(1) | nonce(8) | timestamp(8, big endian) | HMAC-SHA256(32) | JSON body.
 // The property names below are the Go struct tags: they are the contract, and
 // renaming one here silently stops this app from talking to a cluster.
 //
@@ -14,6 +14,8 @@
 //     an empty Go node's digest arrives as {"from":"…","entries":null}. The
 //     decoders coerce those to [] instead of throwing on a frame that already
 //     authenticated.
+
+const { encodeValue, decodeValue } = require('./value');
 
 const Kind = Object.freeze({
   KV: 0,
@@ -35,9 +37,21 @@ const Kind = Object.freeze({
   // merge them drops the packet instead of storing states as ordinary values.
   TYPED: 15,
   TREE: 16,
+  /** What administrators decided about members. */
+  MEMBERS: 17,
+  /** Asks a peer to save something and say so, and the answer. Only ever over a stream. */
+  CONFIRM: 18,
+  CONFIRMED: 19,
   BOOTSTRAP_REGISTER: 20,
   BOOTSTRAP_DISCOVER: 21,
   BOOTSTRAP_ROSTER: 22,
+  /** Hands a member the pre-shared keys it does not have yet. */
+  KEYS: 23,
+  /** Redeems an invitation, over a stream, and the answer. */
+  JOIN: 24,
+  JOINED: 25,
+  /** What a rendezvous that checks members says about itself. */
+  RENDEZVOUS: 26,
 });
 
 const KIND_NAMES = {
@@ -58,6 +72,9 @@ const KIND_NAMES = {
   14: 'chat_backlog',
   15: 'typed',
   16: 'tree',
+  17: 'members',
+  18: 'confirm',
+  19: 'confirmed',
   20: 'bootstrap_register',
   21: 'bootstrap_discover',
   22: 'bootstrap_roster',
@@ -123,6 +140,22 @@ function withOmitEmpty(obj, omitEmptyFields) {
 
 /** Advertised in hello by a node that understands Kind.TREE. */
 const CAP_TREE = 'tree';
+/** Opens sealed frames, which every version that has them says. */
+const CAP_SEALED = 'sealed';
+/** Opens frames that say which member sent them. */
+const CAP_SIGNED = 'signed';
+/** Passes on chat lines of others, with their signatures. */
+const CAP_HISTORY = 'history';
+/** Answers Kind.CONFIRM. */
+const CAP_CONFIRM = 'confirm';
+/** Has values of type map. */
+const CAP_MAPS = 'maps';
+/** Knows write rules and enforces them. */
+const CAP_RULES = 'rules';
+/** Encrypts the values that a rule makes private. */
+const CAP_PRIVATE = 'private';
+/** Takes a new pre-shared key from the others. */
+const CAP_KEYS = 'keys';
 
 /** How many hex digits of a key's hash the comparison tree distinguishes. */
 const TREE_DEPTH = 3;
@@ -147,17 +180,25 @@ function decodeTyped(o) {
   return o.type ? { type: str(o.type), baseCounter: num(o.base_counter), baseNode: str(o.base_node) } : {};
 }
 
+/** What proves who an entry is from (see identity.js), present only when there is something. */
+function proofOf(e) {
+  return { ...(e.by ? { by: e.by } : {}), ...(e.sig ? { sig: e.sig } : {}), ...(e.was ? { was: e.was } : {}) };
+}
+
+const decodeProof = (o) => proofOf({ by: str(o.by), sig: str(o.sig), was: str(o.was) });
+
 // ---- message bodies ----------------------------------------------------------
 
 function encodeKVUpdate(u) {
   return withOmitEmpty({
     action: u.action,
     key: u.key,
-    value: u.value || '',
+    ...encodeValue(u.value || ''),
     version: { counter: u.version.counter, node: u.version.node },
     expires_at: u.expiresAt || 0,
     deleted_at: u.deletedAt || 0,
     ...encodeTyped(u),
+    ...proofOf(u),
   }, ['value', 'expires_at', 'deleted_at']);
 }
 
@@ -167,11 +208,12 @@ function decodeKVUpdate(o) {
   return {
     action,
     key: o.key,
-    value: str(o.value),
+    value: decodeValue(str(o.value), o.enc),
     version: decodeVersion(o.version),
     expiresAt: num(o.expires_at),
     deletedAt: num(o.deleted_at),
     ...decodeTyped(o),
+    ...decodeProof(o),
   };
 }
 
@@ -195,7 +237,9 @@ function encodeChatMessage(m) {
     to: m.to || '',
     seq: m.seq || 0,
     node: m.node || '',
-  }, ['action', 'to', 'seq', 'node']);
+    key: m.key || '',
+    sig: m.sig || '',
+  }, ['action', 'to', 'seq', 'node', 'key', 'sig']);
 }
 
 function decodeChatMessage(o) {
@@ -209,17 +253,19 @@ function decodeChatMessage(o) {
     to: str(o.to),
     seq: num(o.seq),
     node: str(o.node),
+    key: str(o.key),
+    sig: str(o.sig),
   };
 }
 
-/** Asks an author to re-send its own broadcasts by sequence number. */
+/** Asks an author to re-send its broadcasts by sequence number, or, naming the author, somebody else with CAP_HISTORY. */
 function encodeChatPull(p) {
-  return { from: p.from, seqs: (p.seqs || []).map((s) => Number(s)) };
+  return withOmitEmpty({ from: p.from, seqs: (p.seqs || []).map((s) => Number(s)), author: p.author || '' }, ['author']);
 }
 
 function decodeChatPull(o) {
   if (!o || typeof o !== 'object') throw new TypeError('bad chat pull');
-  return { from: str(o.from), seqs: (Array.isArray(o.seqs) ? o.seqs : []).map(num) };
+  return { from: str(o.from), seqs: (Array.isArray(o.seqs) ? o.seqs : []).map(num), author: str(o.author) };
 }
 
 /** Answers a chat pull. */
@@ -232,7 +278,8 @@ function encodeChatBacklog(b) {
     from: b.from,
     messages: (b.messages || []).length ? b.messages.map(encodeChatMessage) : null,
     unavailable: (b.unavailable || []).length ? b.unavailable.map((x) => Number(x)) : null,
-  }, ['messages', 'unavailable']);
+    author: b.author || '',
+  }, ['messages', 'unavailable', 'author']);
 }
 
 function decodeChatBacklog(o) {
@@ -241,6 +288,7 @@ function decodeChatBacklog(o) {
     from: str(o.from),
     messages: (Array.isArray(o.messages) ? o.messages : []).map(decodeChatMessage),
     unavailable: (Array.isArray(o.unavailable) ? o.unavailable : []).map(num),
+    author: str(o.author),
   };
 }
 
@@ -254,7 +302,9 @@ function encodeChatEntry(e) {
     to: e.to || '',
     seq: e.seq || 0,
     node: e.node || '',
-  }, ['sender', 'nick', 'kind', 'to', 'seq', 'node']);
+    key: e.key || '',
+    sig: e.sig || '',
+  }, ['sender', 'nick', 'kind', 'to', 'seq', 'node', 'key', 'sig']);
 }
 
 function decodeChatEntry(o) {
@@ -271,6 +321,7 @@ function decodeChatEntry(o) {
     to: str(o.to),
     seq: num(o.seq),
     node: str(o.node),
+    ...(o.sig ? { key: str(o.key), sig: str(o.sig) } : {}),
   };
 }
 
@@ -287,11 +338,24 @@ function stripMarkup(s) {
 }
 
 function encodeStateRequest(r) {
-  return { from: r.from };
+  return withOmitEmpty({
+    from: r.from, have: r.have || '', chunks: r.chunks || false, chat_lines: r.chatLines || 0, chat_since: r.chatSince || 0,
+    session: r.session || '',
+  }, ['have', 'chunks', 'chat_lines', 'chat_since', 'session']);
 }
 
+/**
+ * have summarises what the joiner already holds; see KeyTree.summary. chunks says
+ * that it reads an answer in several frames, all but the last with more; chatLines
+ * and chatSince, how much chat it keeps and from when on it wants it; session is the
+ * temporary key to seal the answer with, as the two may never have met.
+ */
 function decodeStateRequest(o) {
-  return { from: str(o && o.from) };
+  return {
+    from: str(o && o.from), have: str(o && o.have), chunks: !!o && o.chunks === true,
+    chatLines: num(o && o.chat_lines), chatSince: num(o && o.chat_since),
+    session: str(o && o.session),
+  };
 }
 
 function encodeStateResponse(r) {
@@ -299,7 +363,29 @@ function encodeStateResponse(r) {
     kv: r.kv.map(encodeKVUpdate),
     chat: (r.chat || []).length ? r.chat.map(encodeChatEntry) : null,
     typed: (r.typed || []).length ? r.typed.map(encodeKVUpdate) : null,
-  }, ['chat', 'typed']);
+    more: r.more || false,
+  }, ['chat', 'typed', 'more']);
+}
+
+/** What a peer did with a Confirm. */
+const Confirm = Object.freeze({
+  SAVED: 'saved', SYNCED: 'synced', MEMORY: 'memory', SUPERSEDED: 'superseded', REFUSED: 'refused',
+});
+
+function encodeConfirm(c) {
+  return { from: c.from, update: encodeKVUpdate(c.update) };
+}
+
+function decodeConfirm(o) {
+  return { from: str(o && o.from), update: decodeKVUpdate(o && o.update) };
+}
+
+function encodeConfirmed(c) {
+  return withOmitEmpty({ from: c.from, id: c.id, state: c.state, reason: c.reason || '' }, ['reason']);
+}
+
+function decodeConfirmed(o) {
+  return { from: str(o && o.from), id: str(o && o.id), state: str(o && o.state), reason: str(o && o.reason) };
 }
 
 function decodeStateResponse(o) {
@@ -307,6 +393,7 @@ function decodeStateResponse(o) {
     kv: list(o && o.kv).map(decodeKVUpdate),
     chat: list(o && o.chat).map(decodeChatEntry),
     typed: list(o && o.typed).map(decodeKVUpdate),
+    more: !!o && o.more === true,
   };
 }
 
@@ -328,9 +415,38 @@ function decodePeerGossip(o) {
   };
 }
 
+/** A pre-shared key's number and fingerprint, or null: { seq, id }. */
+const decodeKeyState = (o) => (o && typeof o === 'object' ? { seq: num(o.seq), id: str(o.id) } : null);
+
+const decodeKeyRecord = (r) => ({ seq: num(r && r.seq), key: str(r && r.key), at: num(r && r.at), by: str(r && r.by), sig: str(r && r.sig) });
+
+const encodeKeys = (k) => ({ from: k.from, records: k.records });
+const decodeKeys = (o) => ({ from: str(o && o.from), records: list(o && o.records).map(decodeKeyRecord) });
+
+const encodeJoin = (j) => withOmitEmpty({ nick: j.nick || '', node: j.node || '', rendezvous: !!j.rendezvous, session: j.session }, ['nick', 'node', 'rendezvous']);
+const decodeJoin = (o) => ({ nick: str(o && o.nick), node: str(o && o.node), rendezvous: !!(o && o.rendezvous), session: str(o && o.session) });
+
+function encodeJoined(j) {
+  if (j.refused) return { refused: j.refused };
+  const { records, rules, private: secret } = encodeMembers({ from: '', records: j.records, rules: j.rules, private: j.private });
+  return { role: j.role, first: j.first, bare: !!j.bare, keys: j.keys, admins: j.admins, seeds: j.seeds, peers: j.peers, records, rules: rules || [], ...(secret ? { private: secret } : {}) };
+}
+
+function decodeJoined(o) {
+  const strings = (l) => list(l).filter((s) => typeof s === 'string');
+  const { records, rules, private: secret } = decodeMembers(o);
+  return {
+    refused: str(o && o.refused), role: str(o && o.role), first: str(o && o.first), bare: !!(o && o.bare),
+    keys: list(o && o.keys).map(decodeKeyRecord), admins: strings(o && o.admins), seeds: strings(o && o.seeds), peers: strings(o && o.peers), records, rules, private: secret,
+  };
+}
+
+const encodeRendezvous = (r) => withOmitEmpty({ seed: r.seed || '', members: r.members || '', key: r.key || null, session: r.session }, ['seed', 'members', 'key']);
+const decodeRendezvous = (o) => ({ seed: str(o && o.seed), members: str(o && o.members), key: decodeKeyState(o && o.key), session: str(o && o.session) });
+
 function encodeHello(h) {
-  return withOmitEmpty({ from: h.from, nick: h.nick || '', id: h.id || '', chat_seq: h.chatSeq || 0, ...(h.limits ? {limits:h.limits} : {}), caps: (h.caps || []).length ? h.caps : null },
-    ['nick', 'id', 'chat_seq', 'caps']);
+  return withOmitEmpty({ from: h.from, nick: h.nick || '', id: h.id || '', chat_seq: h.chatSeq || 0, ...(h.limits ? {limits:h.limits} : {}), caps: (h.caps || []).length ? h.caps : null, members: h.members || '', rules: h.rules || '', private: h.private || '', session: h.session || '', key: h.key || null },
+    ['key', 'nick', 'id', 'chat_seq', 'caps', 'members', 'rules', 'private', 'session']);
 }
 
 // A port that omits zero-valued fields (the Kotlin encoder does) sends
@@ -341,7 +457,60 @@ function decodeStoreLimits(l) {
 }
 
 function decodeHello(o) {
-  return { from: str(o && o.from), nick: str(o && o.nick), id: str(o && o.id), chatSeq: num(o && o.chat_seq), caps: list(o && o.caps).filter((c) => typeof c === 'string'), ...(o && o.limits && typeof o.limits === 'object' ? { limits: decodeStoreLimits(o.limits) } : {}) };
+  return { from: str(o && o.from), nick: str(o && o.nick), id: str(o && o.id), chatSeq: num(o && o.chat_seq), caps: list(o && o.caps).filter((c) => typeof c === 'string'), members: str(o && o.members), rules: str(o && o.rules), private: str(o && o.private), session: str(o && o.session), key: decodeKeyState(o && o.key), ...(o && o.limits && typeof o.limits === 'object' ? { limits: decodeStoreLimits(o.limits) } : {}) };
+}
+
+/** A write rule as it is sent and stored. */
+function encodeRule(r) {
+  return withOmitEmpty({
+    prefix: r.prefix, writers: r.writers, off: r.off || false, seq: r.seq, at: r.at, by: r.by, sig: r.sig,
+  }, ['off']);
+}
+
+function decodeRule(r) {
+  return {
+    prefix: str(r && r.prefix), writers: list(r && r.writers).map(str), off: !!r && r.off === true,
+    seq: num(r && r.seq), at: num(r && r.at), by: str(r && r.by), sig: str(r && r.sig),
+  };
+}
+
+/** Who can read the values under a prefix (private.js), as it is sent and stored. */
+function encodePrivate(r) {
+  return withOmitEmpty({
+    prefix: r.prefix, readers: r.readers, off: r.off || false, public: r.public, boxes: r.boxes, older: r.older || '',
+    seq: r.seq, at: r.at, by: r.by, sig: r.sig,
+  }, ['off', 'older']);
+}
+
+function decodePrivate(r) {
+  return {
+    prefix: str(r && r.prefix), readers: list(r && r.readers).map(str), off: !!r && r.off === true, public: str(r && r.public),
+    boxes: list(r && r.boxes).map((b) => ({ member: str(b && b.member), box: str(b && b.box) })), older: str(r && r.older),
+    seq: num(r && r.seq), at: num(r && r.at), by: str(r && r.by), sig: str(r && r.sig),
+  };
+}
+
+function encodeMembers(m) {
+  return {
+    from: m.from,
+    records: m.records.map((r) => withOmitEmpty({
+      member: r.member, role: r.role, nick: r.nick || '', node: r.node || '', seq: r.seq, at: r.at, by: r.by, sig: r.sig,
+    }, ['nick', 'node'])),
+    ...((m.rules || []).length ? { rules: m.rules.map(encodeRule) } : {}),
+    ...((m.private || []).length ? { private: m.private.map(encodePrivate) } : {}),
+  };
+}
+
+function decodeMembers(o) {
+  return {
+    from: str(o && o.from),
+    records: list(o && o.records).map((r) => ({
+      member: str(r && r.member), role: str(r && r.role), nick: str(r && r.nick), node: str(r && r.node),
+      seq: num(r && r.seq), at: num(r && r.at), by: str(r && r.by), sig: str(r && r.sig),
+    })),
+    rules: list(o && o.rules).map(decodeRule),
+    private: list(o && o.private).map(decodePrivate),
+  };
 }
 
 function encodeGoodbye(g) {
@@ -458,6 +627,16 @@ const MAX_REPLICABLE_VALUE_BYTES = MAX_FRAME_BYTES - FRAME_RESERVE;
 /** Bounds how many sequence numbers one chat pull may name. */
 const MAX_CHAT_PULL = 64;
 
+/** The most lines of chat a node can keep. */
+const MAX_CHAT_HISTORY = 100_000;
+
+/** A state answer in chunks has at most this much in each frame. */
+const STATE_CHUNK_ENTRIES = 1000;
+const STATE_CHUNK_BYTES = 1 << 20;
+
+/** The size from which a file is only stored as a value when somebody confirms it: every node keeps a copy. */
+const LARGE_FILE_BYTES = 8 << 20;
+
 /**
  * What each code unit below 0x80 costs inside a JSON string, derived from the
  * encoder rather than from memory. A test re-derives the whole table and fails
@@ -563,11 +742,11 @@ function decodeFingerprintReply(o) {
 }
 
 function encodeBootstrapRegister(r) {
-  return withOmitEmpty({ from: r.from, nick: r.nick || '' }, ['nick']);
+  return withOmitEmpty({ from: r.from, nick: r.nick || '', members: r.members || '', key: r.key || null, seed: r.seed || '' }, ['nick', 'members', 'key', 'seed']);
 }
 
 function decodeBootstrapRegister(o) {
-  return { from: str(o && o.from), nick: str(o && o.nick) };
+  return { from: str(o && o.from), nick: str(o && o.nick), members: str(o && o.members), key: decodeKeyState(o && o.key), seed: str(o && o.seed) };
 }
 
 function encodeBootstrapDiscover(r) {
@@ -593,15 +772,38 @@ function decodeBootstrapPeer(o) {
 // its packets leave by. Only the host is dependable, because a stream is
 // dialled from an ephemeral source port.
 function encodeBootstrapRoster(r) {
-  return withOmitEmpty({ peers: r.peers.map(encodeBootstrapPeer), seen_at: r.seenAt || '' }, ['seen_at']);
+  return withOmitEmpty({ peers: r.peers.map(encodeBootstrapPeer), seen_at: r.seenAt || '', refused: r.refused || '' }, ['seen_at', 'refused']);
 }
 
 function decodeBootstrapRoster(o) {
-  return { peers: list(o && o.peers).map(decodeBootstrapPeer), seenAt: str(o && o.seen_at) };
+  return { peers: list(o && o.peers).map(decodeBootstrapPeer), seenAt: str(o && o.seen_at), refused: str(o && o.refused) };
 }
 
 module.exports = {
   CAP_TREE,
+  CAP_SEALED,
+  CAP_SIGNED,
+  CAP_HISTORY,
+  CAP_CONFIRM,
+  CAP_MAPS,
+  CAP_RULES,
+  CAP_PRIVATE,
+  CAP_KEYS,
+  Confirm,
+  encodeConfirm,
+  decodeConfirm,
+  encodeConfirmed,
+  decodeConfirmed,
+  MAX_CHAT_HISTORY,
+  STATE_CHUNK_ENTRIES,
+  STATE_CHUNK_BYTES,
+  LARGE_FILE_BYTES,
+  encodeRule,
+  encodePrivate,
+  decodePrivate,
+  decodeRule,
+  encodeMembers,
+  decodeMembers,
   TREE_DEPTH,
   TREE_LEAF_KEYS,
   encodeTreeDigest,
@@ -647,6 +849,15 @@ module.exports = {
   decodeStateResponse,
   encodePeerGossip,
   decodePeerGossip,
+  encodeKeys,
+  decodeKeys,
+  encodeJoin,
+  decodeJoin,
+  encodeJoined,
+  decodeJoined,
+  encodeRendezvous,
+  decodeRendezvous,
+  decodeKeyRecord,
   encodeHello,
   decodeHello,
   encodeGoodbye,

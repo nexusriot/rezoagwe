@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {Journal,syncDir}=require('./journal');
+const { Vault, Kind, LockedError, isSealed, HEADER_LEN } = require('./vault');
 
 /** A failed save is tried again after this long, doubling up to the limit. */
 const RETRY_FIRST_MS = 1000;
@@ -22,9 +23,15 @@ const RETRY_LIMIT_MS = 60_000;
 class Persister {
   constructor(filePath, opts = {}) {
     this.path = filePath;
-    this.journal=new Journal(filePath,opts.durability||'snapshot');
+    this.vault = opts.vault || new Vault();
+    this.kind = opts.kind || Kind.STATE;
+    this.journal=new Journal(filePath,opts.durability||'snapshot',this.vault);
+    /** Saved before the state, as part of every save: what the state does not hold. */
+    this.also = null;
     this.lastGen = 0;
-    this.health = { mode: this.journal.mode, durable: false, lastDurableMs: 0, enabled: true, pending: false, lastSuccessMs: 0, error: '', recoveryFile: '' };
+    this.savedGen = 0;
+    this.waiters = [];
+    this.health = { mode: this.journal.mode, encrypted: this.vault.seals, durable: false, lastDurableMs: 0, enabled: true, pending: false, lastSuccessMs: 0, error: '', recoveryFile: '' };
     this.blocked = false;
     this.onError = opts.onError || (() => {});
     this.pending = null;
@@ -36,17 +43,32 @@ class Persister {
     this.failed = null;
   }
 
-  /** Reads the persisted state; null when the file does not exist yet. Throws on a corrupt file. */
+  /** Whether part of what was loaded is not encrypted the way it would be now. */
+  get rewrite() { return this.journal.rewrite; }
+
+  /**
+   * Reads the persisted state; null when the file does not exist yet. Throws on a
+   * corrupt file, which is set aside, and on a locked one, which is left alone.
+   */
   load() {
     let raw;
     try {
-      raw = fs.readFileSync(this.path, 'utf8');
+      raw = fs.readFileSync(this.path);
     } catch (e) {
       if (e.code === 'ENOENT') return this.replay(null);
       this.protect(e);
       throw e;
     }
-    let parsed;try { parsed=JSON.parse(raw); } catch (e) { this.protect(e); throw e; }
+    let parsed;
+    try {
+      const { plain, current } = this.vault.open(this.kind, raw);
+      parsed = JSON.parse(plain.toString('utf8'));
+      if (!current) this.journal.rewrite = true;
+    } catch (e) {
+      if (e instanceof LockedError) this.block(e);
+      else this.protect(e);
+      throw e;
+    }
     return this.replay(parsed);
   }
 
@@ -55,7 +77,9 @@ class Persister {
    * while one is in flight only the newest request is kept, since a snapshot
    * that has already been superseded is never worth the disk it would cost.
    */
-  replay(state) {try{return this.journal.load(state);}catch(e){this.blocked=true;this.health.error=e.message;throw e;}}
+  replay(state) {try{return this.journal.load(state);}catch(e){this.block(e);throw e;}}
+
+  block(e) { this.blocked = true; this.health.error = e.message; }
 
   /** state may be a function, called when the write starts: see drain. */
   save(gen, state) {
@@ -77,9 +101,13 @@ class Persister {
         // Built here, not at the call: a snapshot is the whole store, and one
         // per mutation made merging N entries cost N times the store — on the
         // main process, with the window frozen while it ran.
+        const gen = this.lastGen;
         const state = typeof queued === 'function' ? queued() : queued;
+        if (this.also) await this.also();
         await this.journal.save(state,s=>this.writeAtomic(s));
         this.health.lastSuccessMs = Date.now();
+        this.savedGen = Math.max(this.savedGen, gen);
+        this.settle(null);
         this.health.error = '';
         this.retryMs = this.retryFirstMs;
         this.failed = null;
@@ -90,10 +118,33 @@ class Persister {
         this.health.error = e.message;
         this.onError(e);
         this.failed = queued;
+        this.settle(e);
         if (!this.queued) this.retryLater();
       }
     }
     this.pending = null;
+  }
+
+  /** Whether what is saved would survive a power cut. */
+  get syncs() { return this.journal.mode === 'journal-sync'; }
+
+  settle(error) {
+    const waiting = this.waiters;
+    this.waiters = [];
+    for (const w of waiting) {
+      if (error) w.reject(error);
+      else if (w.gen <= this.savedGen) w.resolve();
+      else this.waiters.push(w);
+    }
+  }
+
+  /** Resolves once everything up to a generation is in the file, and rejects if saving it fails. */
+  async saved(gen) {
+    if (this.blocked) throw new Error(this.health.error);
+    if (gen <= this.savedGen) return;
+    const done = new Promise((resolve, reject) => { this.waiters.push({ gen, resolve, reject }); });
+    this.retryNow();
+    await done;
   }
 
   retryNow() {
@@ -125,7 +176,7 @@ class Persister {
     const dir = path.dirname(this.path);
     if (dir) await fs.promises.mkdir(dir, { recursive: true });
     const tmp = `${this.path}.tmp`;
-    await fs.promises.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    await fs.promises.writeFile(tmp, this.vault.seal(this.kind, Buffer.from(JSON.stringify(state, null, 2))), { mode: 0o600 });
     // Rename is atomic on the same filesystem: a reader sees either the old file
     // or the fully written new one, never a truncated write.
     if(this.journal.mode==='journal-sync'){const f=await fs.promises.open(tmp,'r+');try{await f.sync();}finally{await f.close();}}
@@ -140,4 +191,19 @@ class Persister {
   }
 }
 
-module.exports = { Persister };
+/** Whether a vault has the key of a state file and its journal. Reads only. */
+function opensFile(file, vault) {
+  const has = (data) => {
+    try {
+      if (isSealed(data)) vault.key(data.subarray(0, HEADER_LEN));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const read = (name) => { try { return fs.readFileSync(name); } catch { return Buffer.alloc(0); } };
+  const lines = (name) => read(name).toString('latin1').split('\n').every((line) => has(Buffer.from(line, 'base64')));
+  return has(read(file)) && has(read(`${file}.members`)) && lines(`${file}.wal`) && lines(`${file}.chat`);
+}
+
+module.exports = { Persister, opensFile };

@@ -1,6 +1,7 @@
 package com.nexusriot.rezoagwe
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.nexusriot.rezoagwe.core.Runtime
 import com.nexusriot.rezoagwe.service.NodeService
+import com.nexusriot.rezoagwe.service.NoticePoster
 import com.nexusriot.rezoagwe.ui.RezoagweApp
 import com.nexusriot.rezoagwe.ui.theme.RezoagweTheme
 
@@ -24,6 +26,7 @@ class MainActivity : ComponentActivity() {
         // here means every API level gets the same insets, which the UI pads for.
         enableEdgeToEdge()
         Runtime.init(this)
+        if (savedInstanceState == null) take(intent)
         resumeWantedRoles()
         askForNotifications()
         setContent {
@@ -31,6 +34,34 @@ class MainActivity : ComponentActivity() {
                 RezoagweApp()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Runtime.watched = true
+        NoticePoster.clear(this)
+    }
+
+    override fun onStop() {
+        Runtime.watched = false
+        super.onStop()
+    }
+
+    private fun take(intent: Intent?) {
+        takeInvitation(intent)
+        intent?.getStringExtra(NoticePoster.EXTRA_SCREEN)?.let(Runtime::askForScreen)
+    }
+
+    /** An invitation is a link, so a camera that reads its code opens this app with it. The app asks before it uses one. */
+    private fun takeInvitation(intent: Intent?) {
+        val link = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        // From the list of recent apps the same one comes again.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) Runtime.offerInvitation(link)
     }
 
     /**

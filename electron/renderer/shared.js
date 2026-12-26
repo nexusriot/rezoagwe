@@ -106,6 +106,26 @@
     return new Date(unixSeconds * 1000).toTimeString().slice(0, 8);
   }
 
+  /** For a history, where the time alone does not say which day. */
+  function formatDateTime(unixSeconds) {
+    if (!unixSeconds) return '--';
+    const d = new Date(unixSeconds * 1000);
+    const two = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+  }
+
+  const LARGE_FILE_HINT = 'Every node keeps a copy of this file, in memory and on disk. Store it anyway.';
+
+  /** Who has saved a value, a line each, the count first. */
+  function describeConfirmation(c) {
+    if (!c) return ['There is no such key any more.'];
+    if (!c.peers.length) return ['No other node is connected, so only this one has it.'];
+    const good = { saved: 'saved it', synced: 'saved it, and it would survive a power cut' };
+    const count = c.wanted > 0 && !c.ok ? `Only ${c.confirmed} of ${c.wanted}` : `${c.confirmed}`;
+    return [`${count} other node(s) saved it${c.superseded ? '; one has a newer value already' : ''}`,
+      ...c.peers.map((p) => `${p.nick || p.addr}: ${p.reason || good[p.state] || p.state}`)];
+  }
+
   /** Colours a sender consistently, so the same peer keeps its tint across screens. */
   const PALETTE = [
     '#e57373', '#81c784', '#64b5f6', '#ba68c8',
@@ -161,6 +181,31 @@
     return `${displayValue(u.value)} · ${expiry}`;
   }
 
+  const RESTORE_STATUS = {
+    rewritten: 'written', changed: 'skipped', refused: 'refused', pending: 'waiting', 'not-attempted': 'not attempted',
+  };
+
+  /** How a restore job stands. Local writes and replica agreement are separate facts. */
+  function describeRestoreJob(j) {
+    if (j.state === 'running') {
+      if (j.phase === 'preparing') return 'Asking peers for their versions…';
+      if (j.phase === 'comparing') return `Wrote ${j.restored} of ${j.total} keys. Comparing replicas…`;
+      return `${j.processed} of ${j.total} keys`;
+    }
+    const parts = [`${j.restored} of ${j.total} keys written on this node`];
+    if (j.changed) parts.push(`${j.changed} skipped because they changed since the preview`);
+    if (j.refused) parts.push(`${j.refused} refused`);
+    if (j.notAttempted) parts.push(`${j.notAttempted} not attempted`);
+    const start = { cancelled: 'Cancelled. ', failed: `Failed: ${j.error}. ` }[j.state] || '';
+    let peers = '';
+    if (j.state === 'done') {
+      if (j.error) peers = ` Note: ${j.error}.`;
+      else if (!j.peers) peers = ' No peers were connected to compare with.';
+      else peers = j.converged ? ' Every peer agrees.' : ' Not every peer agrees yet; run a consistency check later.';
+    }
+    return `${start}${parts.join('; ')}.${peers}`;
+  }
+
   /**
    * What to tell someone before new storage limits take effect, or '' when
    * there is nothing they need to weigh.
@@ -184,6 +229,102 @@
       lines.push(`Limits not known for: ${p.unknown.join(', ')}.`);
     }
     return lines.join('\n\n');
+  }
+
+  const BACKUP_PASSWORD_HINT = 'Enter its password, or the storage key if a node wrote it as a snapshot.';
+
+  /** What the peers screen says about membership, a line each. */
+  function describeMembers(o) {
+    if (!o.managed) {
+      return o.invited
+        ? [`Other nodes only talk to members that an administrator approved. If ${o.invited} is one you trust, enter it `
+          + 'under Administrators in Settings.']
+        : ['No administrator is set, so everybody with the pre-shared key belongs. To approve nodes one by one, enter '
+          + 'an administrator’s member id in the settings of every node, or "self" on that node.'];
+    }
+    const out = [{
+      '': 'This node is waiting to be approved. Give an administrator its member id.',
+      admin: 'This node is an administrator. Compare a member id with what that node shows before you approve it.',
+      writer: 'This node is a member.',
+      reader: 'This node is a read-only member: it can read and chat.',
+      rendezvous: 'An administrator approved this node as a rendezvous, so nothing is sent to it.',
+      removed: 'An administrator removed this node.',
+    }[o.role]];
+    return out;
+  }
+
+  /** How far a change of the pre-shared key has come, in lines. */
+  function describeKey(k) {
+    if (!k.seq) return [`It was never changed here. Fingerprint ${k.id}.`];
+    const why = (b) => (b.rendezvous ? 'a rendezvous that has not said that it has it' : b.old ? 'its version cannot take it; upgrade it' : 'not yet');
+    return [
+      `Changed ${k.seq} time(s), last on ${new Date(k.at * 1000).toLocaleString()}. Fingerprint ${k.id}.`,
+      ...k.behind.map((b) => `Without the new key: ${b.nick || b.addr} (${why(b)}).`),
+      ...(k.away.length ? [`Not here, and given the key when they return: ${k.away.join(', ')}.`] : []),
+    ];
+  }
+
+  function describeInvite(i, nowMs) {
+    if (i.used) return `used by ${i.nick || i.member}`;
+    return i.expires * 1000 > nowMs ? `for a ${i.role}, open until ${new Date(i.expires * 1000).toLocaleString()}` : 'expired';
+  }
+
+  /** Who a value is from, as engine.signature gives it. */
+  /** What choosing the readers of a prefix did. */
+  function describeReaders(off, r) {
+    const out = [off ? `${r.rewritten} value(s) decrypted.` : `${r.rewritten} value(s) encrypted.`];
+    if (r.typed) out.push(`${r.typed} counter(s), sets or maps there stay readable for everybody.`);
+    if (r.failed) out.push(`${r.failed} value(s) stay as they were, first ${r.failure}.`);
+    return out.join(' ');
+  }
+
+  /** The value of a key as a list shows it. */
+  function entryValue(e) {
+    return e.private === 'locked' ? '(private: this node is not one of its readers)' : displayValue(e.value) + (e.truncated ? ' …' : '');
+  }
+
+  function describeSignature(s) {
+    return `${signedBy(s)}${s.writers ? ` Only ${s.writers} may change this key.` : ''}${s.readers ? ` Only ${s.readers} can read its values.` : ''}`;
+  }
+
+  function signedBy(s) {
+    if (!s.member) return 'The current version is not signed.';
+    if (s.barred) return `The current version is signed by ${s.nick || 'a member'} (member ${s.member}), who may not change this key, so other nodes do not take it.`;
+    if (!s.proven) return `The current version is signed by ${s.member}, who is not a known member.`;
+    return `The current version is signed by ${s.nick || 'a member'} (member ${s.member}).`;
+  }
+
+  /**
+   * The write rule a form stands for: { writers }, or { error } when it names nobody.
+   * mode is some, admins or anyone.
+   */
+  function ruleOf(mode, chosen) {
+    if (mode === 'anyone') return { writers: ['*'] };
+    if (mode === 'admins') return { writers: [] };
+    return chosen.length ? { writers: chosen } : { error: 'Choose at least one member.' };
+  }
+
+  const describePrefix = (prefix) => (prefix ? `keys that start with "${prefix}"` : 'every key');
+
+  /** What the settings screen says about stored data, a line each. */
+  function describeStorage(s) {
+    const out = [];
+    if (s.locked) out.push(`Locked: ${s.locked}. Nothing was changed. Stop both services to unlock it.`);
+    if (s.unreadablePsk) {
+      out.push("The pre-shared key could not be read from this system's secret storage. Unlock that and start the node, "
+        + 'or type the key again.');
+    }
+    if (!s.available) {
+      out.push('This system has no secret storage (on Linux, a running keyring), so the pre-shared key is kept readable '
+        + 'in the settings file and stored data cannot be encrypted.');
+      return out;
+    }
+    out.push("The pre-shared key is kept in this system's secret storage.");
+    out.push(s.encrypted
+      ? "Keys, values, chat and the rendezvous roster are stored encrypted, with a key kept in this system's secret "
+        + 'storage. Copy the recovery key: without either, the files cannot be opened, and only other nodes can refill this one.'
+      : 'Stored data can be read by anyone who can read this account’s files.');
+    return out;
   }
 
   function settingsNotKept(typed, stored) {
@@ -211,13 +352,21 @@
     displayValue,
     formatBytes,
     formatTime,
+    formatDateTime,
+    LARGE_FILE_HINT,
+    describeConfirmation,
     colorFor,
     statusLabel,
     ttlRemaining,
     isStale,
     settingsNotKept,
+    BACKUP_PASSWORD_HINT,
+    describeStorage,
+    describeMembers, describeKey, describeInvite, describeSignature, describeReaders, entryValue, ruleOf, describePrefix,
     describeLimits,
     describeRestoreSide,
+    describeRestoreJob,
+    RESTORE_STATUS,
     STALE_AFTER_MS,
     FINGERPRINT_BUCKETS,
     PALETTE,

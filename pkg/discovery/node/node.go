@@ -13,15 +13,19 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/nexusriot/rezoagwe/pkg/discovery/mdns"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
+	"github.com/nexusriot/rezoagwe/pkg/hooks"
+	"github.com/nexusriot/rezoagwe/pkg/members"
 	"github.com/nexusriot/rezoagwe/pkg/metrics"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 	"github.com/nexusriot/rezoagwe/pkg/transport"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // activityRing bounds the in-memory replication activity feed. It is a live
@@ -47,9 +51,14 @@ func (NopEvents) ActivityChanged() {}
 
 // Config describes a node. Zero-valued durations and sizes take their defaults.
 type Config struct {
-	Durability     string
+	Durability string
+	// ChatHistory is how many lines of chat are kept beyond the recent ones.
+	ChatHistory    int
 	BootstrapAddrs []string
-	NodeAddr       string
+	// DefaultSeeds are used when there are neither BootstrapAddrs nor seeds that
+	// came with an invitation.
+	DefaultSeeds []string
+	NodeAddr     string
 	// AdvertiseAddr is the address peers are told to reach this node at. Empty
 	// means "whatever NodeAddr says", which is right on one machine and wrong
 	// on a LAN: a node bound to ":3137" advertises ":3137", and every peer
@@ -59,6 +68,17 @@ type Config struct {
 	DataPath      string
 	PSK           string
 	Cluster       string
+	// AcceptPSKs are other keys whose packets are accepted, for moving a
+	// running cluster to a new one.
+	AcceptPSKs []string
+	// AllowUnencrypted also talks to nodes from before encryption, while a
+	// cluster is being upgraded.
+	AllowUnencrypted bool
+	// Admins are the member ids whose decisions about members count, or
+	// members.Self. Without any, whoever has the PSK belongs.
+	Admins []string
+	// Vault encrypts what is stored: state and snapshots. Nil stores it as it is.
+	Vault *vault.Vault
 	// Version is what the binary reports, carried so a diagnostics report says
 	// which build produced it.
 	Version string
@@ -84,6 +104,10 @@ type Config struct {
 	MaxPush     int
 	MaxPull     int
 
+	// RepairRate is the most bytes a second anti-entropy may send, all peers
+	// together, so that it leaves room on a slow link. Zero is no limit.
+	RepairRate int
+
 	// Limits bound what the store will hold. The zero value is unbounded.
 	Limits model.Limits
 
@@ -94,9 +118,22 @@ type Config struct {
 	// single-LAN cluster forms with no seeds configured at all.
 	MDNS bool
 
+	// Hooks are what to run when keys change.
+	Hooks []hooks.Hook
+
 	// Transport is injectable so tests can run a whole cluster in memory over a
 	// lossy network. Nil means real UDP + TCP on NodeAddr.
 	Transport transport.Transport
+
+	// keys are the stored pre-shared keys (saved).
+	keys *members.Keys
+}
+
+func (c *Config) codec(self *pb.Identity, managed bool) *pb.Codec {
+	return pb.NewCodecWith(pb.CodecOptions{
+		PSK: c.PSK, Cluster: c.Cluster, Accept: c.AcceptPSKs, AllowUnencrypted: c.AllowUnencrypted,
+		Identity: self, AlwaysSign: managed,
+	})
 }
 
 func (c *Config) applyDefaults() {
@@ -168,21 +205,32 @@ func unspecifiedHost(host string) bool {
 type Node struct {
 	// streams caps concurrent inbound stream handlers (transport.MaxInboundStreams).
 	streams    transport.StreamLimiter
-	bulk       chan repairJob
+	repairs    *repairQueues
 	limitsMu   sync.Mutex
 	peerLimits map[string]pb.StoreLimits
 	// peerTrees names the peers that said they understand KindTree.
 	peerTrees map[string]bool
+	// peerCaps are the optional features each peer said it has.
+	peerCaps map[string]map[string]bool
+	// peerLists are the hashes of the member lists peers go by.
+	peerLists map[string]string
 
 	repairMu    sync.Mutex
 	repairPlans map[string]RepairPlan
-	cfg         Config
-	Model       *model.Model
-	Metrics     *metrics.Metrics
+
+	restoreMu   sync.Mutex
+	restoreJobs []*restoreJob
+
+	cfg     Config
+	Model   *model.Model
+	Members *members.List
+	Metrics *metrics.Metrics
 
 	codec *pb.Codec
 	tr    transport.Transport
 	ev    Events
+	// changes is ev, for Follow.
+	changes *changes
 
 	startedAt time.Time
 
@@ -235,6 +283,10 @@ type Node struct {
 	watchEpoch   string
 	watchHistory []model.KVEvent
 	watchBytes   int
+	// resumedAt is the event the last run ended with (watchfile.go).
+	resumedAt    uint64
+	hooks        *hooks.Runner
+	hooksPending map[string][]hooks.Change
 
 	// mdns is nil unless LAN discovery is enabled.
 	mdns *mdns.Server
@@ -242,10 +294,20 @@ type Node struct {
 	// seen is where a rendezvous service last saw this node's packets come
 	// from, which is the one fact about a node that it cannot observe itself.
 	seen seenAt
+
+	// key is what this node says about its pre-shared key, and keyMu makes changes
+	// of it follow each other.
+	key   atomic.Pointer[pb.KeyState]
+	keyMu sync.Mutex
+
+	// refused is why the rendezvous that answered last gave no roster.
+	refusedMu sync.Mutex
+	refused   string
 }
 
 // New builds a node. It does not touch the network until Start.
 func New(cfg Config, ev Events) (*Node, error) {
+	cfg = cfg.saved()
 	cfg.applyDefaults()
 	// time.NewTicker panics on a non-positive interval, and in TUI mode that
 	// panic also left the terminal unusable.
@@ -254,6 +316,12 @@ func New(cfg Config, ev Events) (*Node, error) {
 	}
 	if cfg.TombstoneTTL < 0 {
 		return nil, fmt.Errorf("tombstone TTL must not be negative, got %s", cfg.TombstoneTTL)
+	}
+	if cfg.RepairRate < 0 {
+		return nil, fmt.Errorf("repair rate must not be negative, got %d", cfg.RepairRate)
+	}
+	if cfg.ChatHistory < 0 || cfg.ChatHistory > pb.MaxChatHistory {
+		return nil, fmt.Errorf("chat history must be 0 to %d lines, got %d", pb.MaxChatHistory, cfg.ChatHistory)
 	}
 	if cfg.Durability != "" && !model.ValidDurability(cfg.Durability) {
 		return nil, fmt.Errorf("invalid durability mode %q", cfg.Durability)
@@ -269,24 +337,45 @@ func New(cfg Config, ev Events) (*Node, error) {
 		}
 		tr = udp
 	}
-	m := model.NewModel(model.Config{
+	m, err := model.Open(model.Config{
 		BootstrapAddrs: cfg.BootstrapAddrs,
 		NodeAddr:       cfg.NodeAddr,
 		AdvertiseAddr:  cfg.AdvertiseAddr,
 		Nick:           cfg.Nick,
 		DataPath:       cfg.DataPath,
 		Durability:     cfg.Durability,
+		ChatHistory:    cfg.ChatHistory,
+		Vault:          cfg.Vault,
 	})
+	if err != nil {
+		tr.Close()
+		return nil, err
+	}
+	list, err := openMembers(cfg, m)
+	if err != nil {
+		m.Close()
+		tr.Close()
+		return nil, err
+	}
+	m.Store.SetWriteGuard(list.CheckKey)
+	m.Store.SetSigner(func(u *pb.KVUpdate) { list.Identity().SignValue(cfg.Cluster, u) })
+	m.Store.SetPrivacy(list)
 	m.Store.SetLimits(cfg.Limits)
+	m.Store.SetTextOnly(cfg.AllowUnencrypted)
+	fan := &changes{front: ev, followers: map[*Follower]struct{}{}}
 	n := &Node{
-		bulk: make(chan repairJob, 16), peerLimits: make(map[string]pb.StoreLimits),
+		repairs: newRepairQueues(cfg.RepairRate), peerLimits: make(map[string]pb.StoreLimits),
 		peerTrees:  make(map[string]bool),
+		peerLists:  make(map[string]string),
+		peerCaps:   make(map[string]map[string]bool),
 		cfg:        cfg,
 		Model:      m,
+		Members:    list,
 		Metrics:    metrics.New(),
-		codec:      pb.NewCodec(cfg.PSK, cfg.Cluster),
+		codec:      cfg.codec(list.Identity(), list.Managed()),
 		tr:         tr,
-		ev:         ev,
+		ev:         fan,
+		changes:    fan,
 		startedAt:  time.Now(),
 		stop:       make(chan struct{}),
 		streams:    transport.NewStreamLimiter(transport.MaxInboundStreams),
@@ -298,20 +387,27 @@ func New(cfg Config, ev Events) (*Node, error) {
 		chatSeq:    m.ChatSeq(),
 		watchers:   make(map[uint64]*Watcher),
 	}
+	n.useKeys()
+	n.hooksPending = n.resumeWatches()
+	if len(cfg.Hooks) > 0 {
+		n.hooks = hooks.New(cfg.Hooks, n.hookEvent, n.logActivity)
+	}
 	m.Store.SetOnMutate(n.publishMutations)
+	n.rulesChanged()
 	// The log on disk knows how far each author had got. Without this the
 	// tracker starts blank and the first line from any author sets a fresh
 	// baseline, so anything said while this node was down is lost in silence.
 	n.chatGaps.Seed(m.ChatLog())
 	n.Metrics.SetGauges(func() metrics.Gauges {
 		return metrics.Gauges{
-			Peers:      len(n.Model.GetNodes()),
-			Keys:       n.Model.Store.Len(),
-			Tombstones: n.Model.Store.Tombstones(),
-			ValueBytes: n.Model.Store.ValueBytes(),
-			Clock:      n.Model.Store.Clock(),
-			UptimeSec:  int64(n.Uptime().Seconds()),
-			Watchers:   n.WatcherCount(),
+			Peers:        len(n.Model.GetNodes()),
+			Keys:         n.Model.Store.Len(),
+			Tombstones:   n.Model.Store.Tombstones(),
+			ValueBytes:   n.Model.Store.ValueBytes(),
+			Clock:        n.Model.Store.Clock(),
+			UptimeSec:    int64(n.Uptime().Seconds()),
+			Watchers:     n.WatcherCount(),
+			RepairQueued: n.repairs.queued(),
 		}
 	})
 	return n, nil
@@ -336,14 +432,13 @@ func (n *Node) Cluster() string { return n.cfg.Cluster }
 // "joining" independently controllable, which is what lets a test wire a
 // cluster up by hand.
 func (n *Node) Start() {
-	n.loop(n.repairWorker)
-	n.loop(n.repairWorker)
 	n.loop(n.packetLoop)
 	n.loop(n.streamLoop)
 	n.loop(n.gossipLoop)
 	n.loop(n.heartbeatLoop)
 	n.loop(n.evictLoop)
 	n.loop(n.sweepLoop)
+	n.startHooks()
 	if n.cfg.Snapshot.Dir != "" {
 		n.loop(n.snapshotLoop)
 	}
@@ -373,11 +468,20 @@ func (n *Node) Stop() {
 		// peers learn of the departure immediately instead of waiting out the
 		// eviction timeout.
 		n.broadcast(pb.KindGoodbye, pb.Goodbye{From: n.cfg.AdvertiseAddr, Nick: n.Model.Nick()})
+		n.Members.KeepContacts(n.Model.GossipPeers(n.cfg.EvictThreshold))
+		n.restoreMu.Lock()
 		close(n.stop)
+		n.restoreMu.Unlock()
+		n.repairs.close()
 		n.tr.Close()
 		n.wg.Wait()
+		if n.hooks != nil {
+			n.hooks.Stop()
+		}
 		// Last, so nothing written during shutdown is lost to the debounce.
 		n.Model.Close()
+		n.keepWatches()
+		n.Members.Flush()
 	})
 }
 
@@ -385,17 +489,28 @@ func (n *Node) Stop() {
 func (n *Node) join() {
 	n.registerWithBootstrap()
 	n.discoverFromBootstrap()
+	n.lookUpContacts()
 	n.helloAllPeers()
 	n.requestStateFromPeers()
 }
 
 func (n *Node) send(addr string, kind pb.MessageKind, v interface{}) {
-	pkt, err := n.codec.Encode(kind, v)
+	for _, pkt := range n.framesFor(n.codec.Message(kind, v), addr, kind) {
+		n.sendRaw(addr, kind, pkt)
+	}
+}
+
+// framesFor is what to send one peer so that it understands the message. It is
+// one frame unless nodes from before encryption are allowed.
+func (n *Node) framesFor(m *pb.Message, addr string, kind pb.MessageKind) [][]byte {
+	if !n.maySend(addr, kind) {
+		return nil
+	}
+	pkts, err := m.Frames(model.NormalizeAddr(addr))
 	if err != nil {
 		log.Errorf("encode %s: %s", kind, err)
-		return
 	}
-	n.sendRaw(addr, kind, pkt)
+	return pkts
 }
 
 func (n *Node) sendRaw(addr string, kind pb.MessageKind, pkt []byte) {
@@ -445,15 +560,23 @@ func (n *Node) sendStream(addr string, kind pb.MessageKind, pkt []byte) bool {
 	return true
 }
 
-// broadcast sends one encoded packet to every known peer. Encoding once means
-// every peer sees the same nonce, which is harmless: the replay cache is
-// per-receiver, and a receiver still rejects a genuine duplicate.
+// broadcast sends one message to every known peer.
 func (n *Node) broadcast(kind pb.MessageKind, v interface{}) {
-	pkt, err := n.codec.Encode(kind, v)
-	if err != nil {
-		log.Errorf("encode %s: %s", kind, err)
-		return
+	m := n.codec.Message(kind, v)
+	type delivery struct {
+		addr string
+		pkt  []byte
 	}
+	var out []delivery
+	large := false
+	n.Model.Nodes.Range(func(key, _ interface{}) bool {
+		addr := key.(string)
+		for _, pkt := range n.framesFor(m, addr, kind) {
+			out = append(out, delivery{addr, pkt})
+			large = large || len(pkt) > transport.MaxDatagramPayload
+		}
+		return true
+	})
 	// A packet that has to travel by stream costs a TCP dial per peer, and an
 	// unreachable peer costs the whole dial timeout. Sent in turn, a handful
 	// of dead peers would block the caller — and the gossip loop behind it —
@@ -461,24 +584,19 @@ func (n *Node) broadcast(kind pb.MessageKind, v interface{}) {
 	// packet fans out at once and the wait is one timeout instead of N.
 	// Datagrams stay in line: they never block, and a goroutine apiece would
 	// be churn for nothing.
-	if len(pkt) > transport.MaxDatagramPayload {
-		var wg sync.WaitGroup
-		n.Model.Nodes.Range(func(key, _ interface{}) bool {
-			addr := key.(string)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				n.sendRaw(addr, kind, pkt)
-			}()
-			return true
-		})
-		wg.Wait()
-		return
+	var wg sync.WaitGroup
+	for _, d := range out {
+		if !large {
+			n.sendRaw(d.addr, kind, d.pkt)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.sendRaw(d.addr, kind, d.pkt)
+		}()
 	}
-	n.Model.Nodes.Range(func(key, _ interface{}) bool {
-		n.sendRaw(key.(string), kind, pkt)
-		return true
-	})
+	wg.Wait()
 }
 
 // randomPeer returns a random known peer, or "" when the node is alone.
@@ -498,7 +616,12 @@ func (n *Node) helloMessage() pb.Hello {
 		From: n.cfg.AdvertiseAddr, Nick: n.Model.Nick(), ID: n.Model.NodeID,
 		ChatSeq: n.Model.ChatSeq(),
 		Limits:  &pb.StoreLimits{MaxValueBytes: n.cfg.Limits.MaxValueBytes, MaxKeys: n.cfg.Limits.MaxKeys},
-		Caps:    []string{pb.CapTree},
+		Caps:    []string{pb.CapTree, pb.CapSealed, pb.CapSigned, pb.CapHistory, pb.CapConfirm, pb.CapMaps, pb.CapRules, pb.CapKeys, pb.CapPrivate},
+		Members: n.Members.Hash(),
+		Rules:   n.Members.RuleHash(),
+		Private: n.Members.PrivateHash(),
+		Session: n.codec.SessionKey(),
+		Key:     n.keyState(),
 	}
 }
 
@@ -577,8 +700,10 @@ func (n *Node) heartbeatLoop() {
 			// its packet — re-ask bootstrap.
 			if len(n.Model.GetNodes()) == 0 {
 				n.discoverFromBootstrap()
+				n.lookUpContacts()
 			}
 			n.helloAllPeers()
+			n.Members.Flush()
 		}
 	}
 }
@@ -628,6 +753,9 @@ func (n *Node) sweepLoop() {
 		}
 	}
 }
+
+// Note puts a line into the activity feed for the person at this node.
+func (n *Node) Note(format string, args ...interface{}) { n.logActivity(format, args...) }
 
 // logActivity records a line in the replication activity feed.
 func (n *Node) logActivity(format string, args ...interface{}) {

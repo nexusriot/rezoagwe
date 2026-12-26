@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -19,9 +21,11 @@ import (
 //
 //	counter  [["node",added,removed],…]
 //	set      [[["node",seen],…],[["element",[["node",dot],…]],…]]
+//	map      [["field",count,"node","value"],…], with null for a removed field
 const (
 	TypeCounter = "counter"
 	TypeSet     = "set"
+	TypeMap     = "map"
 )
 
 // MaxTypedCount bounds every number in a typed state: 2^53-1, the largest
@@ -43,6 +47,8 @@ func TypeRank(t string) int {
 		return 1
 	case TypeSet:
 		return 2
+	case TypeMap:
+		return 3
 	}
 	return -1
 }
@@ -62,6 +68,12 @@ func NormalizeTyped(typ, state string) (string, error) {
 			return "", err
 		}
 		return s.encode(), nil
+	case TypeMap:
+		m, err := parseMap(state)
+		if err != nil {
+			return "", err
+		}
+		return m.encode(), nil
 	}
 	return "", fmt.Errorf("%w: unknown type %q", ErrBadTypedState, typ)
 }
@@ -94,12 +106,28 @@ func MergeTyped(typ, a, b string) (string, error) {
 			return "", err
 		}
 		return mergeSets(x, y).encode(), nil
+	case TypeMap:
+		x, err := parseMap(a)
+		if err != nil {
+			return "", err
+		}
+		y, err := parseMap(b)
+		if err != nil {
+			return "", err
+		}
+		for name, f := range y {
+			if mine, ok := x[name]; !ok || f.over(mine) {
+				x[name] = f
+			}
+		}
+		return x.encode(), nil
 	}
 	return "", fmt.Errorf("%w: unknown type %q", ErrBadTypedState, typ)
 }
 
-// RenderTyped is what a reader sees: a counter's total in decimal, or a set's
-// elements as a JSON array sorted by code point. An ordinary value is itself.
+// RenderTyped is what a reader sees: a counter's total in decimal, a set's
+// elements as a JSON array, or a map's fields as a JSON object, both sorted by
+// code point. An ordinary value is itself.
 func RenderTyped(typ, state string) string {
 	switch typ {
 	case TypeCounter:
@@ -127,6 +155,26 @@ func RenderTyped(typ, state string) string {
 			quote(&b, elem)
 		}
 		b.WriteByte(']')
+		return b.String()
+	case TypeMap:
+		m, err := parseMap(state)
+		if err != nil {
+			return ""
+		}
+		var b strings.Builder
+		b.WriteByte('{')
+		for _, name := range sortedKeys(m) {
+			if m[name].value == nil {
+				continue
+			}
+			if b.Len() > 1 {
+				b.WriteByte(',')
+			}
+			quote(&b, name)
+			b.WriteByte(':')
+			quote(&b, *m[name].value)
+		}
+		b.WriteByte('}')
 		return b.String()
 	}
 	return state
@@ -181,7 +229,67 @@ func RemoveFromSet(state, elem string) (string, bool, error) {
 	return s.encode(), true, nil
 }
 
-// counter is node → [added, removed]. Only that node ever raises its own pair.
+// SetField gives a field of a map a value, as node.
+func SetField(state, node, name, value string) (string, error) {
+	m, err := parseMap(state)
+	if err != nil {
+		return "", err
+	}
+	count, err := m.next()
+	if err != nil {
+		return "", err
+	}
+	m[name] = field{count, node, &value}
+	return m.encode(), nil
+}
+
+// RemoveField removes a field, reporting whether it was present. What is left of
+// it says when, so that an older write that is still under way does not bring it
+// back.
+func RemoveField(state, node, name string) (string, bool, error) {
+	m, err := parseMap(state)
+	if err != nil {
+		return "", false, err
+	}
+	if m[name].value == nil {
+		return state, false, nil
+	}
+	count, err := m.next()
+	if err != nil {
+		return "", false, err
+	}
+	m[name] = field{count, node, nil}
+	return m.encode(), true, nil
+}
+
+// TypedAhead reports whether state counts further for one writer than mine does.
+// A writer that sees this of itself has lost operations it already published.
+func TypedAhead(typ, state, mine, writer string) bool {
+	switch typ {
+	case TypeCounter:
+		x, err := parseCounter(state)
+		y, err2 := parseCounter(mine)
+		return err == nil && err2 == nil && (x[writer][0] > y[writer][0] || x[writer][1] > y[writer][1])
+	case TypeSet:
+		x, err := parseSet(state)
+		y, err2 := parseSet(mine)
+		return err == nil && err2 == nil && x.seen[writer] > y.seen[writer]
+	case TypeMap:
+		x, err := parseMap(state)
+		y, err2 := parseMap(mine)
+		if err != nil || err2 != nil {
+			return false
+		}
+		for name, f := range x {
+			if held, ok := y[name]; f.node == writer && (!ok || f.over(held)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// counter is writer → [added, removed]. Only that writer ever raises its own pair.
 type counter map[string][2]uint64
 
 func parseCounter(state string) (counter, error) {
@@ -227,6 +335,106 @@ func (c counter) encode() string {
 		b.WriteByte('[')
 		quote(&b, node)
 		fmt.Fprintf(&b, ",%d,%d]", c[node][0], c[node][1])
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+// field is one field of a map: its value, or nil once it is removed, and the
+// write that gave it that. Counts go up over the whole map, so that a write made
+// after reading another one always comes out on top.
+type field struct {
+	count uint64
+	node  string
+	value *string
+}
+
+// over reports whether f replaces o. The value only decides between two writes
+// that claim to be the same one, which a node that lost its state can cause.
+func (f field) over(o field) bool {
+	switch {
+	case f.count != o.count:
+		return f.count > o.count
+	case f.node != o.node:
+		return f.node > o.node
+	case f.value == nil || o.value == nil:
+		return f.value != nil && o.value == nil
+	}
+	return *f.value > *o.value
+}
+
+// fieldMap is field name → field.
+type fieldMap map[string]field
+
+func (m fieldMap) next() (uint64, error) {
+	top := uint64(0)
+	for _, f := range m {
+		top = max(top, f.count)
+	}
+	if top >= MaxTypedCount {
+		return 0, ErrCountOverflow
+	}
+	return top + 1, nil
+}
+
+func parseMap(state string) (fieldMap, error) {
+	m := fieldMap{}
+	if state == "" {
+		return m, nil
+	}
+	var rows [][]json.RawMessage
+	if err := json.Unmarshal([]byte(state), &rows); err != nil || rows == nil {
+		return nil, ErrBadTypedState
+	}
+	for _, r := range rows {
+		if len(r) != 4 {
+			return nil, ErrBadTypedState
+		}
+		name, err := parseString(r[0])
+		if err != nil {
+			return nil, err
+		}
+		f := field{}
+		if f.count, err = parseCount(r[1]); err != nil {
+			return nil, err
+		}
+		if f.node, err = parseString(r[2]); err != nil {
+			return nil, err
+		}
+		if string(r[3]) != "null" {
+			value, err := parseString(r[3])
+			if err != nil {
+				return nil, err
+			}
+			f.value = &value
+		}
+		if _, dup := m[name]; dup || f.count == 0 {
+			return nil, ErrBadTypedState
+		}
+		m[name] = f
+	}
+	return m, nil
+}
+
+func (m fieldMap) encode() string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, name := range sortedKeys(m) {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		f := m[name]
+		b.WriteByte('[')
+		quote(&b, name)
+		fmt.Fprintf(&b, ",%d,", f.count)
+		quote(&b, f.node)
+		b.WriteByte(',')
+		if f.value == nil {
+			b.WriteString("null")
+		} else {
+			quote(&b, *f.value)
+		}
+		b.WriteByte(']')
 	}
 	b.WriteByte(']')
 	return b.String()
@@ -373,10 +581,35 @@ func (s orSet) encode() string {
 
 func parseString(raw json.RawMessage) (string, error) {
 	var s *string
-	if err := json.Unmarshal(raw, &s); err != nil || s == nil {
+	if err := json.Unmarshal(raw, &s); err != nil || s == nil || loneSurrogate(raw) {
 		return "", ErrBadTypedState
 	}
 	return *s, nil
+}
+
+// loneSurrogate reports half of an escaped character. encoding/json replaces it,
+// and other JSON readers keep it: two replicas would then hold different states.
+func loneSurrogate(raw []byte) bool {
+	unit := func(i int) rune { // the \uXXXX at i, or 0
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return 0
+		}
+		n, _ := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		return rune(n)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if r := unit(i); utf16.IsSurrogate(r) {
+			if utf16.DecodeRune(r, unit(i+6)) == utf8.RuneError {
+				return true
+			}
+			i += 10
+		}
+		i++
+	}
+	return false
 }
 
 // parseCount accepts only plain digits: 1.0 and 1e3 are integers to some JSON
@@ -437,5 +670,5 @@ func quote(b *strings.Builder, s string) {
 	b.WriteByte('"')
 }
 
-// ValidElement reports whether a set element can cross the wire unchanged.
+// ValidElement reports whether a set element, or a field of a map, can cross the wire unchanged.
 func ValidElement(s string) bool { return utf8.ValidString(s) }

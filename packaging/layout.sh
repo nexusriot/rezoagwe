@@ -16,8 +16,9 @@ install -m 0644 "$here/systemd/rezoagwe-bootstrap.service" "$root/lib/systemd/sy
 install -m 0644 "$here/systemd/rezoagwe-discovery.service" "$root/lib/systemd/system/"
 
 install -d -m 0755 "$root/etc/default"
-install -m 0644 "$here/default/rezoagwe-bootstrap" "$root/etc/default/"
-install -m 0644 "$here/default/rezoagwe-discovery" "$root/etc/default/"
+# They may hold keys, and systemd reads them as root.
+install -m 0600 "$here/default/rezoagwe-bootstrap" "$root/etc/default/"
+install -m 0600 "$here/default/rezoagwe-discovery" "$root/etc/default/"
 
 install -d -m 0755 "$root/usr/share/doc/rezoagwe"
 install -m 0644 "$repo/README.md" "$root/usr/share/doc/rezoagwe/"

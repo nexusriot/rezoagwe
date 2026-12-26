@@ -13,17 +13,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/node"
+	"github.com/nexusriot/rezoagwe/pkg/hooks"
+	"github.com/nexusriot/rezoagwe/pkg/members"
+	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 )
 
 // Client talks to one node's gateway.
@@ -31,6 +39,9 @@ type Client struct {
 	base  string
 	token string
 	http  *http.Client
+	// Confirming
+	confirm *Confirm
+	synced  bool
 }
 
 // Config describes a client.
@@ -42,6 +53,10 @@ type Config struct {
 	// Timeout bounds a request. Zero means 30 seconds — long enough for
 	// /consistency, which dials every peer and is the slowest route by design.
 	Timeout time.Duration
+	// TLSPin is the SHA-256 of the public key the gateway has to have, in hex, as a
+	// node prints it for a certificate it made itself. With it no authority and no
+	// name counts.
+	TLSPin string
 	// HTTPClient overrides the transport, for tests and for TLS settings.
 	HTTPClient *http.Client
 }
@@ -61,12 +76,48 @@ func New(cfg Config) *Client {
 			timeout = 30 * time.Second
 		}
 		hc = &http.Client{Timeout: timeout}
+		if cfg.TLSPin != "" {
+			hc.Transport = pinned(cfg.TLSPin)
+		}
 	}
 	return &Client{
 		base:  strings.TrimSuffix(cfg.BaseURL, "/"),
 		token: cfg.Token,
 		http:  hc,
 	}
+}
+
+// ErrPin refuses a gateway with another key than the one pinned.
+var ErrPin = errors.New("the gateway has another key than -tls-pin says: this is not that node, or its certificate file was replaced")
+
+func pinned(pin string) http.RoundTripper {
+	want := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pin), ":", ""))
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{
+		InsecureSkipVerify: true, // the pin is checked instead, on every handshake
+		VerifyConnection: func(s tls.ConnectionState) error {
+			if len(s.PeerCertificates) > 0 && keyHash(s.PeerCertificates[0]) == want {
+				return nil
+			}
+			return ErrPin
+		},
+	}
+	return pinnedOnly{t}
+}
+
+func keyHash(c *x509.Certificate) string {
+	sum := sha256.Sum256(c.RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(sum[:])
+}
+
+// pinnedOnly keeps a pin that somebody asked for from being ignored.
+type pinnedOnly struct{ next http.RoundTripper }
+
+func (p pinnedOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		return nil, errors.New("-tls-pin needs a gateway address that starts with https://")
+	}
+	return p.next.RoundTrip(r)
 }
 
 // Error is a non-2xx answer from the gateway.
@@ -78,6 +129,8 @@ func New(cfg Config) *Client {
 type Error struct {
 	Status  int
 	Message string
+	// Confirmation is set for a write that was made but not confirmed.
+	Confirmation *node.Confirmation
 }
 
 func (e *Error) Error() string {
@@ -137,9 +190,11 @@ func readError(resp *http.Response) *Error {
 		return e
 	}
 	var payload struct {
-		Error string `json:"error"`
+		Error        string             `json:"error"`
+		Confirmation *node.Confirmation `json:"confirmation"`
 	}
 	if json.Unmarshal(data, &payload) == nil && payload.Error != "" {
+		e.Confirmation = payload.Confirmation
 		e.Message = payload.Error
 		return e
 	}
@@ -162,8 +217,41 @@ type Entry struct {
 	Value     string `json:"value"`
 	Version   string `json:"version"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
-	// Type is empty for an ordinary value, or "counter" or "set".
+	// Type is empty for an ordinary value, or "counter", "set" or
+	// "map".
 	Type string `json:"type,omitempty"`
+	// Private is "open" for a private value, and "locked" for one the node cannot
+	// read. Value is empty then.
+	Private string `json:"private,omitempty"`
+}
+
+type plainEntry Entry
+
+type wireEntry struct {
+	plainEntry
+	Enc string `json:"enc,omitempty"`
+}
+
+// MarshalJSON writes a value that is not text the way the gateway does: in
+// base64, beside "enc":"b64".
+func (e Entry) MarshalJSON() ([]byte, error) {
+	w := wireEntry{plainEntry: plainEntry(e)}
+	w.Value, w.Enc = pb.EncodeValue(e.Value)
+	return json.Marshal(w)
+}
+
+func (e *Entry) UnmarshalJSON(data []byte) error {
+	var w wireEntry
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	value, err := pb.DecodeValue(w.Value, w.Enc)
+	if err != nil {
+		return err
+	}
+	*e = Entry(w.plainEntry)
+	e.Value = value
+	return nil
 }
 
 // Get reads a key, returning its value and version.
@@ -194,6 +282,85 @@ func (c *Client) List(prefix string) ([]Entry, error) {
 	return out, nil
 }
 
+// Page is a part of a listing.
+type Page struct {
+	Entries []Entry `json:"entries"`
+	// Next is the after of the page that follows, or empty when there is none.
+	Next string `json:"next"`
+}
+
+// ErrNoPages means that the gateway is from before pages.
+var ErrNoPages = errors.New("this node's version cannot list keys in pages")
+
+// Page lists up to limit keys that follow after, which is empty for the first
+// page. Keys that are there all the time are listed exactly once, whatever is
+// written meanwhile.
+func (c *Client) Page(prefix, contains, after string, limit int) (Page, error) {
+	var out struct {
+		Entries []Entry `json:"entries"`
+		Next    *string `json:"next"`
+	}
+	err := c.getJSON(fmt.Sprintf("/kv?prefix=%s&contains=%s&after=%s&limit=%d",
+		queryEscape(prefix), queryEscape(contains), queryEscape(after), limit), &out)
+	if err == nil && out.Next == nil {
+		err = ErrNoPages // it took this for its older kind
+	}
+	if err != nil {
+		return Page{}, err
+	}
+	return Page{Entries: out.Entries, Next: *out.Next}, nil
+}
+
+// Confirm asks other nodes to save a write before it is answered.
+type Confirm struct {
+	// Copies is how many of them, or 0 for all that the node knows.
+	Copies int
+	// Timeout is how long they get, or 0 for the node's default.
+	Timeout time.Duration
+}
+
+func (o *Confirm) headers(h map[string]string) {
+	if o == nil {
+		return
+	}
+	h["X-Rezoagwe-Confirm"] = "all"
+	if o.Copies > 0 {
+		h["X-Rezoagwe-Confirm"] = strconv.Itoa(o.Copies)
+	}
+	if o.Timeout > 0 {
+		h["X-Rezoagwe-Confirm-Timeout"] = o.Timeout.String()
+	}
+}
+
+// ConfirmKey has other nodes save what the node holds for a key. A result that
+// is not OK comes with an error.
+func (c *Client) ConfirmKey(key string, o Confirm, synced bool) (node.Confirmation, error) {
+	h := map[string]string{}
+	o.headers(h)
+	path := fmt.Sprintf("/confirm/%s?copies=%s&synced=%t", escapeKey(key), h["X-Rezoagwe-Confirm"], synced)
+	if o.Timeout > 0 {
+		path += "&timeout=" + o.Timeout.String()
+	}
+	resp, err := c.request(http.MethodPost, path, nil, nil)
+	if err != nil {
+		var e *Error
+		if errors.As(err, &e) && e.Confirmation != nil {
+			return *e.Confirmation, err
+		}
+		return node.Confirmation{}, err
+	}
+	defer resp.Body.Close()
+	var out node.Confirmation
+	return out, json.NewDecoder(resp.Body).Decode(&out)
+}
+
+// Unconfirmed reports whether an error means that a write was made, but too few
+// other nodes said that they saved it.
+func Unconfirmed(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Confirmation != nil
+}
+
 // PutOptions modifies a write.
 type PutOptions struct {
 	// Durable requests an fsync acknowledgement; requires journal-sync on the server.
@@ -203,6 +370,9 @@ type PutOptions struct {
 	// IfMatch turns the write into a compare-and-swap against this version.
 	// The literal "*" requires the key to be absent.
 	IfMatch string
+	// Confirm waits until other nodes saved it. With Durable, only copies that
+	// survive a power cut there count.
+	Confirm *Confirm
 }
 
 // Put writes a key and returns the version it landed at.
@@ -220,6 +390,7 @@ func (c *Client) Put(key, value string, opt PutOptions) (string, error) {
 	if opt.IfMatch != "" {
 		headers["If-Match"] = opt.IfMatch
 	}
+	opt.Confirm.headers(headers)
 	resp, err := c.request(http.MethodPut, "/kv/"+escapeKey(key), strings.NewReader(value), headers)
 	if err != nil {
 		return "", err
@@ -240,13 +411,37 @@ func (c *Client) AddElement(key, elem string) (string, error) {
 	return c.operate("/set/"+escapeKey(key), elem)
 }
 
+// SetField gives one field of a map a value, creating the map empty, and returns
+// the fields as a JSON object.
+func (c *Client) SetField(key, field, value string) (string, error) {
+	return c.operate("/map/"+escapeKey(key)+"?field="+queryEscape(field), value)
+}
+
+// RemoveField removes one field of a map and returns the rest.
+func (c *Client) RemoveField(key, field string) (string, error) {
+	return c.operate("/map/"+escapeKey(key)+"?op=remove&field="+queryEscape(field), "")
+}
+
 // RemoveElement removes an element from a set and returns the rest.
 func (c *Client) RemoveElement(key, elem string) (string, error) {
 	return c.operate("/set/"+escapeKey(key)+"?op=remove", elem)
 }
 
+// Confirming is this client with counter, set and map operations that wait until
+// other nodes saved the result; with synced, so that it survives a power cut there.
+func (c *Client) Confirming(o *Confirm, synced bool) *Client {
+	out := *c
+	out.confirm, out.synced = o, synced
+	return &out
+}
+
 func (c *Client) operate(path, body string) (string, error) {
-	resp, err := c.request(http.MethodPost, path, strings.NewReader(body), nil)
+	headers := map[string]string{}
+	c.confirm.headers(headers)
+	if c.confirm != nil && c.synced {
+		headers["X-Rezoagwe-Durability"] = "durable"
+	}
+	resp, err := c.request(http.MethodPost, path, strings.NewReader(body), headers)
 	if err != nil {
 		return "", err
 	}
@@ -257,10 +452,27 @@ func (c *Client) operate(path, body string) (string, error) {
 
 // Delete removes a key. A non-empty ifMatch makes it a compare-and-delete.
 func (c *Client) Delete(key, ifMatch string) error {
+	return c.Remove(key, DeleteOptions{IfMatch: ifMatch})
+}
+
+// DeleteOptions modifies a delete, as PutOptions does a write. Durable is about
+// the copies that Confirm counts.
+type DeleteOptions struct {
+	IfMatch string
+	Durable bool
+	Confirm *Confirm
+}
+
+// Remove is Delete with options.
+func (c *Client) Remove(key string, opt DeleteOptions) error {
 	headers := map[string]string{}
-	if ifMatch != "" {
-		headers["If-Match"] = ifMatch
+	if opt.IfMatch != "" {
+		headers["If-Match"] = opt.IfMatch
 	}
+	if opt.Durable && opt.Confirm != nil {
+		headers["X-Rezoagwe-Durability"] = "durable"
+	}
+	opt.Confirm.headers(headers)
 	resp, err := c.request(http.MethodDelete, "/kv/"+escapeKey(key), nil, headers)
 	if err != nil {
 		return err
@@ -275,6 +487,107 @@ func (c *Client) Peers() ([]node.PeerInfo, error) {
 	return out, c.getJSON("/peers", &out)
 }
 
+// Members is who belongs to the cluster, and who asks to.
+func (c *Client) Members() (members.Overview, error) {
+	var out members.Overview
+	return out, c.getJSON("/members", &out)
+}
+
+// SetMember gives a member a role, through an administrator's node. The start of
+// a member id is enough where it is known.
+func (c *Client) SetMember(member, role string) (pb.MemberRecord, error) {
+	var out pb.MemberRecord
+	return out, c.post("/members/"+url.PathEscape(member), map[string]any{"role": role}, &out)
+}
+
+// RemoveMember shuts a member out, and with changeKey changes the pre-shared key
+// too, so that the one it has is worth nothing.
+func (c *Client) RemoveMember(member string, changeKey bool) (pb.MemberRecord, error) {
+	var out pb.MemberRecord
+	return out, c.post("/members/"+url.PathEscape(member), map[string]any{"role": pb.RoleRemoved, "change_key": changeKey}, &out)
+}
+
+// Invite makes an invitation for one device, through an administrator's node
+// (node.Node.Invite). Zero values take the defaults.
+func (c *Client) Invite(role string, life time.Duration, addrs []string) (node.Invitation, error) {
+	var out node.Invitation
+	return out, c.post("/invites", map[string]any{"role": role, "seconds": int64(life / time.Second), "addrs": addrs}, &out)
+}
+
+// CancelInvite takes an invitation back.
+func (c *Client) CancelInvite(id string) error {
+	resp, err := c.request(http.MethodDelete, "/invites/"+url.PathEscape(id), nil, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// KeyStatus says how far a change of the pre-shared key has come.
+func (c *Client) KeyStatus() (node.KeyStatus, error) {
+	var out node.KeyStatus
+	return out, c.getJSON("/key", &out)
+}
+
+// ChangeKey makes a new pre-shared key, through an administrator's node.
+func (c *Client) ChangeKey() (node.KeyStatus, error) {
+	var out node.KeyStatus
+	return out, c.post("/key", struct{}{}, &out)
+}
+
+func (c *Client) post(path string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	resp, err := c.request(http.MethodPost, path, bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// Rules lists the write rules in force.
+func (c *Client) Rules() ([]pb.WriteRule, error) {
+	var out []pb.WriteRule
+	return out, c.getJSON("/rules", &out)
+}
+
+// SetRule decides who may change the keys under a prefix, through an
+// administrator's node (node.Node.SetRule).
+func (c *Client) SetRule(prefix string, writers []string, off bool) (node.RuleReport, error) {
+	var out node.RuleReport
+	req := map[string]any{"prefix": prefix, "off": off}
+	if !off {
+		req["writers"] = append([]string{}, writers...)
+	}
+	return out, c.post("/rules", req, &out)
+}
+
+// Private lists the prefixes whose values only some can read.
+func (c *Client) Private() ([]members.Private, error) {
+	var out []members.Private
+	return out, c.getJSON("/private", &out)
+}
+
+// SetReaders decides who can read the values under a prefix, through an
+// administrator's node (node.Node.SetReaders).
+func (c *Client) SetReaders(prefix string, readers []string, off bool) (node.ReadersReport, error) {
+	var out node.ReadersReport
+	req := map[string]any{"prefix": prefix, "off": off}
+	if !off {
+		req["readers"] = append([]string{}, readers...)
+	}
+	return out, c.post("/private", req, &out)
+}
+
+// Hooks says how what the node runs when keys change is doing.
+func (c *Client) Hooks() ([]hooks.Status, error) {
+	var out []hooks.Status
+	return out, c.getJSON("/hooks", &out)
+}
+
 // Status is the node's own view of itself.
 func (c *Client) Status() (node.Status, error) {
 	var out node.Status
@@ -287,6 +600,32 @@ func (c *Client) History(key string) ([]map[string]interface{}, error) {
 	return out, c.getJSON("/history/"+escapeKey(key), &out)
 }
 
+// Signature says who a stored value is from.
+func (c *Client) Signature(key string) (node.Signature, error) {
+	var out node.Signature
+	return out, c.getJSON("/signature/"+escapeKey(key), &out)
+}
+
+// Vouch has the node sign values nobody is shown to have written as its own: the
+// ones named, or all of them.
+func (c *Client) Vouch(keys []string) (node.VouchReport, error) {
+	var out node.VouchReport
+	var body io.Reader
+	if len(keys) > 0 {
+		data, err := json.Marshal(map[string][]string{"keys": keys})
+		if err != nil {
+			return out, err
+		}
+		body = bytes.NewReader(data)
+	}
+	resp, err := c.request(http.MethodPost, "/vouch", body, map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	return out, json.NewDecoder(resp.Body).Decode(&out)
+}
+
 // Activity returns the replication activity feed.
 func (c *Client) Activity() ([]string, error) {
 	var out []string
@@ -297,6 +636,20 @@ func (c *Client) Activity() ([]string, error) {
 func (c *Client) Chat() ([]map[string]interface{}, error) {
 	var out []map[string]interface{}
 	return out, c.getJSON("/chat", &out)
+}
+
+// ChatPage is a part of the conversation, oldest line first.
+type ChatPage struct {
+	Lines []pb.ChatEntry `json:"lines"`
+	// Next is the before of the page with the lines before these, or empty.
+	Next string `json:"next"`
+}
+
+// ChatPage returns up to limit lines before a cursor that hold a text, or the
+// newest ones when before is empty.
+func (c *Client) ChatPage(before, query string, limit int) (ChatPage, error) {
+	var out ChatPage
+	return out, c.getJSON(fmt.Sprintf("/chat?before=%s&q=%s&limit=%d", queryEscape(before), queryEscape(query), limit), &out)
 }
 
 // Say sends a chat line.
@@ -473,7 +826,9 @@ func (c *Client) Metrics() (string, error) {
 
 // WatchEvent is one event from a watch stream.
 type WatchEvent struct {
-	ID         string
+	ID string
+	// Resnapshot says that events were missed: on a "resnapshot" event, which
+	// ends a Watch, and on the snapshot that Follow then fetches by itself.
 	Resnapshot bool
 	// Name is the server-sent event name: "snapshot" for the opening baseline,
 	// "kv" for a mutation, "dropped" when the stream fell behind.
@@ -499,7 +854,8 @@ func (c *Client) Watch(prefix string, stop <-chan struct{}) (<-chan WatchEvent, 
 	return c.WatchFrom(prefix, "", stop)
 }
 
-// WatchFrom resumes from a previously delivered ID. HTTP 409 requires a fresh Watch.
+// WatchFrom resumes from a previously delivered ID. HTTP 409 requires a fresh
+// Watch. Follow does both, and reconnects.
 func (c *Client) WatchFrom(prefix, cursor string, stop <-chan struct{}) (<-chan WatchEvent, <-chan error) {
 	events := make(chan WatchEvent)
 	errCh := make(chan error, 1)
@@ -516,50 +872,23 @@ func (c *Client) WatchFrom(prefix, cursor string, stop <-chan struct{}) (<-chan 
 			case <-ctx.Done():
 			}
 		}()
-		path := "/kv?watch=1"
-		if prefix != "" {
-			path += "&prefix=" + queryEscape(prefix)
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		if c.token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.token)
-		}
-		req.Header.Set("Accept", "text/event-stream")
-		if cursor != "" {
-			req.Header.Set("Last-Event-ID", cursor)
-		}
-
-		// A watch has no deadline by nature; the client's own timeout would
-		// end a healthy stream on a quiet prefix.
-		streaming := &http.Client{Transport: c.http.Transport}
-		resp, err := streaming.Do(req)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			errCh <- readError(resp)
-			return
-		}
-
-		if err := scanEvents(resp.Body, events, stop); err != nil {
+		err := c.stream(ctx, prefix, cursor, 0, func(ev WatchEvent) error {
 			select {
-			case <-stop:
-			default:
-				errCh <- err
+			case events <- ev:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
 			}
+		})
+		if ctx.Err() == nil && err != nil {
+			errCh <- err
 		}
 	}()
 	return events, errCh
 }
 
-// scanEvents parses the server-sent event stream.
-func scanEvents(r io.Reader, out chan<- WatchEvent, stop <-chan struct{}) error {
+// scanEvents parses the server-sent event stream, until it ends or emit refuses.
+func scanEvents(r io.Reader, emit func(WatchEvent) error) error {
 	br := bufio.NewReader(r)
 	var name, data, id string
 	for {
@@ -584,17 +913,20 @@ func scanEvents(r io.Reader, out chan<- WatchEvent, stop <-chan struct{}) error 
 			ev, err := parseEvent(name, data)
 			ev.ID = id
 			name, data, id = "", "", ""
-			if err != nil {
-				continue // a shape this client does not know is not fatal
+			if errors.Is(err, errUnknownEvent) {
+				continue // something newer than this client
 			}
-			select {
-			case out <- ev:
-			case <-stop:
-				return nil
+			if err != nil {
+				return fmt.Errorf("unreadable %s event: %w", ev.Name, err)
+			}
+			if err := emit(ev); err != nil {
+				return err
 			}
 		}
 	}
 }
+
+var errUnknownEvent = errors.New("unknown event")
 
 func parseEvent(name, data string) (WatchEvent, error) {
 	ev := WatchEvent{Name: name}
@@ -616,7 +948,7 @@ func parseEvent(name, data string) (WatchEvent, error) {
 		ev.Dropped = payload.Events
 		return ev, err
 	}
-	return ev, fmt.Errorf("unknown event %q", name)
+	return ev, errUnknownEvent
 }
 
 // escapeKey encodes a key for the path segment of a URL.
@@ -724,6 +1056,46 @@ func (c *Client) ApplyRestore(id string, keys []string) (node.RepairReport, erro
 	}
 	defer resp.Body.Close()
 	var out node.RepairReport
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	return out, err
+}
+
+// StartRestore applies the named keys of a restore preview, or all of them, as a
+// job that runs on the node. It returns as soon as the job has started.
+func (c *Client) StartRestore(planID string, keys []string, all bool) (node.RestoreJob, error) {
+	body, err := json.Marshal(map[string]interface{}{"id": planID, "keys": keys, "all": all})
+	if err != nil {
+		return node.RestoreJob{}, err
+	}
+	return c.restoreJob(http.MethodPost, "/restore/jobs", body)
+}
+
+// RestoreJobs lists the jobs the node remembers, newest first, without results.
+func (c *Client) RestoreJobs() ([]node.RestoreJob, error) {
+	var out []node.RestoreJob
+	err := c.getJSON("/restore/jobs", &out)
+	return out, err
+}
+
+// RestoreJob returns a job's progress and a page of its per-key results, only
+// those with the given status unless it is empty.
+func (c *Client) RestoreJob(id string, offset, limit int, status node.RepairStatus) (node.RestoreJob, error) {
+	return c.restoreJob(http.MethodGet, fmt.Sprintf("/restore/jobs/%s?offset=%d&limit=%d&status=%s",
+		escapeKey(id), offset, limit, queryEscape(string(status))), nil)
+}
+
+// CancelRestore stops a job before its next key. Keys already written stay.
+func (c *Client) CancelRestore(id string) (node.RestoreJob, error) {
+	return c.restoreJob(http.MethodPost, "/restore/jobs/"+escapeKey(id)+"/cancel", nil)
+}
+
+func (c *Client) restoreJob(method, path string, body []byte) (node.RestoreJob, error) {
+	resp, err := c.request(method, path, bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return node.RestoreJob{}, err
+	}
+	defer resp.Body.Close()
+	var out node.RestoreJob
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	return out, err
 }

@@ -252,6 +252,382 @@
    "node": "n1",
    "out": "[[\"n1\",5,0]]",
    "view": "5"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "",
+   "out": "[]",
+   "view": "{}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[]",
+   "out": "[]",
+   "view": "{}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"b\",2,\"n\",\"2\"],[\"a\",1,\"m\",\"1\"]]",
+   "out": "[[\"a\",1,\"m\",\"1\"],[\"b\",2,\"n\",\"2\"]]",
+   "view": "{\"a\":\"1\",\"b\":\"2\"}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": " [ [ \"a\" , 1 , \"n\" , null ] ] ",
+   "out": "[[\"a\",1,\"n\",null]]",
+   "view": "{}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"😀\",1,\"n\",\"x\"],[\"�\",1,\"n\",\"y\"],[\"é\\\"\\\\\\n\u2028</\",1,\"n\",\"\\u0001\\t\"]]",
+   "out": "[[\"é\\\"\\\\\\n\u2028</\",1,\"n\",\"\\u0001\\t\"],[\"�\",1,\"n\",\"y\"],[\"😀\",1,\"n\",\"x\"]]",
+   "view": "{\"é\\\"\\\\\\n\u2028</\":\"\\u0001\\t\",\"�\":\"y\",\"😀\":\"x\"}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"\",1,\"\",\"\"]]",
+   "out": "[[\"\",1,\"\",\"\"]]",
+   "view": "{\"\":\"\"}"
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "null",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "{}",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "7",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",\"v\",1]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",0,\"n\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1.0,\"n\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",-1,\"n\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",9007199254740992,\"n\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",5]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,null,\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",\"v\"],[\"a\",2,\"n\",\"w\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[1,1,\"n\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",\"v\"]] x",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[null]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",false]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"\\ud800\",\"v\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "normalize",
+   "type": "map",
+   "a": "[[\"a\",1,\"n\",\"\\ud800\"]]",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",1,\"x\",\"1\"],[\"b\",3,\"x\",\"old\"]]",
+   "b": "[[\"b\",4,\"y\",\"new\"],[\"c\",2,\"y\",\"2\"]]",
+   "out": "[[\"a\",1,\"x\",\"1\"],[\"b\",4,\"y\",\"new\"],[\"c\",2,\"y\",\"2\"]]",
+   "view": "{\"a\":\"1\",\"b\":\"new\",\"c\":\"2\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"b\",4,\"y\",\"new\"],[\"c\",2,\"y\",\"2\"]]",
+   "b": "[[\"a\",1,\"x\",\"1\"],[\"b\",3,\"x\",\"old\"]]",
+   "out": "[[\"a\",1,\"x\",\"1\"],[\"b\",4,\"y\",\"new\"],[\"c\",2,\"y\",\"2\"]]",
+   "view": "{\"a\":\"1\",\"b\":\"new\",\"c\":\"2\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"1\"]]",
+   "b": "[[\"a\",2,\"y\",\"2\"]]",
+   "out": "[[\"a\",2,\"y\",\"2\"]]",
+   "view": "{\"a\":\"2\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"y\",\"2\"]]",
+   "b": "[[\"a\",2,\"x\",\"1\"]]",
+   "out": "[[\"a\",2,\"y\",\"2\"]]",
+   "view": "{\"a\":\"2\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"1\"]]",
+   "b": "[[\"a\",3,\"y\",null]]",
+   "out": "[[\"a\",3,\"y\",null]]",
+   "view": "{}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",3,\"y\",null]]",
+   "b": "[[\"a\",2,\"x\",\"1\"]]",
+   "out": "[[\"a\",3,\"y\",null]]",
+   "view": "{}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"1\"]]",
+   "b": "[[\"a\",2,\"x\",null]]",
+   "out": "[[\"a\",2,\"x\",\"1\"]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",null]]",
+   "b": "[[\"a\",2,\"x\",\"1\"]]",
+   "out": "[[\"a\",2,\"x\",\"1\"]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"😀\"]]",
+   "b": "[[\"a\",2,\"x\",\"�\"]]",
+   "out": "[[\"a\",2,\"x\",\"😀\"]]",
+   "view": "{\"a\":\"😀\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"�\"]]",
+   "b": "[[\"a\",2,\"x\",\"😀\"]]",
+   "out": "[[\"a\",2,\"x\",\"😀\"]]",
+   "view": "{\"a\":\"😀\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"😀\",\"1\"]]",
+   "b": "[[\"a\",2,\"�\",\"2\"]]",
+   "out": "[[\"a\",2,\"😀\",\"1\"]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"�\",\"2\"]]",
+   "b": "[[\"a\",2,\"😀\",\"1\"]]",
+   "out": "[[\"a\",2,\"😀\",\"1\"]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",\"\"]]",
+   "b": "[[\"a\",2,\"x\",null]]",
+   "out": "[[\"a\",2,\"x\",\"\"]]",
+   "view": "{\"a\":\"\"}"
+  },
+  {
+   "op": "merge",
+   "type": "map",
+   "a": "[[\"a\",2,\"x\",null]]",
+   "b": "[[\"a\",2,\"x\",\"\"]]",
+   "out": "[[\"a\",2,\"x\",\"\"]]",
+   "view": "{\"a\":\"\"}"
+  },
+  {
+   "op": "hset",
+   "type": "map",
+   "a": "",
+   "node": "n1",
+   "arg": "color",
+   "to": "red",
+   "out": "[[\"color\",1,\"n1\",\"red\"]]",
+   "view": "{\"color\":\"red\"}"
+  },
+  {
+   "op": "hset",
+   "type": "map",
+   "a": "[[\"a\",7,\"z\",\"1\"],[\"b\",2,\"n1\",null]]",
+   "node": "n1",
+   "arg": "b",
+   "to": "back",
+   "out": "[[\"a\",7,\"z\",\"1\"],[\"b\",8,\"n1\",\"back\"]]",
+   "view": "{\"a\":\"1\",\"b\":\"back\"}"
+  },
+  {
+   "op": "hset",
+   "type": "map",
+   "a": "[[\"a\",1,\"n1\",\"1\"]]",
+   "node": "n1",
+   "arg": "a",
+   "out": "[[\"a\",2,\"n1\",\"\"]]",
+   "view": "{\"a\":\"\"}"
+  },
+  {
+   "op": "hdel",
+   "type": "map",
+   "a": "[[\"a\",7,\"z\",\"1\"],[\"b\",2,\"n1\",\"x\"]]",
+   "node": "n1",
+   "arg": "b",
+   "out": "[[\"a\",7,\"z\",\"1\"],[\"b\",8,\"n1\",null]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "hdel",
+   "type": "map",
+   "a": "[[\"a\",7,\"z\",\"1\"]]",
+   "node": "n1",
+   "arg": "none",
+   "out": "[[\"a\",7,\"z\",\"1\"]]",
+   "view": "{\"a\":\"1\"}"
+  },
+  {
+   "op": "hdel",
+   "type": "map",
+   "a": "[[\"a\",7,\"z\",null]]",
+   "node": "n1",
+   "arg": "a",
+   "out": "[[\"a\",7,\"z\",null]]",
+   "view": "{}"
+  },
+  {
+   "op": "hset",
+   "type": "map",
+   "a": "[[\"a\",9007199254740991,\"z\",\"1\"]]",
+   "node": "n1",
+   "arg": "b",
+   "to": "x",
+   "out": "",
+   "view": "",
+   "error": true
+  },
+  {
+   "op": "hset",
+   "type": "map",
+   "a": "[[]]",
+   "node": "n1",
+   "arg": "b",
+   "to": "x",
+   "out": "",
+   "view": "",
+   "error": true
   }
  ],
  "scenarios": [
@@ -413,7 +789,8 @@
       "hash": "2109b92b2e2b246a5f11246cddf043cc",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjLIUfTJ2SSkiQS/scwoHcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWbakftMOE5Y67PnzySEm9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQm5Ky4rJGpfESRs3fBDzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -603,7 +980,8 @@
       "hash": "e0ab41a93b18fe68d4bc3727870fb637",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAflmi+jsOLteHJ1JNGGLmDUi1s21kDM6BSfoyNcCN7UwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4KtBqTsY/mjUvDcnhw+2NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -722,7 +1100,8 @@
       "hash": "f817690272b43f8413f015ae76bdf808",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "7U1iKetUXj7TQJ617ABdjQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD4F2kCcrQ/hBPwFa52vfgIAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -824,7 +1203,8 @@
       "hash": "fd59c9dfd123e802117854947119721b",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/VnJ39Ej6AIReFSUcRlyGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -935,7 +1315,8 @@
       "hash": "6272ed395ed673d326a59fd0322db632",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYnLtOV7Wc9MmpZ/QMi22MgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -1107,7 +1488,8 @@
       "hash": "292c4de2150e40db15ed339846961c88",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAL5/fCPclxBTjiDDms9+s3CksTeIVDkDbFe0zmEaWHIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   },
   {
@@ -1207,7 +1589,638 @@
       "hash": "7c873dde5efb0ce7e12e9b48b59d7af3",
       "keys": 1
      }
-    ]
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfIc93l77DOfhLptItZ168wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  {
+   "name": "binary values are kept and hashed as their bytes",
+   "limits": {
+    "max_value_bytes": 4,
+    "max_keys": 0
+   },
+   "steps": [
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "blob",
+      "value": "/wA=",
+      "version": {
+       "counter": 1,
+       "node": "a"
+      },
+      "enc": "b64"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "blob",
+      "value": "stale",
+      "version": {
+       "counter": 1,
+       "node": "A"
+      }
+     },
+     "result": "stale"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "full",
+      "value": "/////w==",
+      "version": {
+       "counter": 2,
+       "node": "a"
+      },
+      "enc": "b64"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "over",
+      "value": "//////8=",
+      "version": {
+       "counter": 3,
+       "node": "a"
+      },
+      "enc": "b64"
+     },
+     "result": "too_large"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "was",
+      "value": "/w==",
+      "version": {
+       "counter": 4,
+       "node": "a"
+      },
+      "enc": "b64"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "was",
+      "value": "text",
+      "version": {
+       "counter": 5,
+       "node": "a"
+      }
+     },
+     "result": "applied"
+    },
+    {
+     "op": "set",
+     "key": "full",
+     "value": "now",
+     "result": "applied"
+    },
+    {
+     "op": "delete",
+     "key": "blob",
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "blob",
+      "value": "gA==",
+      "version": {
+       "counter": 9,
+       "node": "b"
+      },
+      "enc": "b64"
+     },
+     "result": "applied"
+    }
+   ],
+   "expect": {
+    "clock": 9,
+    "entries": [
+     {
+      "action": "set",
+      "key": "blob",
+      "value": "gA==",
+      "version": {
+       "counter": 9,
+       "node": "b"
+      },
+      "enc": "b64"
+     },
+     {
+      "action": "set",
+      "key": "full",
+      "value": "now",
+      "version": {
+       "counter": 6,
+       "node": "self"
+      }
+     },
+     {
+      "action": "set",
+      "key": "was",
+      "value": "text",
+      "version": {
+       "counter": 5,
+       "node": "a"
+      }
+     }
+    ],
+    "views": {
+     "blob": "(binary, 1 bytes)",
+     "full": "now",
+     "was": "text"
+    },
+    "fingerprint": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "ab39a25fb87492bfb8a3e88982798620f9fb7f538f074168ed56a9c3324c2963",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "6a42da5e69dd37ac15962ed085ee37bf3d195074bb8359395d8ea6fedc309a84",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "20c4c3226c748b2c782faba36dcf0bd14aca80eae8466d025ec06932274f3c7f",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "tree": [
+     {
+      "hash": "e1bfbb23bddd2e3fd51a6dfa6a58ba4e",
+      "keys": 3
+     },
+     {
+      "prefix": "a",
+      "hash": "20c4c3226c748b2c782faba36dcf0bd1",
+      "keys": 1
+     },
+     {
+      "prefix": "a1",
+      "hash": "20c4c3226c748b2c782faba36dcf0bd1",
+      "keys": 1
+     },
+     {
+      "prefix": "a18",
+      "hash": "20c4c3226c748b2c782faba36dcf0bd1",
+      "keys": 1
+     },
+     {
+      "prefix": "b",
+      "hash": "6a42da5e69dd37ac15962ed085ee37bf",
+      "keys": 1
+     },
+     {
+      "prefix": "b6",
+      "hash": "6a42da5e69dd37ac15962ed085ee37bf",
+      "keys": 1
+     },
+     {
+      "prefix": "b63",
+      "hash": "6a42da5e69dd37ac15962ed085ee37bf",
+      "keys": 1
+     },
+     {
+      "prefix": "f",
+      "hash": "ab39a25fb87492bfb8a3e88982798620",
+      "keys": 1
+     },
+     {
+      "prefix": "fa",
+      "hash": "ab39a25fb87492bfb8a3e88982798620",
+      "keys": 1
+     },
+     {
+      "prefix": "fa2",
+      "hash": "ab39a25fb87492bfb8a3e88982798620",
+      "keys": 1
+     }
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACDEwyJsdIsseC+ro23PC9FqQtpead03rBWWLtCF7je/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAqzmiX7h0kr+4o+iJgnmGIA=="
+   }
+  },
+  {
+   "name": "two people change different fields of a map",
+   "steps": [
+    {
+     "op": "hset",
+     "key": "m",
+     "value": "color",
+     "to": "red",
+     "result": "applied"
+    },
+    {
+     "op": "hset",
+     "key": "m",
+     "value": "size",
+     "to": "1",
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"color\",1,\"self\",\"red\"],[\"owner\",2,\"o\",\"😀\"]]",
+      "version": {
+       "counter": 2,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"size\",1,\"o\",\"9\"]]",
+      "version": {
+       "counter": 1,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "stale"
+    },
+    {
+     "op": "hdel",
+     "key": "m",
+     "value": "color",
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"color\",1,\"self\",\"red\"]]",
+      "version": {
+       "counter": 9,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "hdel",
+     "key": "m",
+     "value": "nothing",
+     "result": "stale"
+    },
+    {
+     "op": "set",
+     "key": "m",
+     "value": "plain",
+     "result": "wrong_type"
+    },
+    {
+     "op": "add",
+     "key": "m",
+     "value": "x",
+     "result": "wrong_type"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "m",
+      "value": "[[[\"o\",1]],[[\"x\",[[\"o\",1]]]]]",
+      "version": {
+       "counter": 20,
+       "node": "o"
+      },
+      "type": "set"
+     },
+     "result": "stale"
+    }
+   ],
+   "expect": {
+    "clock": 20,
+    "entries": [
+     {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"color\",3,\"self\",null],[\"owner\",2,\"o\",\"😀\"],[\"size\",2,\"self\",\"1\"]]",
+      "version": {
+       "counter": 9,
+       "node": "o"
+      },
+      "type": "map"
+     }
+    ],
+    "views": {
+     "m": "{\"owner\":\"😀\",\"size\":\"1\"}"
+    },
+    "fingerprint": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "6566c07fe1a3958f134d3b73abe4cde6d4b0a15e9809b4c841c5a5288383f708",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "tree": [
+     {
+      "hash": "6566c07fe1a3958f134d3b73abe4cde6",
+      "keys": 1
+     },
+     {
+      "prefix": "6",
+      "hash": "6566c07fe1a3958f134d3b73abe4cde6",
+      "keys": 1
+     },
+     {
+      "prefix": "62",
+      "hash": "6566c07fe1a3958f134d3b73abe4cde6",
+      "keys": 1
+     },
+     {
+      "prefix": "62c",
+      "hash": "6566c07fe1a3958f134d3b73abe4cde6",
+      "keys": 1
+     }
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZWbAf+GjlY8TTTtzq+TN5gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  {
+   "name": "a map is started again after a delete, and limited as a whole",
+   "limits": {
+    "max_value_bytes": 40,
+    "max_keys": 0
+   },
+   "steps": [
+    {
+     "op": "hset",
+     "key": "m",
+     "value": "a",
+     "to": "1",
+     "result": "applied"
+    },
+    {
+     "op": "hset",
+     "key": "m",
+     "value": "long",
+     "to": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "result": "too_large"
+    },
+    {
+     "op": "delete",
+     "key": "m",
+     "result": "applied"
+    },
+    {
+     "op": "hset",
+     "key": "m",
+     "value": "b",
+     "to": "2",
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"z\",9,\"o\",\"late\"]]",
+      "version": {
+       "counter": 2,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "stale"
+    }
+   ],
+   "expect": {
+    "clock": 3,
+    "entries": [
+     {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"b\",1,\"self\",\"2\"]]",
+      "version": {
+       "counter": 3,
+       "node": "self"
+      },
+      "type": "map",
+      "base_counter": 2,
+      "base_node": "self"
+     }
+    ],
+    "views": {
+     "m": "{\"b\":\"2\"}"
+    },
+    "fingerprint": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "ee2d212ce8e76f88a2e9b525b12391488b85d54c38fe4ca51ee61cdff3795cb8",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "tree": [
+     {
+      "hash": "ee2d212ce8e76f88a2e9b525b1239148",
+      "keys": 1
+     },
+     {
+      "prefix": "6",
+      "hash": "ee2d212ce8e76f88a2e9b525b1239148",
+      "keys": 1
+     },
+     {
+      "prefix": "62",
+      "hash": "ee2d212ce8e76f88a2e9b525b1239148",
+      "keys": 1
+     },
+     {
+      "prefix": "62c",
+      "hash": "ee2d212ce8e76f88a2e9b525b1239148",
+      "keys": 1
+     }
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7i0hLOjnb4ii6bUlsSORSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  {
+   "name": "types rank under the same version",
+   "steps": [
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "k",
+      "value": "[[\"f\",1,\"o\",\"v\"]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "k",
+      "value": "[[\"o\",1,0]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "counter"
+     },
+     "result": "stale"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "q",
+      "value": "[[\"o\",1,0]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "counter"
+     },
+     "result": "applied"
+    },
+    {
+     "op": "apply",
+     "update": {
+      "action": "set",
+      "key": "q",
+      "value": "[[\"f\",1,\"o\",\"v\"]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     "result": "applied"
+    }
+   ],
+   "expect": {
+    "clock": 5,
+    "entries": [
+     {
+      "action": "set",
+      "key": "k",
+      "value": "[[\"f\",1,\"o\",\"v\"]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "map"
+     },
+     {
+      "action": "set",
+      "key": "q",
+      "value": "[[\"f\",1,\"o\",\"v\"]]",
+      "version": {
+       "counter": 5,
+       "node": "o"
+      },
+      "type": "map"
+     }
+    ],
+    "views": {
+     "k": "{\"f\":\"v\"}",
+     "q": "{\"f\":\"v\"}"
+    },
+    "fingerprint": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "1830f29d97a77f201945df0bb957e00fdd81f797c425ab90a5a2478095508507",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "00f5d752363acef77861ee74f1944a39a1d0108882eec606efc90dbd5c6b029f",
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "tree": [
+     {
+      "hash": "18c525cfa19db1d76124317f48c3aa36",
+      "keys": 2
+     },
+     {
+      "prefix": "8",
+      "hash": "18c525cfa19db1d76124317f48c3aa36",
+      "keys": 2
+     },
+     {
+      "prefix": "82",
+      "hash": "1830f29d97a77f201945df0bb957e00f",
+      "keys": 1
+     },
+     {
+      "prefix": "825",
+      "hash": "1830f29d97a77f201945df0bb957e00f",
+      "keys": 1
+     },
+     {
+      "prefix": "8e",
+      "hash": "00f5d752363acef77861ee74f1944a39",
+      "keys": 1
+     },
+     {
+      "prefix": "8e3",
+      "hash": "00f5d752363acef77861ee74f1944a39",
+      "keys": 1
+     }
+    ],
+    "summary": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYxSXPoZ2x12EkMX9Iw6o2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
   }
  ]

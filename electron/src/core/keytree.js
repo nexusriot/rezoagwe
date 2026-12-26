@@ -73,6 +73,35 @@ class KeyTree {
     };
   }
 
+  /**
+   * One level of the tree, for a state request: the hashes of its nodes in
+   * order, in base64. It takes the shallowest level with a node per key, and is
+   * empty when there is nothing to summarise.
+   */
+  summary(maxDepth = TREE_DEPTH) {
+    if (this.counts[0] === 0) return '';
+    let depth = 1;
+    while (depth < maxDepth && 16 ** depth < this.counts[0]) depth++;
+    const from = LEVEL_START[depth] * HASH_BYTES;
+    return this.hashes.toString('base64', from, from + 16 ** depth * HASH_BYTES);
+  }
+
+  /** Every key where this tree differs from a summary of another; null when it is not a summary. */
+  keysBeyond(summary) {
+    const theirs = Buffer.from(summary, 'base64');
+    for (let depth = 1; depth <= TREE_DEPTH; depth++) {
+      if (theirs.length !== 16 ** depth * HASH_BYTES) continue;
+      const out = [];
+      for (let pos = 0; pos < 16 ** depth; pos++) {
+        const at = (LEVEL_START[depth] + pos) * HASH_BYTES;
+        if (theirs.compare(this.hashes, at, at + HASH_BYTES, pos * HASH_BYTES, (pos + 1) * HASH_BYTES) === 0) continue;
+        for (const k of this.keysUnder(pos.toString(16).padStart(depth, '0'))) out.push(k);
+      }
+      return out;
+    }
+    return null;
+  }
+
   /** Every key under a prefix, unordered. */
   keysUnder(prefix) {
     const at = locate(prefix);

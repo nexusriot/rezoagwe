@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 	"github.com/nexusriot/rezoagwe/pkg/transport"
 )
@@ -24,6 +25,13 @@ func waitForChat(t *testing.T, n *Node, text string) {
 
 func msg(node string, seq uint64, text string) pb.ChatMessage {
 	return pb.ChatMessage{Sender: "10.0.0.2:3137", Node: node, Text: text, Seq: seq}
+}
+
+// plansOf is what the tracker would ask when every author is there and nobody
+// else can help.
+func plansOf(tr *chatTracker) []chatPullPlan {
+	plans, _ := tr.PullPlans(func(string) bool { return true }, func(string, string) bool { return false })
+	return plans
 }
 
 // The baseline case: numbering in order is accepted and claims nothing.
@@ -52,7 +60,7 @@ func TestChatSequenceNamesTheMissingLines(t *testing.T) {
 	if n := tr.outstanding(); n != 2 {
 		t.Fatalf("outstanding = %d, want 2", n)
 	}
-	plans := tr.PullPlans()
+	plans := plansOf(tr)
 	if len(plans) != 1 {
 		t.Fatalf("plans = %+v, want one", plans)
 	}
@@ -143,7 +151,7 @@ func TestChatSequenceSurvivesAnAddressChange(t *testing.T) {
 	}
 	// And a pull now goes to where it actually lives.
 	tr.Observe(pb.ChatMessage{Sender: "10.0.0.2:4000", Node: "a", Seq: 4})
-	plans := tr.PullPlans()
+	plans := plansOf(tr)
 	if len(plans) != 1 || plans[0].Addr != "10.0.0.2:4000" {
 		t.Fatalf("pull plans = %+v, want the new address", plans)
 	}
@@ -161,7 +169,7 @@ func TestChatSequenceIgnoresAnUnsequencedSender(t *testing.T) {
 	if n := tr.outstanding(); n != 0 {
 		t.Fatalf("outstanding = %d, want 0", n)
 	}
-	if plans := tr.PullPlans(); len(plans) != 0 {
+	if plans := plansOf(tr); len(plans) != 0 {
 		t.Fatalf("asked an unsequenced peer for a backlog: %+v", plans)
 	}
 }
@@ -174,11 +182,12 @@ func TestChatSequenceStopsAskingForWhatTheAuthorNoLongerHolds(t *testing.T) {
 	tr.Observe(msg("a", 4, "four"))
 
 	tr.MarkUnavailable("10.0.0.2:3137", []uint64{2, 3})
+	// Nobody else is there to ask, so the next round gives up on them.
+	if plans := plansOf(tr); len(plans) != 0 {
+		t.Fatalf("still asking for lines the author cannot supply: %+v", plans)
+	}
 	if n := tr.outstanding(); n != 0 {
 		t.Fatalf("outstanding = %d, want 0 after the author said they are gone", n)
-	}
-	if plans := tr.PullPlans(); len(plans) != 0 {
-		t.Fatalf("still asking for lines the author cannot supply: %+v", plans)
 	}
 	stats := tr.Stats()
 	if len(stats) != 1 || stats[0].Lost != 2 {
@@ -193,11 +202,11 @@ func TestChatSequenceGivesUpOnAnAuthorThatNeverAnswers(t *testing.T) {
 	tr.Observe(msg("a", 3, "three"))
 
 	for round := 0; round < maxPullAttempts; round++ {
-		if plans := tr.PullPlans(); len(plans) != 1 {
+		if plans := plansOf(tr); len(plans) != 1 {
 			t.Fatalf("round %d: plans = %+v, want one", round, plans)
 		}
 	}
-	if plans := tr.PullPlans(); len(plans) != 0 {
+	if plans := plansOf(tr); len(plans) != 0 {
 		t.Fatalf("still asking after %d attempts: %+v", maxPullAttempts, plans)
 	}
 	stats := tr.Stats()
@@ -213,7 +222,7 @@ func TestChatSequencePullIsBounded(t *testing.T) {
 	tr.Observe(msg("a", 1, "one"))
 	tr.Observe(msg("a", uint64(pb.MaxChatPull*3), "much later"))
 
-	plans := tr.PullPlans()
+	plans := plansOf(tr)
 	if len(plans) != 1 {
 		t.Fatalf("plans = %+v, want one", plans)
 	}
@@ -430,7 +439,10 @@ func TestAnAuthorSaysWhenALineIsBeyondRecovery(t *testing.T) {
 		Sender: a.cfg.AdvertiseAddr, Node: a.Model.NodeID, Seq: 3, Text: "later",
 	})
 	b.pullChatGaps()
-	waitFor(t, "the author to say the line is gone", func() bool { return b.Metrics.ChatLost.Load() > 0 })
+	waitFor(t, "the author to say the line is gone", func() bool {
+		b.pullChatGaps()
+		return b.Metrics.ChatLost.Load() > 0
+	})
 
 	gaps := b.ChatGaps()
 	if len(gaps) != 1 || gaps[0].Outstanding != 0 || gaps[0].Lost != 1 {
@@ -459,7 +471,7 @@ func TestChatSequenceSeedingSurvivesARestart(t *testing.T) {
 	if n := tr.outstanding(); n != 1 {
 		t.Fatalf("outstanding = %d, want 1 — the line missed during the restart was not noticed", n)
 	}
-	plans := tr.PullPlans()
+	plans := plansOf(tr)
 	if len(plans) != 1 || len(plans[0].Seqs) != 1 || plans[0].Seqs[0] != 6 {
 		t.Fatalf("plans = %+v, want a request for seq 6", plans)
 	}
@@ -477,7 +489,7 @@ func TestChatSequenceSeedingNeverInventsAGap(t *testing.T) {
 	if n := tr.outstanding(); n != 0 {
 		t.Fatalf("seeding claimed %d gap(s) from a truncated snapshot", n)
 	}
-	if plans := tr.PullPlans(); len(plans) != 0 {
+	if plans := plansOf(tr); len(plans) != 0 {
 		t.Fatalf("asked for lines a snapshot merely did not include: %+v", plans)
 	}
 	// And it took the highest it saw as the baseline.
@@ -586,7 +598,7 @@ func TestChatSequenceAnnouncementSetsTheBaselineOnMeeting(t *testing.T) {
 	if n := tr.outstanding(); n != 3 {
 		t.Fatalf("outstanding = %d, want 3 (seqs 6, 7, 8)", n)
 	}
-	plans := tr.PullPlans()
+	plans := plansOf(tr)
 	if len(plans) != 1 || len(plans[0].Seqs) != 3 {
 		t.Fatalf("plans = %+v, want one asking for three lines", plans)
 	}
@@ -797,5 +809,38 @@ func TestChatSequenceCapKeepsTheNewestGaps(t *testing.T) {
 	}
 	if got := tr.Stats()[0].Lost; got != 10 { // 4..12 plus the old gap 2
 		t.Fatalf("lost = %d, want 10", got)
+	}
+}
+
+// An author that lost state starts a new run of numbers far ahead. The numbers
+// in between were never used, and only lines of the new run can be missing.
+func TestChatSequenceNewRunClaimsOnlyItsOwnLines(t *testing.T) {
+	const start = 1_800_000_000_000 * model.RunAlign
+	heard := func(tr *chatTracker) {
+		tr.Observe(msg("a", 1, "one"))
+		tr.Observe(msg("a", 3, "three")) // still waiting for 2
+	}
+	for name, tc := range map[string]struct {
+		hit  func(tr *chatTracker)
+		want int
+	}{
+		"heartbeat before the first line": {func(tr *chatTracker) { tr.Announce("a", "10.0.0.2:3137", start) }, 1},
+		"heartbeat, then the second line": {func(tr *chatTracker) {
+			tr.Announce("a", "10.0.0.2:3137", start)
+			tr.Observe(msg("a", start+2, "x"))
+		}, 2},
+		"first line":                      {func(tr *chatTracker) { tr.Observe(msg("a", start+1, "x")) }, 1},
+		"third line":                      {func(tr *chatTracker) { tr.Observe(msg("a", start+3, "x")) }, 3},
+		"heartbeat after the second line": {func(tr *chatTracker) { tr.Announce("a", "10.0.0.2:3137", start+2) }, 3},
+	} {
+		tr := newChatTracker()
+		heard(tr)
+		tc.hit(tr)
+		if got := tr.outstanding(); got != tc.want {
+			t.Errorf("%s: %d outstanding, want %d", name, got, tc.want)
+		}
+		if got := tr.Stats()[0].Lost; got != 0 {
+			t.Errorf("%s: %d reported lost", name, got)
+		}
 	}
 }

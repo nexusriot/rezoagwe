@@ -227,9 +227,9 @@ func TestKeyVersionCarriesItsValueHashAndOmitsItWhenEmpty(t *testing.T) {
 // bytes of live key material on screen and on the clipboard.
 func TestKeyFingerprintVectors(t *testing.T) {
 	cases := []struct{ psk, cluster, want string }{
-		{"", "rezoagwe", "a4b7437d"},
-		{"s3cret", "prod", "f3e8452a"},
-		{"demo", "hwtest", "b526a31e"},
+		{"", "rezoagwe", "4501509b"},
+		{"s3cret", "prod", "0439919f"},
+		{"demo", "hwtest", "ac4dfc2e"},
 	}
 	for _, c := range cases {
 		if got := NewCodec(c.psk, c.cluster).KeyFingerprint(); got != c.want {
@@ -244,5 +244,45 @@ func TestKeyFingerprintIsNotKeyMaterial(t *testing.T) {
 	fp := NewCodec("demo", "hwtest").KeyFingerprint()
 	if fp == hex.EncodeToString(key[:4]) {
 		t.Fatal("the fingerprint is the first four bytes of the framing key")
+	}
+}
+
+func TestAGreetingReachesWhoeverMissedAChange(t *testing.T) {
+	c, behind := NewCodec("k", "c"), NewCodec("k", "c")
+	c.SetKeys("c", "new", []string{"k"}, []string{"accepted"})
+	frames := func(kind MessageKind) [][]byte {
+		f, err := c.Message(kind, Hello{}).Frames("p:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := frames(KindHello)
+	if len(f) != 2 {
+		t.Fatalf("%d frames for somebody who may have been away, want one with each key", len(f))
+	}
+	if _, err := behind.Open(f[1]); err != nil {
+		t.Error(err)
+	}
+	if n := len(frames(KindKV)); n != 1 {
+		t.Errorf("%d frames for data", n)
+	}
+	raw, err := behind.Message(KindHello, Hello{}).Frames("c:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	heard, err := c.Open(raw[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Heard("p:1", heard)
+	for _, kind := range []MessageKind{KindHello, KindKV} {
+		f := frames(kind)
+		if len(f) != 1 {
+			t.Fatalf("%d frames for one who was heard", len(f))
+		}
+		if _, err := behind.Open(f[0]); err != nil {
+			t.Errorf("it is sent what it cannot read: %v", err)
+		}
 	}
 }

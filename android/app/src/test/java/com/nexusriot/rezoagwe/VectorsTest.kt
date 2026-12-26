@@ -9,6 +9,7 @@ import com.nexusriot.rezoagwe.proto.TREE_DEPTH
 import com.nexusriot.rezoagwe.proto.TreeNode
 import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.WireJson
+import com.nexusriot.rezoagwe.proto.describeValue
 import java.io.File
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -35,6 +36,7 @@ class VectorsTest {
         val node: String = "",
         val by: Long = 0,
         val arg: String = "",
+        val to: String = "",
         val out: String = "",
         val view: String = "",
         val error: Boolean = false,
@@ -54,6 +56,7 @@ class VectorsTest {
         val op: String,
         val key: String = "",
         val value: String = "",
+        val to: String = "",
         val by: Long = 0,
         val update: KVUpdate? = null,
         val result: String,
@@ -66,6 +69,7 @@ class VectorsTest {
         val views: Map<String, String>,
         val fingerprint: List<String>,
         val tree: List<TreeNode>,
+        val summary: String,
     )
 
     private val vectors: Vectors = WireJson.decodeFromString(
@@ -79,6 +83,8 @@ class VectorsTest {
         "add" -> Typed.add(v.a, v.node, v.arg)
         // The Go function returns the state unchanged when the element is absent.
         "remove" -> Typed.remove(v.a, v.arg) ?: v.a
+        "hset" -> Typed.setField(v.a, v.node, v.arg, v.to)
+        "hdel" -> Typed.removeField(v.a, v.node, v.arg) ?: v.a
         else -> throw AssertionError("unknown op ${v.op}")
     }
 
@@ -112,6 +118,8 @@ class VectorsTest {
             "incr" -> landed(kv.increment(st.key, st.by))
             "add" -> landed(kv.addElement(st.key, st.value))
             "remove" -> landed(kv.removeElement(st.key, st.value))
+            "hset" -> landed(kv.setField(st.key, st.value, st.to))
+            "hdel" -> landed(kv.removeField(st.key, st.value))
             "apply" -> kv.applyWithReason(st.update!!).let { it.applied to it.refusal }
             "sweep" -> (kv.sweepExpired() > 0) to null
             else -> throw AssertionError("unknown op ${st.op}")
@@ -130,7 +138,7 @@ class VectorsTest {
             assertEquals(s.name, s.expect.clock, kv.snapshotState().first)
             // Compared as they travel, not only as objects: field names and omissions are the contract.
             assertEquals(s.name, WireJson.encodeToString(s.expect.entries), WireJson.encodeToString(kv.updates()))
-            assertEquals(s.name, s.expect.views, kv.entries().associate { it.key to it.value })
+            assertEquals(s.name, s.expect.views, kv.entries().associate { it.key to describeValue(it.value) })
             assertEquals(s.name, s.expect.fingerprint, kv.fingerprint(16, 2).buckets)
 
             fun walk(prefix: String): List<TreeNode> {
@@ -139,6 +147,8 @@ class VectorsTest {
                 return listOf(n) + if (prefix.length < TREE_DEPTH) "0123456789abcdef".flatMap { walk(prefix + it) } else emptyList()
             }
             assertEquals(s.name, s.expect.tree, walk(""))
+            assertEquals(s.name, s.expect.summary, kv.treeSummary())
+            assertEquals(s.name, 0, kv.updates(s.expect.summary).size)
 
             val (clock, entries) = kv.snapshotState()
             val saved = WireJson.decodeFromString<PersistState>(

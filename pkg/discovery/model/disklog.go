@@ -2,6 +2,7 @@ package model
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -11,12 +12,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	log "github.com/sirupsen/logrus"
+
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // Disk-backed storage: an append-only log of records in numbered segments.
@@ -27,6 +29,14 @@ import (
 //
 //	record  = length(4) crc32c(4) payload
 //	payload = metaLength(4) meta(JSON) value
+//
+// An encrypted segment begins with the header that names its key, and each of
+// its records holds
+//
+//	payload = sealedMark(4) nonce box
+//
+// with the payload above in the box. Every segment is one or the other. When the
+// key changes, new segments use the new one and the old are compacted away.
 //
 // Later records win. Space is reclaimed from the oldest segment forward, which
 // is what makes it safe to forget a removal: nothing older is left for it to
@@ -56,7 +66,7 @@ type valueRef struct {
 	seg uint32
 	rec uint32 // whole record, header included
 	at  int64  // record start
-	off int64  // value start
+	off int64  // value start, unless it is encrypted
 	n   uint32 // value length
 	crc uint32 // of the value alone, checked on every read
 }
@@ -74,12 +84,14 @@ type recordMeta struct {
 }
 
 type diskLog struct {
-	dir string
+	dir   string
+	vault *vault.Vault
 
 	// mu guards the maps, not the files: appends are serialised by the
 	// persister, and reads use ReadAt.
 	mu    sync.RWMutex
 	files map[uint32]*os.File
+	keys  map[uint32]*vault.Key // nil for a segment that is not encrypted
 	sizes map[uint32]int64
 	dead  map[uint32]int64
 	// active is the segment being appended to.
@@ -90,43 +102,85 @@ type diskLog struct {
 
 	// readErr is the first failure to read a value back.
 	readErr error
+
+	// setAside is the copy made before damage was cut out while opening.
+	setAside string
+}
+
+// sealedMark is where an unencrypted payload has a length, and larger than any.
+var sealedMark = []byte{0xe3, 'r', 'z', 'g'}
+
+// recordsAt is where the records of a segment begin.
+func recordsAt(key *vault.Key) int64 {
+	if key == nil {
+		return 0
+	}
+	return int64(vault.HeaderLen)
+}
+
+// decodePayload takes the payload of a record apart.
+func decodePayload(payload []byte, key *vault.Key) (m recordMeta, value []byte, err error) {
+	if key != nil {
+		if !bytes.HasPrefix(payload, sealedMark) {
+			return m, nil, errors.New("not encrypted, in an encrypted segment")
+		}
+		if payload, err = key.Open(vault.Segment, payload[len(sealedMark):]); err != nil {
+			return m, nil, err
+		}
+	}
+	if len(payload) < 4 || 4+int64(binary.BigEndian.Uint32(payload)) > int64(len(payload)) {
+		return m, nil, errors.New("implausible metadata length")
+	}
+	end := 4 + int64(binary.BigEndian.Uint32(payload))
+	err = json.Unmarshal(payload[4:end], &m)
+	return m, payload[end:], err
 }
 
 func segmentPath(dir string, seg uint32) string {
 	return filepath.Join(dir, fmt.Sprintf("%08d.log", seg))
 }
 
-// openDiskLog opens a log and returns the state it records.
-func openDiskLog(dir string) (*diskLog, PersistState, error) {
-	d := &diskLog{dir: dir, files: map[uint32]*os.File{}, sizes: map[uint32]int64{}, dead: map[uint32]int64{}}
+// openDiskLog opens a log and returns the state it records. When anything has to
+// be left out it calls distrust first: a crash in the middle must not
+// leave a log that looks whole with a file that vouches for it (writer.go).
+func openDiskLog(dir string, v *vault.Vault, distrust func() error) (*diskLog, PersistState, error) {
+	d := &diskLog{dir: dir, vault: v, keys: map[uint32]*vault.Key{}, files: map[uint32]*os.File{}, sizes: map[uint32]int64{}, dead: map[uint32]int64{}}
 	state := PersistState{Entries: map[string]kvEntry{}}
-	names, err := os.ReadDir(dir)
+	segs, err := listSegments(dir)
 	if err != nil {
 		return nil, state, err
 	}
-	var segs []uint32
-	for _, de := range names {
-		var seg uint32
-		if _, err := fmt.Sscanf(de.Name(), "%08d.log", &seg); err == nil && seg > 0 && de.Name() == filepath.Base(segmentPath(dir, seg)) {
-			segs = append(segs, seg)
-		}
-	}
-	sort.Slice(segs, func(i, j int) bool { return segs[i] < segs[j] })
 	for i, seg := range segs {
-		if err := d.replaySegment(seg, i == len(segs)-1, &state); err != nil {
+		if err := d.replaySegment(seg, i == len(segs)-1, &state, distrust); err != nil {
 			d.close()
-			return nil, state, err
+			if !errors.Is(err, errHole) {
+				return nil, state, err
+			}
+			if err := distrust(); err != nil {
+				return nil, state, err
+			}
+			aside, err := cutDamage(dir, segs, d.keys[seg])
+			if err != nil {
+				return nil, state, fmt.Errorf("%s is damaged, and could not be set aside: %w", segmentPath(dir, seg), err)
+			}
+			d, state, err := openDiskLog(dir, v, distrust) // every record is intact now
+			if d != nil {
+				d.setAside = aside
+			}
+			return d, state, err
 		}
 	}
-	if len(segs) == 0 {
+	// Nothing may be added to a segment that is not stored the way it would be now.
+	if len(segs) == 0 || !v.Current(d.keys[d.active]) {
 		if err := d.roll(); err != nil {
+			d.close()
 			return nil, state, err
 		}
 	}
 	return d, state, nil
 }
 
-func (d *diskLog) replaySegment(seg uint32, last bool, state *PersistState) error {
+func (d *diskLog) replaySegment(seg uint32, last bool, state *PersistState, distrust func() error) error {
 	f, err := os.OpenFile(segmentPath(d.dir, seg), os.O_RDWR, 0o600)
 	if err != nil {
 		return err
@@ -137,12 +191,19 @@ func (d *diskLog) replaySegment(seg uint32, last bool, state *PersistState) erro
 		return err
 	}
 	d.files[seg], d.sizes[seg], d.active = f, info.Size(), seg
+	head := make([]byte, vault.HeaderLen)
+	if n, _ := f.ReadAt(head, 0); n == len(head) && vault.Sealed(head) {
+		if d.keys[seg], err = d.vault.Key(head); err != nil {
+			return err
+		}
+	}
+	key := d.keys[seg]
 	kill := func(r valueRef) {
 		if r.seg != 0 {
 			d.dead[r.seg] += int64(r.rec)
 		}
 	}
-	end, err := scanSegment(f, info.Size(), func(m recordMeta, value []byte, ref valueRef) error {
+	end, err := scanSegment(f, info.Size(), key, func(m recordMeta, value []byte, ref valueRef) error {
 		ref.seg = seg
 		switch m.Kind {
 		case "e":
@@ -183,8 +244,17 @@ func (d *diskLog) replaySegment(seg uint32, last bool, state *PersistState) erro
 		return nil
 	})
 	if errors.Is(err, errTorn) && last {
+		if data, err := os.ReadFile(f.Name()); err != nil {
+			return err
+		} else if nextRecord(data, end+1, key) < int64(len(data)) {
+			return errHole
+		}
 		// The write that was under way when the process died. Nothing after it
-		// was ever acknowledged.
+		// was ever acknowledged. A clean stop leaves none, so if there is a file
+		// that speaks of one, this is damage after all.
+		if err := distrust(); err != nil {
+			return err
+		}
 		if err := f.Truncate(end); err != nil {
 			return err
 		}
@@ -199,11 +269,94 @@ func (d *diskLog) replaySegment(seg uint32, last bool, state *PersistState) erro
 
 var errTorn = errors.New("incomplete record")
 
+// errHole is damage that looks like a write cut short, but has intact records
+// after it.
+var errHole = errors.New("intact records after a damaged one")
+
+// cutDamage rewrites the last of segs with its intact records alone, after
+// setting the whole log aside under the name it returns. The copy is a log of
+// its own, which `rezoagwectl inspect` and `recover` can read.
+func cutDamage(dir string, segs []uint32, key *vault.Key) (string, error) {
+	aside := fmt.Sprintf("%s.damaged-%d", dir, time.Now().UnixNano())
+	if err := os.Mkdir(aside, 0o700); err != nil {
+		return "", err
+	}
+	last := segs[len(segs)-1]
+	data, err := os.ReadFile(segmentPath(dir, last))
+	if err != nil {
+		return "", err
+	}
+	for _, seg := range segs {
+		from, to := segmentPath(dir, seg), segmentPath(aside, seg)
+		// Earlier segments never change, so a link is as good as a copy. The
+		// last one is replaced below, not written to, but it is copied all the
+		// same: a later run would append to a shared file.
+		if seg != last && os.Link(from, to) == nil {
+			continue
+		}
+		body := data
+		if seg != last {
+			if body, err = os.ReadFile(from); err != nil {
+				return "", err
+			}
+		}
+		if err := writeSynced(to, body); err != nil {
+			return "", err
+		}
+	}
+	if err := syncDirectory(aside); err != nil {
+		return "", err
+	}
+	if err := syncDirectory(filepath.Dir(aside)); err != nil {
+		return "", err
+	}
+
+	intact := bytes.Clone(data[:recordsAt(key)])
+	for at := nextRecord(data, recordsAt(key), key); at < int64(len(data)); {
+		_, _, n, err := decodeRecord(data[at:], key)
+		if err != nil {
+			return "", err
+		}
+		intact = append(intact, data[at:at+n]...)
+		at = nextRecord(data, at+n, key)
+	}
+	tmp := segmentPath(dir, last) + ".tmp"
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := writeSynced(tmp, intact); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, segmentPath(dir, last)); err != nil {
+		return "", err
+	}
+	return aside, syncDirectory(dir)
+}
+
+// writeSynced creates a file, which must not exist, and syncs it.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path) // ours, and incomplete
+	}
+	return err
+}
+
 // scanSegment visits every record, returning the offset after the last intact
 // one. errTorn is damage that runs to the end of the file.
-func scanSegment(f *os.File, size int64, visit func(recordMeta, []byte, valueRef) error) (int64, error) {
-	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, size), 1<<20)
-	var at int64
+func scanSegment(f *os.File, size int64, key *vault.Key, visit func(recordMeta, []byte, valueRef) error) (int64, error) {
+	at := recordsAt(key)
+	r := bufio.NewReaderSize(io.NewSectionReader(f, at, size-at), 1<<20)
 	for at < size {
 		var head [recordHeader]byte
 		if _, err := io.ReadFull(r, head[:]); err != nil {
@@ -227,17 +380,12 @@ func scanSegment(f *os.File, size int64, visit func(recordMeta, []byte, valueRef
 			}
 			return at, errors.New("checksum mismatch")
 		}
-		metaLen := int64(binary.BigEndian.Uint32(payload))
-		if 4+metaLen > n {
-			return at, errors.New("implausible metadata length")
-		}
-		var m recordMeta
-		if err := json.Unmarshal(payload[4:4+metaLen], &m); err != nil {
+		m, value, err := decodePayload(payload, key)
+		if err != nil {
 			return at, err
 		}
-		value := payload[4+metaLen:]
 		ref := valueRef{
-			rec: uint32(recordHeader + n), at: at, off: at + recordHeader + 4 + metaLen,
+			rec: uint32(recordHeader + n), at: at, off: next - int64(len(value)),
 			n: uint32(len(value)), crc: crc32.Checksum(value, castagnoli),
 		}
 		if err := visit(m, value, ref); err != nil {
@@ -254,9 +402,22 @@ func (d *diskLog) roll() error {
 	if err != nil {
 		return err
 	}
+	key := d.vault.Sealer()
+	if key != nil {
+		// Synced, so that what a crash leaves of a segment with records in it
+		// always says which key they need.
+		if _, err = f.Write(key.Header()); err == nil {
+			err = f.Sync()
+		}
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.files[seg], d.active = f, seg
+	d.files[seg], d.keys[seg], d.sizes[seg], d.active = f, key, recordsAt(key), seg
 	return nil
 }
 
@@ -275,11 +436,14 @@ func (d *diskLog) appendRecord(m recordMeta, value string) (valueRef, error) {
 	if err != nil {
 		return valueRef{}, err
 	}
-	n := 4 + len(meta) + len(value)
-	buf := make([]byte, recordHeader+4, recordHeader+n)
-	binary.BigEndian.PutUint32(buf, uint32(n))
+	buf := make([]byte, recordHeader+4, recordHeader+4+len(meta)+len(value))
 	binary.BigEndian.PutUint32(buf[recordHeader:], uint32(len(meta)))
 	buf = append(append(buf, meta...), value...)
+	if key := d.keys[d.active]; key != nil {
+		box := key.Seal(vault.Segment, buf[recordHeader:])
+		buf = append(append(buf[:recordHeader:recordHeader], sealedMark...), box...)
+	}
+	binary.BigEndian.PutUint32(buf, uint32(len(buf)-recordHeader))
 	binary.BigEndian.PutUint32(buf[4:], crc32.Checksum(buf[recordHeader:], castagnoli))
 
 	f, at := d.files[d.active], d.sizes[d.active]
@@ -291,7 +455,7 @@ func (d *diskLog) appendRecord(m recordMeta, value string) (valueRef, error) {
 	d.sizes[d.active] = at + int64(len(buf))
 	d.mu.Unlock()
 	return valueRef{
-		seg: d.active, rec: uint32(len(buf)), at: at, off: at + int64(recordHeader+4+len(meta)),
+		seg: d.active, rec: uint32(len(buf)), at: at, off: at + int64(len(buf)-len(value)),
 		n: uint32(len(value)), crc: crc32.Checksum([]byte(value), castagnoli),
 	}, nil
 }
@@ -331,12 +495,11 @@ func (d *diskLog) appendState(s PersistState) error {
 
 func (d *diskLog) read(ref valueRef) (string, error) {
 	d.mu.RLock()
-	f := d.files[ref.seg]
+	f, key := d.files[ref.seg], d.keys[ref.seg]
 	d.mu.RUnlock()
-	buf := make([]byte, ref.n)
 	err := ErrUnreadable
 	if f != nil {
-		if _, rerr := f.ReadAt(buf, ref.off); rerr != nil {
+		if buf, rerr := readValue(f, key, ref); rerr != nil {
 			err = fmt.Errorf("%w: %s", ErrUnreadable, rerr)
 		} else if crc32.Checksum(buf, castagnoli) == ref.crc {
 			return string(buf), nil
@@ -350,6 +513,20 @@ func (d *diskLog) read(ref valueRef) (string, error) {
 	}
 	d.mu.Unlock()
 	return "", err
+}
+
+func readValue(f *os.File, key *vault.Key, ref valueRef) ([]byte, error) {
+	if key == nil {
+		buf := make([]byte, ref.n)
+		_, err := f.ReadAt(buf, ref.off)
+		return buf, err
+	}
+	buf := make([]byte, ref.rec)
+	if _, err := f.ReadAt(buf, ref.at); err != nil {
+		return nil, err
+	}
+	_, value, err := decodePayload(buf[recordHeader:], key)
+	return value, err
 }
 
 func (d *diskLog) readError() error {
@@ -380,16 +557,21 @@ func (d *diskLog) close() {
 }
 
 // oldestToCompact is the segment to reclaim next, or 0 while less than half of
-// a log worth compacting is reclaimable.
+// a log worth compacting is reclaimable. A segment that is not stored the way it
+// would be now is reclaimed too, after everything older than it.
 func (d *diskLog) oldestToCompact() uint32 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	var total, dead int64
-	oldest := d.active
+	oldest, stale := d.active, false
 	for seg, n := range d.sizes {
 		total += n
 		dead += d.dead[seg]
 		oldest = min(oldest, seg)
+		stale = stale || !d.vault.Current(d.keys[seg])
+	}
+	if stale {
+		return oldest
 	}
 	if total <= compactMinBytes || dead*2 <= total {
 		return 0
@@ -403,6 +585,7 @@ func (d *diskLog) drop(seg uint32) error {
 	delete(d.files, seg)
 	delete(d.sizes, seg)
 	delete(d.dead, seg)
+	delete(d.keys, seg)
 	d.mu.Unlock()
 	f.Close()
 	return os.Remove(segmentPath(d.dir, seg))
@@ -530,7 +713,7 @@ func (kv *KVStore) compactDisk(s PersistState) error {
 			from, to valueRef
 		}
 		var moves []moved
-		_, err := scanSegment(d.files[seg], d.sizes[seg], func(m recordMeta, value []byte, ref valueRef) error {
+		_, err := scanSegment(d.files[seg], d.sizes[seg], d.keys[seg], func(m recordMeta, value []byte, ref valueRef) error {
 			if m.Kind != "e" {
 				return nil
 			}
@@ -588,7 +771,7 @@ func (kv *KVStore) compactDisk(s PersistState) error {
 
 func isDisk(mode string) bool { return mode == "disk" || mode == "disk-sync" }
 
-func (p *Persister) diskDir() string { return strings.TrimSuffix(p.path, ".json") + ".db" }
+func (p *Persister) diskDir() string { return diskDirOf(p.path) }
 
 // loadDisk opens the log, creating it from an existing state file the first
 // time a node runs in a disk mode. The log is built beside its final name and
@@ -607,7 +790,7 @@ func (p *Persister) loadDisk() (PersistState, bool, error) {
 			if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 				return state, false, mkErr
 			}
-			d, _, openErr := openDiskLog(dir)
+			d, _, openErr := openDiskLog(dir, p.vault, p.distrust)
 			if openErr != nil {
 				return state, false, openErr
 			}
@@ -620,11 +803,12 @@ func (p *Persister) loadDisk() (PersistState, bool, error) {
 	} else if err != nil {
 		return PersistState{}, false, err
 	}
-	d, state, err := openDiskLog(dir)
+	d, state, err := openDiskLog(dir, p.vault, p.distrust)
 	if err != nil {
 		return PersistState{}, false, fmt.Errorf("disk log %s: %w", dir, err)
 	}
 	p.disk = d
+	p.noteDamage(d)
 	p.retire(p.path, "migrated")
 	p.retire(p.path+".wal", "migrated")
 	return state, state.NodeID != "", nil
@@ -639,7 +823,7 @@ func (p *Persister) migrateToDisk(state PersistState, found bool) error {
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return err
 	}
-	d, _, err := openDiskLog(tmp)
+	d, _, err := openDiskLog(tmp, p.vault, p.distrust)
 	if err != nil {
 		return err
 	}
@@ -679,11 +863,12 @@ func (p *Persister) leaveDisk() error {
 		}
 		return err
 	}
-	d, state, err := openDiskLog(dir)
+	d, state, err := openDiskLog(dir, p.vault, p.distrust)
 	if err != nil {
 		return fmt.Errorf("disk log %s: %w", dir, err)
 	}
 	defer d.close()
+	p.noteDamage(d)
 	for k, e := range state.Entries {
 		if e.Value == "" && e.ref.n > 0 {
 			v, err := d.read(e.ref)
@@ -703,6 +888,25 @@ func (p *Persister) leaveDisk() error {
 	}
 	p.retire(p.path+".wal", "migrated")
 	return os.Rename(dir, fmt.Sprintf("%s.retired-%d", dir, time.Now().UnixNano()))
+}
+
+// distrust makes this start one that knows it may have lost something.
+func (p *Persister) distrust() error {
+	if err := discard(p.path + ".writer"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// noteDamage reports a log that lost records on opening.
+func (p *Persister) noteDamage(d *diskLog) {
+	if d.setAside == "" {
+		return
+	}
+	p.healthMu.Lock()
+	p.health.Damaged = d.setAside
+	p.healthMu.Unlock()
+	log.Errorf("part of %s was damaged and has been left out; the log as it was is in %s", d.dir, d.setAside)
 }
 
 // retire renames a superseded file, if it is there.

@@ -1,0 +1,407 @@
+{
+ "keys": [
+  {
+   "psk": "",
+   "cluster": "",
+   "key": "3a76db24f9599006199ad6e1ec5135161ff274295c27a036b712d113003d83fb",
+   "id": "4501509b"
+  },
+  {
+   "psk": "",
+   "cluster": "rezoagwe",
+   "key": "3a76db24f9599006199ad6e1ec5135161ff274295c27a036b712d113003d83fb",
+   "id": "4501509b"
+  },
+  {
+   "psk": "s3cret",
+   "cluster": "prod",
+   "key": "8a7a3e12d6c9876d25c0ff885d18b689944529bf1750b71c2ade66800b332f06",
+   "id": "0439919f"
+  },
+  {
+   "psk": "demo",
+   "cluster": "hwtest",
+   "key": "250247c55ea180e8ab886600a2cc09ce1402be184b2a99a2b80ada81768cc3f5",
+   "id": "ac4dfc2e"
+  },
+  {
+   "psk": "пароль 🔑",
+   "cluster": "кластер",
+   "key": "c9d3d17839efd62dcb254ad1402e2af710f989bbdb8f14555e63ccb4b33c34ce",
+   "id": "e752aca0"
+  },
+  {
+   "psk": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "cluster": "",
+   "key": "14faaa5017c651597b097a319755be23988088d3be68c15f7bd4ae81dc14dfd3",
+   "id": "79171063"
+  }
+ ],
+ "frames": [
+  {
+   "psk": "",
+   "cluster": "",
+   "kind": 5,
+   "ts": 1800000000,
+   "nonce": "000102030405060708090a0b0c0d0e0f1011121314151617",
+   "body": "{\"from\":\"10.0.0.1:3137\"}",
+   "sealed": "e34501509b000102030405060708090a0b0c0d0e0f101112131415161721353505f3285d5b7077fb9edb8542b2bfd1d33e0ea402dbda92e64e8633f15adc01c6c350adeeab56a5d18c9270f7b068",
+   "signed": "050001020304050607000000006b49d2004584a8ab6d9ec8637cdf0651b47e65ea5a14f3ca7e1bd59985393269bead9ca17b2266726f6d223a2231302e302e302e313a33313337227d"
+  },
+  {
+   "psk": "s3cret",
+   "cluster": "prod",
+   "kind": 0,
+   "ts": 1800000001,
+   "nonce": "fff8f1eae3dcd5cec7c0b9b2aba49d968f88817a736c655e",
+   "body": "{\"action\":\"set\",\"key\":\"é\",\"value\":\"AP/+gEE=\",\"version\":{\"counter\":1,\"node\":\"n\"},\"enc\":\"b64\"}",
+   "sealed": "e30439919ffff8f1eae3dcd5cec7c0b9b2aba49d968f88817a736c655ed9231979dbbd56f863dd8087c509633ab0fa0c4144084868011ccb4655865e91323223629ef5a336a85b674045d3703ecc9f377aaa635d10d8b92e7ddba10de36cefd1dd78faca77c2ab7ae485817b2b6e25a5bf075317c4c135568423e4868167939be649c3fa78e6d85168014d329a77bf6b5846d2",
+   "signed": "00fff8f1eae3dcd5ce000000006b49d2013d0fbbf58ee83313144a1678f5f3d3db16b38220da37447d01d99136448b8dc77b22616374696f6e223a22736574222c226b6579223a22c3a9222c2276616c7565223a2241502f2b6745453d222c2276657273696f6e223a7b22636f756e746572223a312c226e6f6465223a226e227d2c22656e63223a22623634227d"
+  },
+  {
+   "psk": "s3cret",
+   "cluster": "prod",
+   "kind": 22,
+   "ts": 0,
+   "nonce": "000102030405060708090a0b0c0d0e0f1011121314151617",
+   "body": "",
+   "sealed": "e30439919f000102030405060708090a0b0c0d0e0f1011121314151617c525424e2c9747c159d66e30e630e9f8a024ea1b08d3e25767",
+   "signed": "1600010203040506070000000000000000700db4ccacd676179c0f0a55ef2f125799f9f4f672d317bf4d616062ba208417"
+  }
+ ],
+ "values": [
+  {
+   "bytes": "",
+   "value": "",
+   "enc": "",
+   "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "bytes": "74657874",
+   "value": "text",
+   "enc": "",
+   "hash": "982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1"
+  },
+  {
+   "bytes": "00",
+   "value": "\u0000",
+   "enc": "",
+   "hash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+  },
+  {
+   "bytes": "ff",
+   "value": "/w==",
+   "enc": "b64",
+   "hash": "a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89"
+  },
+  {
+   "bytes": "00fffe8041",
+   "value": "AP/+gEE=",
+   "enc": "b64",
+   "hash": "c32faad327e9fbcd91a8068d2fb554587a2fce3b202d14223fa78d99ddd13d0f"
+  },
+  {
+   "bytes": "eda080",
+   "value": "7aCA",
+   "enc": "b64",
+   "hash": "91a681b998555fb475479817b126c94e57e52011fa1842c5d188795a4a05226b"
+  },
+  {
+   "bytes": "c3a9c3",
+   "value": "w6nD",
+   "enc": "b64",
+   "hash": "470c6a91bceaaff82f7e55a077a22682d7dddc3180cc3e4d24b9b3f6aae5c52d"
+  },
+  {
+   "bytes": "efbfbd",
+   "value": "�",
+   "enc": "",
+   "hash": "83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097"
+  },
+  {
+   "bytes": "f09f9880",
+   "value": "😀",
+   "enc": "",
+   "hash": "f0443a342c5ef54783a111b51ba56c938e474c32324d90c3a60c9c8e3a37e2d9"
+  },
+  {
+   "bytes": "f4908080",
+   "value": "9JCAgA==",
+   "enc": "b64",
+   "hash": "fb16995ef3b5d7c2c81b153f945979f1db35ebc62b17616cdc896f8e7836d371"
+  },
+  {
+   "bytes": "c080",
+   "value": "wIA=",
+   "enc": "b64",
+   "hash": "4df51a863599ce9b7e9cac29d2144a68d0509897aa26626ded17edb0c761bd52"
+  }
+ ],
+ "refused": [
+  {
+   "bytes": "",
+   "value": "_w==",
+   "enc": "b64",
+   "hash": ""
+  },
+  {
+   "bytes": "",
+   "value": "/x==",
+   "enc": "b64",
+   "hash": ""
+  },
+  {
+   "bytes": "",
+   "value": "/w",
+   "enc": "b64",
+   "hash": ""
+  },
+  {
+   "bytes": "",
+   "value": "/w==\n",
+   "enc": "b64",
+   "hash": ""
+  },
+  {
+   "bytes": "",
+   "value": "*",
+   "enc": "b64",
+   "hash": ""
+  },
+  {
+   "bytes": "",
+   "value": "x",
+   "enc": "gzip",
+   "hash": ""
+  }
+ ],
+ "messages": [
+  {
+   "kind": 5,
+   "body": {
+    "from": "h:1",
+    "nick": "n",
+    "id": "n1",
+    "chat_seq": 9,
+    "caps": [
+     "history",
+     "confirm",
+     "maps"
+    ]
+   }
+  },
+  {
+   "kind": 13,
+   "body": {
+    "from": "h:2",
+    "seqs": [
+     3,
+     1099511627776
+    ],
+    "author": "n1"
+   }
+  },
+  {
+   "kind": 13,
+   "body": {
+    "from": "h:2",
+    "seqs": [
+     3
+    ]
+   }
+  },
+  {
+   "kind": 14,
+   "body": {
+    "from": "h:2",
+    "messages": [
+     {
+      "sender": "h:1",
+      "nick": "é",
+      "text": "said",
+      "ts": 7,
+      "seq": 3,
+      "node": "n1",
+      "key": "k",
+      "sig": "s"
+     }
+    ],
+    "unavailable": [
+     4
+    ],
+    "author": "n1"
+   }
+  },
+  {
+   "kind": 5,
+   "body": {
+    "from": "h:1",
+    "caps": [
+     "rules"
+    ],
+    "members": "m",
+    "rules": "r",
+    "session": "c2Vzc2lvbg=="
+   }
+  },
+  {
+   "kind": 17,
+   "body": {
+    "from": "h:1",
+    "records": [
+     {
+      "member": "aa",
+      "role": "writer",
+      "seq": 1,
+      "at": 2,
+      "by": "b",
+      "sig": "s"
+     }
+    ],
+    "rules": [
+     {
+      "prefix": "",
+      "writers": [
+       "*"
+      ],
+      "seq": 1,
+      "at": 2,
+      "by": "b",
+      "sig": "s"
+     },
+     {
+      "prefix": "é/",
+      "writers": [],
+      "off": true,
+      "seq": 3,
+      "at": 4,
+      "by": "b",
+      "sig": "s"
+     }
+    ]
+   }
+  },
+  {
+   "kind": 2,
+   "body": {
+    "from": "h:2",
+    "session": "c2Vzc2lvbg=="
+   }
+  },
+  {
+   "kind": 2,
+   "body": {
+    "from": "h:2"
+   }
+  },
+  {
+   "kind": 2,
+   "body": {
+    "from": "h:2",
+    "have": "c3Vt",
+    "chunks": true,
+    "chat_lines": 5000,
+    "chat_since": 100
+   }
+  },
+  {
+   "kind": 3,
+   "body": {
+    "kv": [
+     {
+      "action": "set",
+      "key": "k",
+      "value": "v",
+      "version": {
+       "counter": 5,
+       "node": "n1"
+      },
+      "by": "b",
+      "sig": "s"
+     }
+    ],
+    "typed": [
+     {
+      "action": "set",
+      "key": "m",
+      "value": "[[\"f\",1,\"n1\",null]]",
+      "version": {
+       "counter": 6,
+       "node": "n1"
+      },
+      "type": "map"
+     }
+    ],
+    "chat": [
+     {
+      "ts": 7,
+      "sender": "h:1",
+      "nick": "é",
+      "text": "said",
+      "seq": 3,
+      "node": "n1",
+      "key": "k",
+      "sig": "s"
+     }
+    ],
+    "more": true
+   }
+  },
+  {
+   "kind": 3,
+   "body": {
+    "kv": []
+   }
+  },
+  {
+   "kind": 18,
+   "body": {
+    "from": "h:2",
+    "update": {
+     "action": "set",
+     "key": "k",
+     "value": "v",
+     "version": {
+      "counter": 5,
+      "node": "n1"
+     },
+     "by": "b",
+     "sig": "s"
+    }
+   }
+  },
+  {
+   "kind": 18,
+   "body": {
+    "from": "h:2",
+    "update": {
+     "action": "set",
+     "key": "m",
+     "value": "[[\"f\",1,\"n1\",null]]",
+     "version": {
+      "counter": 6,
+      "node": "n1"
+     },
+     "type": "map"
+    }
+   }
+  },
+  {
+   "kind": 19,
+   "body": {
+    "from": "h:1",
+    "id": "n1",
+    "state": "refused",
+    "reason": "why"
+   }
+  },
+  {
+   "kind": 19,
+   "body": {
+    "from": "h:1",
+    "id": "n1",
+    "state": "synced"
+   }
+  }
+ ]
+}

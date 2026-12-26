@@ -114,6 +114,66 @@ func TestAJoinerReceivesACounterAsACounter(t *testing.T) {
 	valueEverywhere(t, cluster, preJoinCounter, "5", converge)
 }
 
+// A node that lost what it last published used to count on from the older
+// number, and every peer took its next increments for ones it already had. Its
+// next plain write could take a version it had already used for another value.
+func TestWritesAfterAnOlderStateIsPutBackStillCount(t *testing.T) {
+	all := append([]node{rollback}, core...)
+	rollback.mustOperate(t, "/counter/typed/rolled?by=3", "")
+	rollback.put(t, "rollback/save", "now")
+	eventually(t, "node-rollback to copy its state", converge, func() (bool, string) {
+		return countText(rollback.chat(t), "saved") > 0, "not yet"
+	})
+	rollback.mustOperate(t, "/counter/typed/rolled?by=4", "")
+	rollback.mustOperate(t, "/set/typed/rolled-set?op=add", "lost")
+	rollback.put(t, "typed/rolled-plain", "lost")
+	heard := func(text string) {
+		t.Helper()
+		for _, n := range core {
+			eventually(t, n.name+" to hear "+text, converge, func() (bool, string) {
+				return countText(n.chat(t), text) == 1, "not yet"
+			})
+		}
+	}
+	for _, text := range []string{"rolled one", "rolled two", "rolled three"} {
+		rollback.say(t, text)
+		heard(text)
+	}
+	valueEverywhere(t, all, "typed/rolled-plain", "lost", converge)
+	valueEverywhere(t, all, "typed/rolled", "7", converge)
+	valueEverywhere(t, all, "typed/rolled-set", `["lost"]`, converge)
+
+	id := rollback.health(t).NodeID
+	before := rollback.health(t).UptimeSec
+	rollback.put(t, "rollback/restore", "now")
+	eventually(t, "node-rollback to come back", settle, func() (bool, string) {
+		if err := rollback.ready(); err != nil {
+			return false, err.Error()
+		}
+		return rollback.health(t).UptimeSec < before, "still the first process"
+	})
+	if now := rollback.health(t).NodeID; now != id {
+		t.Fatalf("came back as another node: %s, was %s", now, id)
+	}
+	lost := map[string]float64{}
+	for _, n := range core {
+		lost[n.name] = n.metric(t, `rezoagwe_chat_lost_total`)
+	}
+	rollback.say(t, "rolled back") // a number they have all heard already, once
+	heard("rolled back")
+	for _, n := range core {
+		if got := n.metric(t, `rezoagwe_chat_lost_total`); got != lost[n.name] {
+			t.Errorf("%s took the numbers skipped for %v lost lines", n.name, got-lost[n.name])
+		}
+	}
+	rollback.put(t, "typed/rolled-plain", "after")
+	rollback.mustOperate(t, "/counter/typed/rolled?by=2", "")
+	valueEverywhere(t, all, "typed/rolled-plain", "after", converge)
+	rollback.mustOperate(t, "/set/typed/rolled-set?op=add", "after")
+	valueEverywhere(t, all, "typed/rolled", "9", converge)
+	valueEverywhere(t, all, "typed/rolled-set", `["after","lost"]`, converge)
+}
+
 func TestTypedValuesLeaveNoDifferences(t *testing.T) {
 	eventually(t, "typed keys to agree on every replica", converge, func() (bool, string) {
 		for _, p := range a.consistency(t).Peers {

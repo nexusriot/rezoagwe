@@ -12,11 +12,13 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,8 +42,11 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val TIME = SimpleDateFormat("HH:mm:ss", Locale.US)
+private val DATE_TIME = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+private const val HISTORY_PAGE = 100
 
 @Composable
 fun ChatScreen(node: NodeEngine) {
@@ -53,6 +58,8 @@ fun ChatScreen(node: NodeEngine) {
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    var browsing by rememberSaveable { mutableStateOf(false) }
+    if (browsing) return HistoryPane(node, status.addr) { browsing = false }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
@@ -97,6 +104,9 @@ fun ChatScreen(node: NodeEngine) {
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { send() }),
             )
+            IconButton(onClick = { browsing = true }) {
+                Icon(Icons.Filled.History, contentDescription = "Older messages")
+            }
             IconButton(
                 enabled = draft.isNotBlank(),
                 onClick = send,
@@ -107,9 +117,83 @@ fun ChatScreen(node: NodeEngine) {
     }
 }
 
+/**
+ * What was said before, a page at a time, and searched. It stands still while new
+ * lines arrive; the live conversation is behind it.
+ */
 @Composable
-private fun ChatLine(entry: ChatEntry, selfAddr: String, selfId: String) {
-    val stamp = TIME.format(Date(entry.ts * 1000))
+private fun HistoryPane(node: NodeEngine, selfAddr: String, onClose: () -> Unit) {
+    var typed by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
+    // Not saved: a history has no room in saved state. It is read again.
+    var lines by remember { mutableStateOf<List<ChatEntry>>(emptyList()) }
+    var next by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(true) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val search = { query = typed.trim() }
+
+    androidx.activity.compose.BackHandler(onBack = onClose)
+    LaunchedEffect(node, query) {
+        loading = true
+        val page = withContext(Dispatchers.IO) { node.chatPage(query = query, limit = HISTORY_PAGE) }
+        lines = page.lines
+        next = page.next
+        loading = false
+        if (lines.isNotEmpty()) listState.scrollToItem(lines.size) // the button above them counts
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = typed,
+                onValueChange = { typed = it },
+                modifier = Modifier.weight(1f),
+                label = { Text("Search the conversation") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { search() }),
+            )
+            TextButton(onClick = search) { Text("Search") }
+            TextButton(onClick = onClose) { Text("Back to now") }
+        }
+        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            item {
+                if (next.isNotEmpty()) {
+                    TextButton(enabled = !loading, onClick = {
+                        loading = true
+                        val asked = query
+                        scope.launch {
+                            val page = withContext(Dispatchers.IO) { node.chatPage(next, asked, HISTORY_PAGE) }
+                            if (asked == query) { // else another search has replaced this one
+                                lines = page.lines + lines
+                                next = page.next
+                                // What was on top stays where it was.
+                                listState.scrollToItem(page.lines.size + 1)
+                            }
+                            loading = false
+                        }
+                    }) { Text("Show older lines") }
+                } else {
+                    Text(
+                        text = when {
+                            loading -> "Reading…"
+                            lines.isEmpty() && query.isNotEmpty() -> "Nothing here holds “$query”."
+                            else -> "This is the oldest line kept here."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+            items(lines) { entry -> ChatLine(entry, selfAddr, node.nodeId, DATE_TIME) }
+        }
+    }
+}
+
+@Composable
+private fun ChatLine(entry: ChatEntry, selfAddr: String, selfId: String, time: SimpleDateFormat = TIME) {
+    val stamp = time.format(Date(entry.ts * 1000))
     // By id, not address: this node's address is recomputed from the current
     // interface, so a line written while Wi-Fi was down — when the node
     // advertises loopback — would come back attributed to a stranger with this

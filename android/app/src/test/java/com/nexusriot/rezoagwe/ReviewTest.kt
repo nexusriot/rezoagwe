@@ -41,8 +41,6 @@ class ReviewTest {
     private fun limited(maxValueBytes: Int) =
         NodeEngine(NodeConfig(limits = Limits(maxValueBytes = maxValueBytes)), null, scope)
 
-    private fun freePort() = DatagramSocket(0).use { it.localPort }
-
     @Test
     fun `a stale update over the limit is stale, not refused`() {
         val kv = KvStore("a")
@@ -94,6 +92,17 @@ class ReviewTest {
             assertEquals(listOf("bob"), e.peerList.value.map { it.nick })
         } finally {
             e.stop()
+        }
+    }
+
+    /** A changed setting restarts a role at once; the port was not always free yet. */
+    @Test
+    fun `a closed transport has given up its port`() {
+        val port = freePort()
+        repeat(500) {
+            val t = UdpTransport(port, onPacket = {}, onStream = {})
+            assertTrue("round $it lost its stream listener", t.streamsAvailable)
+            t.close()
         }
     }
 

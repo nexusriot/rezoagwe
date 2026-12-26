@@ -79,8 +79,8 @@ test('everything a build generates is ignored', { skip: !gitAvailable() && 'not 
     'bootstrap', 'discovery', 'ctl', 'cpu.prof', 'coverage.html',
     // what a node run from the checkout leaves behind: journal, retained
     // corruption evidence, profile-migration markers, rotated snapshots
-    'node.json.wal', 'node.json.corrupt-1761400000000', 'node.json.corrupt-1-x.wal',
-    'node.json.profile-owner', 'node.json.migrated', 'rezoagwe-20261025-120000.json',
+    'node.json.wal', 'node.json.corrupt-1761400000000', 'node.json.locked-1761400000000', 'node.json.corrupt-1-x.wal',
+    'node.json.profile-owner', 'node.json.migrated', 'node.json.writer', 'node.json.members', 'rezoagwe-20261025-120000.json',
     'android/captures/x', 'android/app/release/app-release.apk', 'release.jks', 'debug.keystore',
     'android/.gradle/x', 'android/app/build/x', 'android/local.properties', 'android/.kotlin/x',
     'electron/node_modules/x', 'electron/dist/x', 'electron/shots/keys.png',
@@ -144,10 +144,12 @@ test('no Android screen holds typed text in state a rotation discards', () => {
     'android/app/src/main/java/com/nexusriot/rezoagwe/ui/KeysScreen.kt',
     'android/app/src/main/java/com/nexusriot/rezoagwe/ui/ChatScreen.kt',
     'android/app/src/main/java/com/nexusriot/rezoagwe/ui/SettingsScreen.kt',
+    'android/app/src/main/java/com/nexusriot/rezoagwe/ui/RestoreScreen.kt',
   ];
   // State that is recomputed or re-observed on every composition, and so has
-  // nothing to preserve.
-  const EPHEMERAL = /^(scale|pan|now|positions|components|selected)$/;
+  // nothing to preserve. lines, next and loading are what a node answered; it is
+  // asked again for the same search or key, which are saved.
+  const EPHEMERAL = /^(scale|pan|now|positions|components|selected|lines|next|loading)$/;
 
   const offenders = [];
   for (const file of screens) {

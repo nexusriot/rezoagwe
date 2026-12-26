@@ -10,6 +10,7 @@ const path = require('node:path');
 
 const T = require('../src/proto/typed');
 const W = require('../src/proto/wire');
+const { describeValue } = require('../src/proto/value');
 const { KvStore } = require('../src/core/kvstore');
 
 const vectors = JSON.parse(fs.readFileSync(path.join(__dirname, '../../testdata/vectors.json'), 'utf8'));
@@ -22,6 +23,8 @@ function runTyped(v) {
     case 'add': return T.addToSet(v.a, v.node, v.arg || '');
     // The Go function returns the state unchanged when the element is absent.
     case 'remove': return T.removeFromSet(v.a, v.arg || '') ?? v.a;
+    case 'hset': return T.setField(v.a, v.node, v.arg || '', v.to || '');
+    case 'hdel': return T.removeField(v.a, v.node, v.arg || '') ?? v.a;
     default: throw new Error(`unknown op ${v.op}`);
   }
 }
@@ -52,6 +55,8 @@ function runStep(kv, st) {
     case 'incr': r = landed(kv.increment(st.key, st.by || 0)); break;
     case 'add': r = landed(kv.addElement(st.key, st.value || '')); break;
     case 'remove': r = landed(kv.removeElement(st.key, st.value || '')); break;
+    case 'hset': r = landed(kv.setField(st.key, st.value || '', st.to || '')); break;
+    case 'hdel': r = landed(kv.removeField(st.key, st.value || '')); break;
     case 'apply': { const o = kv.applyWithReason(u); r = [o.applied, o.refusal]; break; }
     case 'sweep': r = [kv.sweepExpired() > 0, null]; break;
     default: throw new Error(`unknown op ${st.op}`);
@@ -67,7 +72,7 @@ for (const s of vectors.scenarios) {
     assert.deepStrictEqual(s.steps.map((st) => runStep(kv, st)), s.steps.map((st) => st.result));
     assert.strictEqual(kv.clock, s.expect.clock);
     assert.deepStrictEqual(kv.updates().map(W.encodeKVUpdate), s.expect.entries);
-    assert.deepStrictEqual(Object.fromEntries(kv.entries().map((e) => [e.key, e.value])), s.expect.views);
+    assert.deepStrictEqual(Object.fromEntries(kv.entries().map((e) => [e.key, describeValue(e.value)])), s.expect.views);
     assert.deepStrictEqual(kv.fingerprint(16, 2).buckets, s.expect.fingerprint);
 
     const walk = (prefix) => {
@@ -76,6 +81,9 @@ for (const s of vectors.scenarios) {
       return [n, ...(prefix.length < W.TREE_DEPTH ? [...'0123456789abcdef'].flatMap((d) => walk(prefix + d)) : [])];
     };
     assert.deepStrictEqual(walk(''), s.expect.tree.map((n) => ({ prefix: '', ...n })));
+
+    assert.equal(kv.tree().summary(), s.expect.summary);
+    assert.deepStrictEqual(kv.updates(s.expect.summary), []);
 
     const reloaded = new KvStore('self', { nowSec: () => 1_800_000_000 });
     const saved = JSON.parse(JSON.stringify(kv.snapshotState()));

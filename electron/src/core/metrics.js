@@ -23,6 +23,16 @@ class Metrics {
     this.replayDrops = 0;
     this.skewDrops = 0;
     this.malformedDrops = 0;
+    this.unencryptedDrops = 0;
+    /** Packets of nodes that do not belong or may not send that, and of members claiming to be another. */
+    this.memberDrops = 0;
+    this.memberImpostors = 0;
+    /** Updates refused because no member signed them. */
+    this.kvUnproven = 0;
+    /** Updates refused because a write rule does not let their signer change the key. */
+    this.kvBarred = 0;
+    /** Packets sealed for a temporary key this node no longer has. */
+    this.oldSessionDrops = 0;
 
     this.kvApplied = 0;
     // Chat has no digest to repair it, so these are the only evidence that a
@@ -51,6 +61,14 @@ class Metrics {
     this.aeRounds = 0;
     this.aePushed = 0;
     this.aePulled = 0;
+    /** Entries that found the queue of their peer full, and the bytes the queues sent. */
+    this.aeDeferred = 0;
+    this.repairBytes = 0;
+
+    /** Values that enough other nodes said they saved, that too few did, and those saved for a peer. */
+    this.confirmOk = 0;
+    this.confirmFailed = 0;
+    this.confirmServed = 0;
 
     this.stateSyncOut = 0;
     this.stateSyncIn = 0;
@@ -187,6 +205,12 @@ class Metrics {
       replayDrops: this.replayDrops,
       skewDrops: this.skewDrops,
       malformedDrops: this.malformedDrops,
+      unencryptedDrops: this.unencryptedDrops,
+      memberDrops: this.memberDrops,
+      memberImpostors: this.memberImpostors,
+      kvUnproven: this.kvUnproven,
+      kvBarred: this.kvBarred,
+      oldSessionDrops: this.oldSessionDrops,
       kvApplied: this.kvApplied,
       chatGapsFound: this.chatGapsFound,
       chatRecovered: this.chatRecovered,
@@ -205,6 +229,8 @@ class Metrics {
       aeRounds: this.aeRounds,
       aePushed: this.aePushed,
       aePulled: this.aePulled,
+      aeDeferred: this.aeDeferred,
+      repairBytes: this.repairBytes,
       stateSyncOut: this.stateSyncOut,
       stateSyncIn: this.stateSyncIn,
       streamErrors: this.streamErrors,
@@ -230,6 +256,7 @@ class Metrics {
     counter('replay_drops_total', 'Packets dropped as replays.', s.replayDrops);
     counter('skew_drops_total', 'Packets dropped for timestamp skew.', s.skewDrops);
     counter('malformed_drops_total', 'Packets dropped as unparseable.', s.malformedDrops);
+    counter('unencrypted_drops_total', 'Packets refused because they were not encrypted.', s.unencryptedDrops);
     counter('kv_applied_total', 'Remote updates merged into the store.', s.kvApplied);
     counter('chat_gaps_total', 'Chat lines a sequence gap showed had not arrived.', s.chatGapsFound);
     counter('chat_recovered_total', 'Missing chat lines a backlog pull recovered.', s.chatRecovered);
@@ -248,6 +275,8 @@ class Metrics {
     counter('anti_entropy_rounds_total', 'Digests sent.', s.aeRounds);
     counter('anti_entropy_pushed_total', 'Entries pushed to a lagging peer.', s.aePushed);
     counter('anti_entropy_pulled_total', 'Entries requested from a peer.', s.aePulled);
+    counter('anti_entropy_deferred_total', 'Entries left for a later round because the queue of their peer was full.', s.aeDeferred);
+    counter('repair_bytes_total', 'Bytes of repairs sent to peers.', s.repairBytes);
     counter('state_sync_out_total', 'Snapshots served.', s.stateSyncOut);
     counter('state_sync_in_total', 'Snapshots received.', s.stateSyncIn);
     counter('stream_errors_total', 'Stream (TCP) failures.', s.streamErrors);

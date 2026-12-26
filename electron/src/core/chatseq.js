@@ -1,6 +1,7 @@
 'use strict';
 
 const { MAX_CHAT_PULL } = require('../proto/wire');
+const { RUN_ALIGN } = require('./writer');
 
 /**
  * A chat broadcast is one datagram per peer and nothing re-sends it.
@@ -30,6 +31,24 @@ const MAX_PULL_ATTEMPTS = 5;
  * start; the authors were not.
  */
 const MAX_TRACKED_AUTHORS = 64;
+
+/**
+ * The distance from which a jump means that the author came back from a loss and
+ * started a new run of numbers (writer.js), not that this many lines are missing.
+ */
+const CHAT_RUN_JUMP = 2 ** 16;
+
+/**
+ * Where the gap between last and a higher seq begins. Across the start of a new
+ * run only the lines of that run count: the numbers skipped were never used.
+ */
+const firstMissing = (last, seq) => (seq - last < CHAT_RUN_JUMP ? last : seq - (seq % RUN_ALIGN)) + 1;
+
+/** Stops waiting for a line. */
+function drop(st, seq) {
+  st.missing.delete(seq);
+  if (st.gone) st.gone.delete(seq);
+}
 
 /** What a receiver should do with a message it just decoded. */
 const ChatOutcome = Object.freeze({
@@ -112,7 +131,7 @@ class ChatTracker {
       return ChatOutcome.ACCEPT;
     }
     if (m.seq > st.last + 1) {
-      this.#markMissing(st, st.last + 1, m.seq - 1);
+      this.#markMissing(st, firstMissing(st.last, m.seq), m.seq - 1);
       st.last = m.seq;
       return ChatOutcome.ACCEPT;
     }
@@ -120,7 +139,7 @@ class ChatTracker {
     // At or below the high-water mark: either the gap we asked for, or a line
     // already held.
     if (st.missing.has(m.seq)) {
-      st.missing.delete(m.seq);
+      drop(st, m.seq);
       st.recovered++;
       return ChatOutcome.FILLED_GAP;
     }
@@ -155,9 +174,9 @@ class ChatTracker {
 
   #trim(st) {
     if (st.missing.size <= MAX_TRACKED_GAPS) return;
-    const drop = [...st.missing.keys()].sort((a, b) => a - b).slice(0, st.missing.size - MAX_TRACKED_GAPS);
-    for (const s of drop) {
-      st.missing.delete(s);
+    const oldest = [...st.missing.keys()].sort((a, b) => a - b).slice(0, st.missing.size - MAX_TRACKED_GAPS);
+    for (const s of oldest) {
+      drop(st, s);
       st.lost++;
     }
   }
@@ -192,7 +211,7 @@ class ChatTracker {
       }
       if (e.sender && !st.addr) st.addr = e.sender;
       if (st.missing.has(e.seq)) {
-        st.missing.delete(e.seq);
+        drop(st, e.seq);
         st.recovered++;
       }
       if (e.seq > st.last) st.last = e.seq;
@@ -227,7 +246,7 @@ class ChatTracker {
     if (addr) st.addr = addr;
     this.#touch(st);
     if (!seq || seq <= st.last) return;
-    this.#markMissing(st, st.last + 1, seq);
+    this.#markMissing(st, firstMissing(st.last, seq), seq);
     st.last = seq;
   }
 
@@ -236,27 +255,48 @@ class ChatTracker {
    * names. A gap asked for MAX_PULL_ATTEMPTS times without ever being answered
    * is given up on here — an author that is simply gone would otherwise be
    * asked for the same line on every tick forever.
+   *
+   * Others are asked too once the author has not answered the first time, and at
+   * once when it cannot: when it is no peer now or said that the line is gone.
+   * canAsk(author, addr) says whether there are any; a gap nobody can be asked
+   * about waits. Returns { plans: [{ author, addr, seqs, others }], lost }.
    */
-  pullPlans() {
+  pullPlans(isPeer = () => true, canAsk = () => false) {
     const plans = [];
-    for (const st of this.senders.values()) {
-      if (!st.addr || st.missing.size === 0) continue;
+    let lost = 0;
+    for (const [author, st] of this.senders) {
+      if (st.missing.size === 0) continue;
+      const there = !!st.addr && isPeer(st.addr);
+      const elsewhere = canAsk(author, st.addr);
+      if (!there && !elsewhere) continue;
       const seqs = [];
       for (const [s, attempts] of [...st.missing.entries()]) {
-        if (attempts >= MAX_PULL_ATTEMPTS) {
-          st.missing.delete(s);
+        if (attempts >= MAX_PULL_ATTEMPTS || (st.gone && st.gone.has(s) && !elsewhere)) {
+          drop(st, s);
           st.lost++;
+          lost++;
         } else {
           seqs.push(s);
         }
       }
       if (seqs.length === 0) continue;
-      seqs.sort((a, b) => a - b);
-      const asking = seqs.slice(0, MAX_CHAT_PULL);
-      for (const s of asking) st.missing.set(s, (st.missing.get(s) || 0) + 1);
-      plans.push({ addr: st.addr, seqs: asking });
+      const plan = { author, addr: st.addr, seqs: [], others: [] };
+      for (const s of seqs.sort((a, b) => a - b).slice(0, MAX_CHAT_PULL)) {
+        const gone = !!st.gone && st.gone.has(s);
+        const attempts = st.missing.get(s);
+        if (there && !gone) plan.seqs.push(s);
+        if (elsewhere && (!there || gone || attempts > 0)) plan.others.push(s);
+        st.missing.set(s, attempts + 1);
+      }
+      plans.push(plan);
     }
-    return plans.sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
+    return { plans: plans.sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0)), lost };
+  }
+
+  /** Whether a line of an author is missing here. */
+  waiting(author, seq) {
+    const st = this.senders.get(author);
+    return !!st && st.missing.has(seq);
   }
 
   /**
@@ -270,9 +310,8 @@ class ChatTracker {
    * them, permanently and silently, through the mechanism built to stop chat
    * going missing.
    *
-   * The address has to match too. Only the author can be sure what its own
-   * seq 7 was; a copy from anyone else is hearsay, which the serving side
-   * already refuses to hand out.
+   * The address has to match too: a line that does not prove itself is taken from
+   * its author only. See waiting for one that does.
    */
   expecting(author, addr, seq) {
     const st = this.senders.get(author);
@@ -281,19 +320,14 @@ class ChatTracker {
   }
 
   /**
-   * Records lines the author says it no longer holds. This is what turns
-   * "still waiting" into "gone": without it a receiver asks for the same
-   * rotated-out line until it gives up on a counter, and reports a gap that
-   * could still heal when it cannot.
+   * Records lines the author says it no longer holds, so that it is not asked
+   * again. Only somebody else can have them now (pullPlans).
    */
   markUnavailable(addr, seqs) {
     for (const st of this.senders.values()) {
       if (st.addr !== addr) continue;
       for (const s of seqs) {
-        if (st.missing.has(s)) {
-          st.missing.delete(s);
-          st.lost++;
-        }
+        if (st.missing.has(s)) (st.gone ||= new Set()).add(s);
       }
     }
   }

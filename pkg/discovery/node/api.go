@@ -10,6 +10,7 @@ import (
 	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	"github.com/nexusriot/rezoagwe/pkg/discovery/topology"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // Join runs the bootstrap handshake and the initial state pull. It dials
@@ -66,6 +67,11 @@ func (n *Node) replicate(u pb.KVUpdate) {
 		n.broadcast(pb.KindTyped, pb.KVBatch{Updates: []pb.KVUpdate{u}})
 		return
 	}
+	if u.Version.Node != n.Model.NodeID && n.Members.Managed() {
+		// Out of an import: passed on, not written here.
+		n.broadcast(pb.KindKVBatch, pb.KVBatch{Updates: []pb.KVUpdate{u}})
+		return
+	}
 	n.broadcast(pb.KindKV, u)
 }
 
@@ -120,6 +126,9 @@ func (n *Node) remove(key string, expect *pb.Version) (pb.KVUpdate, error) {
 	n.published(u)
 	return u, nil
 }
+
+// Version is what the program reports.
+func (n *Node) Version() string { return n.cfg.Version }
 
 func (n *Node) Get(key string) (string, bool) { return n.Model.Store.Get(key) }
 
@@ -195,6 +204,19 @@ func (n *Node) Export() ([]byte, error) {
 	}, "", "  ")
 }
 
+// readExport reads an export. One that is encrypted is opened if it is a snapshot
+// of a node with this node's storage key; a password never gets here.
+func (n *Node) readExport(data []byte) (f ExportFile, err error) {
+	data, _, err = n.cfg.Vault.Open(vault.Export, data)
+	if errors.Is(err, vault.ErrLocked) {
+		return f, fmt.Errorf("this export is %w; rezoagwectl and the apps ask for its password", err)
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &f)
+	}
+	return f, err
+}
+
 // Import loads an export.
 //
 // asLocalWrites decides how the data joins the cluster: preserving the exported
@@ -229,8 +251,11 @@ func (r *ImportResult) refuse(key string, err error) {
 // passed over in silence in merge mode.
 func (n *Node) ImportEntries(data []byte, asLocalWrites bool) (ImportResult, error) {
 	var res ImportResult
-	var f ExportFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	if err := n.Members.CheckWrite(); err != nil {
+		return res, err
+	}
+	f, err := n.readExport(data)
+	if err != nil {
 		return res, err
 	}
 	for _, u := range f.Entries {
@@ -262,7 +287,10 @@ func (n *Node) ImportEntries(data []byte, asLocalWrites bool) (ImportResult, err
 			}
 			continue
 		}
-		applied, err := n.Model.Store.ApplyWithReason(u)
+		if f.Cluster != n.cfg.Cluster {
+			u.By, u.Sig, u.Was = "", "", "" // signed for the other one
+		}
+		applied, err := n.merge(u)
 		if err != nil {
 			res.refuse(u.Key, err)
 		} else if applied {

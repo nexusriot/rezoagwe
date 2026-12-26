@@ -58,11 +58,50 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   This is local optimistic concurrency, not a distributed lock or leader election
 - **Key TTL**: an optional expiry per key, applied deterministically on
   every replica without replicating anything, plus opt-in tombstone GC
-- **Authenticated wire**: every packet — including bootstrap traffic —
-  carries an HMAC over a cluster-derived key, with a nonce and timestamp
-  that make replays and cross-cluster crosstalk fail closed
-- **State sync over TCP**: a joining node pulls the whole store and recent
-  chat from up to three peers and merges them, over a stream, so a store larger than a datagram syncs correctly;
+- **Encrypted wire**: every packet — including bootstrap traffic — is encrypted
+  with a key made from the cluster name and `-psk`, with a nonce and timestamp
+  that make replays and cross-cluster crosstalk fail closed. The key can be
+  changed, and a cluster from before encryption upgraded, one node at a time
+  ([manual](MANUAL.md#15-encryption-and-changing-the-key))
+- **Encrypted storage** (optional): state, journals, the disk log, rosters and
+  snapshots are encrypted with a key of the node's own (`-storage-key-file`), and
+  exports with a password any of the three apps can open. Keys come from files,
+  the environment or the system's secret storage
+  ([manual](MANUAL.md#16-encrypted-storage))
+- **Members** (optional): each node signs what it sends with a key of its own. Name an
+  administrator (`-admin`), and only nodes they approve belong, with full or read-only
+  access, and one lost device can be removed ([manual](MANUAL.md#17-deciding-who-belongs))
+- **Invitations**: a code or QR code lets one device in, once, with nothing to type and without
+  giving away the key ([manual](MANUAL.md#inviting-a-device))
+- **A new key in one step**: with an administrator the pre-shared key changes while the cluster runs;
+  members get it by themselves, also when they return later, and removed devices do not
+  ([manual](MANUAL.md#changing-the-key))
+- **Signed values**: every value carries the signature of the node that wrote it. With an
+  administrator, no member can alter what others wrote or write in their name, and you can
+  see who wrote what ([manual](MANUAL.md#who-wrote-a-value))
+- **Write rules** (optional): an administrator says which members may change the keys under a
+  prefix, and every node enforces it. Rules do not hide anything
+  ([manual](MANUAL.md#who-may-change-which-keys))
+- **Private values** (optional): an administrator says which members can read the values under a
+  prefix. The other nodes store and pass them on encrypted. Names of keys stay visible
+  ([manual](MANUAL.md#who-can-read-which-values))
+- **Reacting to changes**: the Go node runs a command or calls a web address when keys change
+  ([manual](MANUAL.md#running-something-when-a-key-changes)); the apps notify you of messages, devices that ask to join
+  and keys you chose, and can start by themselves
+- **Temporary keys**: two nodes that have met encrypt with keys they throw away after an hour,
+  so recorded traffic stays closed even if the pre-shared key leaks later (DESIGN §3.1)
+- **Web page** (optional, Go node): `-web` serves a page to browse, search and edit keys, store
+  files, see who wrote what, approve members, chat and read the diagnostics, live, behind
+  a token ([manual](MANUAL.md#the-web-page))
+- **Confirmed writes** (optional): a write can wait until as many other nodes as you ask
+  for have saved it to disk, and names them. It counts copies; it is not a vote
+  ([manual](MANUAL.md#knowing-that-a-write-reached-others))
+- **Files, counters, sets and maps**: store a file and save it back. In a counter, set or map
+  concurrent changes are all kept, in a map as long as they are to different fields
+  ([manual](MANUAL.md#counters-sets-and-maps))
+- **State sync over TCP**: a joining node pulls the store and the chat history
+  from up to three peers, each sending only what it still lacks, and merges them,
+  in parts over a stream, so a store of any size syncs and a broken transfer goes on where it stopped;
   the datagram path remains as a fallback
 - Local persistence: identity, values, versions, Lamport clock, tombstones
   and chat are written atomically and reloaded on startup (`-data`, default
@@ -75,7 +114,7 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   compare-and-swap, `If-None-Match` conditional reads and TTL headers, plus
   history, peers, chat, activity, export/import, health and Prometheus
   metrics — behind an optional bearer token (`-http-token`), TLS
-  (`-http-tls-cert`/`-http-tls-key`) and a read-only mode
+  (`-http-tls-cert`/`-http-tls-key`, or `-http-tls-cert auto` to have a certificate made) and a read-only mode
   (`-http-readonly`)
 - **Cluster graph** (`g`, `GET /topology`): who this node can see, who its
   peers claim to see, which links only one end reports, and whether the
@@ -103,6 +142,9 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   refused says so, by name and by reason, instead of being filed as stale.
   The desktop and Android apps have both in Settings, and list what a new limit
   would affect before applying it
+- **Fair repairs**: each peer that lagged behind is sent what it lacks from a
+  queue of its own, so a slow one does not hold up the rest, and `-repair-rate`
+  keeps repairs from filling a slow uplink
 - **Replication metrics and an activity feed**: remote applies, stale
   rejections, writes refused by this node's limits, refused guarded writes
   and repair traffic are visible rather than silent — as counters, per-peer
@@ -111,15 +153,9 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   diagnostics error, because the two mean opposite things: one is
   last-write-wins working, the other is a replica that cannot converge
   until a limit moves
-- **Nothing is stored that cannot be replicated intact**: bodies are JSON, and
-  every JSON encoder silently replaces a byte that is not valid UTF-8 with
-  `U+FFFD` — so a binary value used to be held intact by the node that wrote it
-  and mangled on every replica, *at the same version*, which anti-entropy is
-  right to call agreement and can therefore never repair. A key fared worse: it
-  became a different key. Such a write is now refused (`422`) with the
-  workaround named, the way an unreplicably large value already was. Everything
-  valid still crosses the wire byte for byte — control characters, quotes,
-  newlines, emoji
+- **Values are bytes**: a value that is not text replicates as what it is, up to
+  the size a frame can carry. Keys are text, and one that is not is refused
+  (`422`), since a JSON encoder would silently turn it into a different key
 - **Repair** (`POST /repair`, `rezoagwectl repair`): the consistency check
   named the keys replicas disagreed on and stopped there. This is the cure —
   it makes one node's copy authoritative by re-stamping it, so last-write-wins
@@ -165,9 +201,10 @@ paged browsing and backup restore. See [ROADMAP.md](ROADMAP.md) for planned work
   sequence number, and every heartbeat says where that author's numbering
   stands — so a line that never arrived is *named* rather than silently
   absent, even from a peer that has since gone quiet. It is then asked for
-  from the author, re-inserted where it was said, and recognised as a
-  re-delivery instead of shown twice; a line the author can no longer supply
-  is reported as lost rather than pending forever. The repair channel can only
+  from the author, or from another node that still has it, re-inserted where it was said, and recognised as a
+  re-delivery instead of shown twice; a line that nobody can supply
+  is reported as lost rather than pending forever. Each node keeps 5000 lines unless told
+  otherwise, to scroll back through and search. The repair channel can only
   ever *fill a gap that was asked for*, never introduce a line. Chat has no
   digest behind it the way the store does, so before this a dropped line was
   not quiet, it was invisible: the sender's log said sent and no counter
@@ -215,7 +252,8 @@ arrives after the store already has content, one that shuts down mid-run, one
 that restarts with its state file intact, one configured tighter than the rest
 so the cluster has something to disagree about, one alone in its own cluster
 with limits small enough to trip in a single request, one that keeps its values
-on disk and is killed every few seconds, and two strangers that
+on disk and is killed every few seconds, one that puts an older copy of its
+state back, and two strangers that
 share the network but differ in the key or the cluster name. A Go suite in a
 further container drives all of it through the HTTP gateway, including a watch
 stream held open against one node while another is written to — which is the
@@ -278,6 +316,7 @@ The desktop client is a separate package — `rezoagwe-desktop`, built from
 
 ```
 ./rezoagwe-bootstrap [-port number] [-psk key] [-cluster name] [-headless]
+                     [-psk-accept key] [-allow-unencrypted] [-storage-key-file file]
 ./rezoagwe-bootstrap -port 9999
 ```
 default port is **9999** (UDP and TCP)
@@ -286,6 +325,8 @@ default port is **9999** (UDP and TCP)
 ./rezoagwe-discovery [-bootstrap seeds] [-node addr] [-advertise addr] [-nick name]
                      [-data file] [-psk key] [-cluster name] [-http addr]
                      [-http-token tok] [-http-readonly] [-headless] [-doctor]
+                     [-psk-accept key] [-allow-unencrypted] [-storage-key-file file]
+                     [-admin member] [-web] [-chat-history lines]
 ./rezoagwe-discovery -bootstrap :9999 -node :3137 -nick alice
 ./rezoagwe-discovery -bootstrap :9999 -node :3138 -nick bob
 ```
@@ -344,8 +385,16 @@ cluster-name mismatch, a clock outside the skew window, one-way UDP, a
 loopback address advertised to a LAN, peers that never answered.
 
 Nodes only talk to peers with the same `-cluster` **and** `-psk`. Without a
-`-psk` the framing key comes from the cluster name alone: that separates two
-clusters sharing a network, but provides no secrecy.
+`-psk` the encryption key comes from the cluster name alone: that separates two
+clusters sharing a network, but hides nothing from anyone who knows the name.
+
+**Upgrading**: nodes from before encryption and newer ones only talk while the
+newer ones run with `-allow-unencrypted` — see the
+[manual](MANUAL.md#upgrading-a-cluster-from-before-encryption).
+
+Other users of the machine can read a program's arguments, so outside a trial give keys
+as `-psk-file`, `-http-token-file` or in the environment
+([manual](MANUAL.md#keeping-keys-off-the-command-line)).
 
 The flags above are the ones a first run needs. For every flag all three
 binaries accept — store limits, tombstone GC, TLS, logging — see
@@ -366,17 +415,32 @@ printf 'a\nb\n' | rezoagwectl put notes       # a value from stdin
 rezoagwectl -ttl 60s put session/abc token
 rezoagwectl -if-match '*' put lock mine        # claim; exit 3 if someone has it
 rezoagwectl incr visits 5 ; rezoagwectl sadd tags urgent   # a counter, a set
+rezoagwectl hset ann city Oslo                 # a field of a map
+rezoagwectl put order/17 paid -confirm 2       # wait until 2 other nodes have saved it
+rezoagwectl put photos/cat -file cat.jpg ; rezoagwectl get photos/cat -file copy.jpg
 rezoagwectl ls app/
 rezoagwectl watch app/                         # stream changes until Ctrl+C
+rezoagwectl watch -reconnect app/              # ...and through restarts of the node
+rezoagwectl inspect node.json                  # what a stopped node's state holds, and what is damaged
+rezoagwectl recover node.json new.json         # save what can be read of it
 rezoagwectl peers ; rezoagwectl doctor ; rezoagwectl check
 rezoagwectl repair colour                      # make THIS node's copy win
 rezoagwectl repair -divergent                  # ...for every key the check names
 rezoagwectl export backup.json ; rezoagwectl -seed import backup.json
+rezoagwectl -password-file pw export backup.json   # encrypted; import takes the same flag
 rezoagwectl say "deploying now" ; rezoagwectl chat
+rezoagwectl chat -search deploy                # older chat
+rezoagwectl members                            # who belongs, and who asks to join
+rezoagwectl signer colour ; rezoagwectl vouch  # who wrote it; sign what nobody did
+rezoagwectl approve 3f0c81 -read-only ; rezoagwectl remove 3f0c81   # on an administrator's node
+rezoagwectl invite                             # a code that lets one device in
+rezoagwectl change-key ; rezoagwectl key       # a new pre-shared key; who has it
+rezoagwectl rule config/ admins ; rezoagwectl rules                 # who may change which keys
 ```
 
 Exit codes are the point of the compare-and-swap commands: **0** ok, **1**
-error, **2** no such key, **3** version mismatch, **4** replicas disagree. A
+error, **2** no such key, **3** version mismatch, **4** replicas disagree,
+**5** damaged state, **6** written but not confirmed. A
 cron job can branch on `rezoagwectl check` without reading the report, and a
 lock loop can tell "someone got there first" from "this will never work".
 
@@ -439,6 +503,7 @@ run in the app. See [electron/README.md](electron/README.md).
 | `Enter` (filter)| Back to the keys list, filter kept              |
 | `Esc` (filter)  | Clear the filter and go back to the keys list   |
 | `a`             | Switch the feed between chat and activity       |
+| `o`             | Older chat: page back, and search               |
 | `m`             | Replication metrics                             |
 | `g`             | Cluster graph: peers, links, partitions         |
 | `D`             | Diagnostics: what is actually wrong             |
@@ -458,7 +523,10 @@ is refused instead of overwriting it.
 `/nick <name>` · `/me <text>` · `/msg <peer> <text>` · `/peers` · `/keys` ·
 `/get <key>` · `/set <key> <value>` · `/setttl <key> <seconds> <value>` ·
 `/del <key>` · `/incr <key> [amount]` · `/sadd <key> <element>` ·
-`/srem <key> <element>` · `/help`
+`/srem <key> <element>` · `/hset <key> <field> <value>` · `/hdel <key> <field>` ·
+`/confirm <key>` · `/search <text>` · `/members` · `/approve <member> [reader]` ·
+`/remove <member> [key]` · `/invite [reader|rendezvous]` · `/invites` ·
+`/uninvite <id>` · `/key` · `/changekey` · `/rules` · `/rule <prefix> <who>...` · `/private [<prefix> <who>...]` · `/vouch` · `/help`
 
 ### HTTP gateway
 
@@ -473,6 +541,8 @@ curl -X PUT --data-binary 'v' -H 'If-Match: *' localhost:8080/kv/lock   # claim
 curl -X PUT --data-binary 'v' -H 'X-Rezoagwe-TTL: 60' localhost:8080/kv/session
 curl -X POST 'localhost:8080/counter/visits?by=5'              # a counter, created on first use
 curl -X POST --data-binary 'urgent' 'localhost:8080/set/tags?op=add'
+curl -X POST --data-binary 'Oslo' 'localhost:8080/map/ann?field=city'
+curl -X PUT --data-binary 'paid' -H 'X-Rezoagwe-Confirm: 2' localhost:8080/kv/order   # 503 unless 2 others saved it
 curl localhost:8080/peers ; curl localhost:8080/health ; curl localhost:8080/metrics
 curl localhost:8080/export > backup.json
 curl -X POST --data-binary @backup.json 'localhost:8080/import?mode=seed'
@@ -491,7 +561,7 @@ Add `&prefix=` to scope it. A subscriber that falls behind gets a `dropped`
 event saying how many it missed, followed by `resnapshot` and stream closure.
 Reconnect with the last processed SSE ID in `Last-Event-ID` to replay retained
 events. A 409 `resnapshot_required` response means reconnect without a cursor
-and replace the baseline. Cursors expire with bounded history or node restart.
+and replace the baseline. Cursors expire with bounded history or when the node crashes; a clean restart keeps them.
 See [watch recovery and restore usage](MANUAL.md#14-persistence-watches-and-restore).
 
 **The gateway is a write surface.** Anything that can reach the port can
@@ -556,8 +626,8 @@ that verified and the one bug it found.
 ### Status
 
 Replication converges concurrent writes via per-key last-write-wins, repairs
-dropped packets via anti-entropy, authenticates every packet, and syncs
-large state over TCP. Counters and sets merge. It is still not a consensus
+dropped packets via anti-entropy, encrypts every packet, and syncs
+large state over TCP. Counters, sets and maps merge. It is still not a consensus
 system: ordinary writes are last-write-wins by version order, compare-and-swap is evaluated against local
 state, and there is no quorum. See the *Known limitations* table in
 [DESIGN.md](DESIGN.md) for what would have to change before this is useful in

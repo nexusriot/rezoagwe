@@ -490,23 +490,51 @@ func TestImportRefusesAnUnknownMode(t *testing.T) {
 	}
 }
 
-// A binary PUT used to answer 204 and leave the cluster permanently split:
-// this node kept the bytes, every replica got U+FFFD, and the versions matched
-// so nothing could repair it.
-func TestABinaryValueIsRefusedRatherThanMangled(t *testing.T) {
-	n, base := newGateway(t)
+// Bytes in, the same bytes out, and in JSON they are marked as base64 rather
+// than replaced.
+func TestABinaryValueThroughTheGateway(t *testing.T) {
+	const blob = "\x00\xff\xfe\x80A"
+	_, base := newGateway(t)
+	resp := do(t, http.MethodPut, base+"/kv/blob", blob, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	read := func(path string) (string, http.Header) {
+		resp := do(t, http.MethodGet, base+path, "", nil)
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body), resp.Header
+	}
+	got, head := read("/kv/blob")
+	if got != blob || head.Get("Content-Type") != "application/octet-stream" {
+		t.Errorf("got %q as %s", got, head.Get("Content-Type"))
+	}
+	const encoded = `"value":"AP/+gEE=","enc":"b64"`
+	for _, path := range []string{"/history/blob", "/export"} {
+		if body, _ := read(path); !strings.Contains(strings.ReplaceAll(strings.ReplaceAll(body, "\n", ""), " ", ""), `"enc":"b64"`) ||
+			!strings.Contains(body, "AP/+gEE=") {
+			t.Errorf("%s: %s", path, body)
+		}
+	}
+	if body, _ := read("/kv"); !strings.Contains(strings.ReplaceAll(body, " ", ""), `"value":"AP/+gEE="`) || !strings.Contains(body, "b64") {
+		t.Errorf("listing: %s, want %s", body, encoded)
+	}
 
-	resp := do(t, http.MethodPut, base+"/kv/blob", "\x00\xff\xfe\x80A", nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, want 422", resp.StatusCode)
+	do(t, http.MethodPut, base+"/kv/big", strings.Repeat("\xff", 5000), nil).Body.Close()
+	var page struct {
+		Entries []struct {
+			Key, Value, Enc string
+			Truncated       bool
+		}
 	}
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "base64") {
-		t.Errorf("the refusal does not say what to do instead: %s", body)
+	body, _ := read("/kv?limit=10&preview=true&prefix=big")
+	if err := json.Unmarshal([]byte(body), &page); err != nil || len(page.Entries) != 1 {
+		t.Fatalf("%v: %s", err, body)
 	}
-	if _, ok := n.Get("blob"); ok {
-		t.Error("the value was stored despite the refusal")
+	e := page.Entries[0]
+	if v, err := pb.DecodeValue(e.Value, e.Enc); err != nil || !e.Truncated || !strings.HasPrefix(strings.Repeat("\xff", 5000), v) {
+		t.Errorf("a cut preview does not decode: %v", err)
 	}
 }
 

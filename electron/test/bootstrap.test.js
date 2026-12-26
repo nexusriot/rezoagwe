@@ -10,9 +10,10 @@ const { BootstrapServer } = require('../src/core/bootstrap-server');
 const { MemNetwork } = require('../src/net/mem');
 const { Codec } = require('../src/proto/codec');
 const W = require('../src/proto/wire');
+const { settle: turns } = require('./settle');
 const { Kind } = W;
 
-const settle = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+const settle = (ms = 25) => turns(ms);
 
 function harness(config = {}) {
   const net = new MemNetwork();

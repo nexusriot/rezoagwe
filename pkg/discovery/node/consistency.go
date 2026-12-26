@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -10,7 +11,6 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
-	"github.com/nexusriot/rezoagwe/pkg/transport"
 )
 
 // consistencyTimeout bounds one peer's answer. A peer that cannot summarise its
@@ -275,38 +275,17 @@ func formatVersion(v pb.Version) string {
 // the response body back, instead of dispatching it like exchangeStream does.
 // A consistency check needs the answer, not a side effect.
 func (n *Node) requestOverStream(peer string, kind pb.MessageKind, v interface{}) ([]byte, error) {
-	conn, err := n.tr.Dial(peer)
+	f, err := n.roundTrip(peer, kind, v, consistencyTimeout, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-
-	pkt, err := n.codec.Encode(kind, v)
-	if err != nil {
-		return nil, err
+	if !n.admit(f, "") {
+		return nil, errors.New("the answer is not from a member")
 	}
-	if err := transport.WriteFrameTo(conn, consistencyTimeout, pkt); err != nil {
-		n.Metrics.StreamErrors.Add(1)
-		return nil, err
+	if f.Kind != pb.KindFingerprintReply {
+		return nil, fmt.Errorf("peer answered with %s", f.Kind)
 	}
-	n.Metrics.Sent(kind, len(pkt))
-
-	// A reply naming the keys in several buckets is bounded but not small.
-	frame, err := transport.ReadFrameFrom(conn, consistencyTimeout)
-	if err != nil {
-		n.Metrics.StreamErrors.Add(1)
-		return nil, err
-	}
-	respKind, body, err := n.codec.Decode(frame)
-	if err != nil {
-		n.Metrics.AuthFailures.Add(1)
-		return nil, err
-	}
-	n.Metrics.Recv(respKind, len(frame))
-	if respKind != pb.KindFingerprintReply {
-		return nil, fmt.Errorf("peer answered with %s", respKind)
-	}
-	return body, nil
+	return f.Body, nil
 }
 
 // fingerprintReply builds this node's summary, labelled so a report can name

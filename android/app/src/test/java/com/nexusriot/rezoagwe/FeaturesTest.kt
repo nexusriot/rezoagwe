@@ -13,7 +13,6 @@ import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.Typed
 import com.nexusriot.rezoagwe.proto.Version
 import java.io.File
-import java.net.DatagramSocket
 import java.nio.file.Files
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +43,7 @@ class FeaturesTest {
     /** A running node whose own timers never fire during a test. */
     private fun node(): NodeEngine {
         val hour = 3_600_000L
-        val port = DatagramSocket(0).use { it.localPort }
+        val port = freePort()
         val e = idle(
             NodeConfig(
                 advertiseHost = "127.0.0.1", port = port, nick = "n$port", psk = "k", cluster = "test",
@@ -276,6 +275,170 @@ class FeaturesTest {
         joiner.requestStateFromPeers()
         until("both stores") { joiner.store.size() == 3 }
         assertEquals("3", joiner.store["hits"])
+    }
+
+    @Test
+    fun `a joiner is sent only what it lacks`() {
+        val a = node()
+        val b = node()
+        val joiner = node()
+        repeat(3000) { b.store.apply(a.store.write("k$it", "v")!!) }
+        joiner.addPeer(a.addr)
+        joiner.addPeer(b.addr)
+        joiner.requestStateFromPeers()
+        until("the store") { same(a, joiner) }
+        assertEquals("entries arrived twice", 0, joiner.metrics.kvRejectedStale.get())
+
+        // Rejoining with a few differences costs the entries around them.
+        b.store.write("k7", "newer")
+        b.store.remove("k8")
+        b.store.increment("hits", 2)
+        joiner.requestStateFrom(b.addr)
+        until("the differences") { same(b, joiner) }
+        val again = joiner.metrics.kvRejectedStale.get()
+        assertTrue("$again entries it already held", again <= 20)
+
+        for (have in listOf("", "not base64!", "AAAA")) assertEquals(3001, b.store.updates(have).size)
+        assertEquals(0, b.store.updates(joiner.store.treeSummary()).size)
+    }
+
+    // ---- counting after lost state ---------------------------------------
+
+    private fun share(from: KvStore, to: KvStore) = from.updates().forEach { to.apply(it) }
+
+    private fun stateFile() = File(Files.createTempDirectory("rezoagwe").toFile(), "node.json")
+
+    @Test
+    fun `increments made after a crash or an old state file still count`() {
+        val file = stateFile()
+        val peer = KvStore("peer")
+        val first = idle(file = file)
+        first.store.increment("hits", 3)
+        first.stop()
+        val backup = file.readBytes()
+
+        // Crash: more was published than was saved, and nothing ran on the way out.
+        val doomed = CoroutineScope(SupervisorJob())
+        val crashed = NodeEngine(NodeConfig(), file, doomed)
+        doomed.cancel()
+        crashed.store.increment("hits", 4)
+        share(crashed.store, peer)
+        val second = idle(file = file)
+        second.store.increment("hits", 2)
+        share(second.store, peer)
+        assertEquals("9", peer["hits"])
+
+        // An older file put back over a clean shutdown.
+        second.stop()
+        file.writeBytes(backup)
+        val third = idle(file = file)
+        third.store.increment("hits", 1)
+        share(third.store, peer)
+        assertEquals("10", peer["hits"])
+        third.stop()
+    }
+
+    @Test
+    fun `a write made after lost state is newer than what was lost`() {
+        val file = stateFile()
+        val peer = KvStore("peer")
+        idle(file = file).apply { store.write("k", "saved") }.stop()
+        val doomed = CoroutineScope(SupervisorJob())
+        val crashed = NodeEngine(NodeConfig(), file, doomed)
+        doomed.cancel()
+        crashed.store.write("k", "lost")
+        crashed.store.write("other", "lost too")
+        share(crashed.store, peer)
+
+        // A restart that writes nothing must not make the next one look clean.
+        idle(file = file).stop()
+        assertTrue(!File(file.path + ".writer").exists())
+
+        val e = idle(file = file)
+        e.store.write("k", "after")
+        share(e.store, peer)
+        share(peer, e.store)
+        for (s in listOf(e.store, peer)) assertEquals(listOf("after", "lost too"), listOf(s["k"], s["other"]))
+        e.stop()
+    }
+
+    @Test
+    fun `chat numbers and versions are not reused after lost state`() {
+        val file = stateFile()
+        val old = File(file.path + ".old")
+        fun said(e: NodeEngine) = e.apply { sendChat("x") }.chat.value.last().seq
+        idle(file = file).apply { assertEquals(1L, said(this)) }.stop()
+        idle(file = file).apply { assertEquals("a clean restart goes on", 2L, said(this)) }.stop()
+        file.copyTo(old)
+        idle(file = file).apply { said(this) }.stop()
+
+        // Only chat tells the copy from the current state: the clock is the same.
+        val seen = List(2) {
+            old.copyTo(file, overwrite = true)
+            Thread.sleep(3) // no process restarts within one millisecond
+            val e = idle(file = file)
+            val got = said(e) to e.store.write("k", "v")!!.version.counter
+            e.stop()
+            got
+        }
+        assertTrue("$seen", seen[0].first > 3 && seen[0].first % 1024 == 1L)
+        assertTrue("$seen", seen[1].first > seen[0].first && seen[1].second > seen[0].second)
+        idle(file = file).apply { assertEquals("skips nothing", seen[1].first + 1, said(this)) }.stop()
+    }
+
+    @Test
+    fun `a node shown a write it lost skips past the rest, once`() {
+        val store = KvStore("n")
+        val peer = KvStore("peer")
+        val first = store.write("a", "1")!!
+        peer.apply(first)
+        peer.apply(store.write("b", "lost")!!)
+        val back = KvStore("n")
+        back.apply(first)
+        peer.apply(back.write("b", "new")!!)
+        assertEquals("new", peer["b"])
+        val before = back.snapshotState().first
+        back.apply(first.copy(version = Version(before + 10, "n")))
+        assertEquals(before + 11, back.write("b", "newer")!!.version.counter)
+    }
+
+    @Test
+    fun `a clean restart keeps the writer id`() {
+        val file = stateFile()
+        val writer = File(file.path + ".writer")
+        var e = idle(file = file)
+        e.store.addElement("tags", "x")
+        val id = e.store.writerFile()!!.writer
+        repeat(2) {
+            e.stop()
+            assertTrue(writer.exists())
+            e = idle(file = file)
+            assertTrue("still there while the node runs", !writer.exists())
+            assertEquals(id, e.store.writerFile()?.writer)
+            val before = e.store.snapshotState().first
+            assertEquals("skips nothing", before + 1, e.store.write("k", "v$it")!!.version.counter)
+        }
+        e.stop()
+    }
+
+    @Test
+    fun `a writer that finds its own numbers elsewhere starts again`() {
+        val store = KvStore("n")
+        store.setWriter("w", false)
+        store.increment("hits", 3)
+        val (clock, entries) = store.snapshotState()
+        store.increment("hits", 4)
+        val back = KvStore("n")
+        back.loadState(clock, entries)
+        back.setWriter("w", false)
+        share(store, back)
+        back.increment("hits", 2)
+        assertTrue("still counting under the old id", back.writerFile()!!.writer != "w")
+        share(back, store)
+        assertEquals("9", store["hits"])
+        val now = back.writerFile()?.writer
+        share(store, back)
+        assertEquals("its own state coming back is not a loss", now, back.writerFile()?.writer)
     }
 
     // ---- saving ---------------------------------------------------------

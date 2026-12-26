@@ -1,0 +1,364 @@
+{
+  "member": "e018099e07a7014b0d7b90d668c6f5bb",
+  "cluster": "home",
+  "good": [
+    {
+      "action": "set",
+      "key": "ключ\n1",
+      "value": "значение \u003c\u0026\u003e\u2028",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+    },
+    {
+      "action": "set",
+      "key": "empty",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "xreNKNo9e2OuhZOfAxF5+1fbyeGvSIBJ+FnRgNxygEUgXdSE/pI+uZdekZqYruIdwrG/shrmA8FjOIcH6zQuCQ=="
+    },
+    {
+      "action": "set",
+      "key": "binary",
+      "value": "AP/+",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "EUTP7sZ89RA1Y/dJgePS1WV6WXdugCrQ1NU6WbJz9u4rF6bz9Tca78L0aDlVCbUaZtnoDn+SUt8zrW2f0t748Q==",
+      "enc": "b64"
+    },
+    {
+      "action": "set",
+      "key": "ttl",
+      "value": "x",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "expires_at": 1767225600,
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "Y7G6lgxCz4ox+YLsQAjsciN/SGZDDaXJIU6eDLSEL/V9sZG9vWZY6Yv9cnPHYpRoX9tj8Qu7AG3cXY7oySRlEQ=="
+    },
+    {
+      "action": "delete",
+      "key": "gone",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "deleted_at": 1767225600,
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "ggvx9j5XSTOJNPqmtm/Zb9hZghYe+oS14WWKiKSdlhdrzuL7A1woG4bMryuij69YAZmOeLXGSwi9SWj1P84J0Q=="
+    },
+    {
+      "action": "set",
+      "key": "n",
+      "value": "[[\"w1\",3,1],[\"w2\",1,0]]",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "type": "counter",
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "zVTljIiIV1pc6iuzQREJpICEaf4AtnqlpbSxq+enPcXPapAM1M8MqYyevnaVXtOG6K+t397rSZIMJd7AQ6lm9A=="
+    },
+    {
+      "action": "set",
+      "key": "s",
+      "value": "[[[\"w1\",1]],[[\"é\\\"\",[[\"w1\",1]]]]]",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "type": "set",
+      "base_counter": 4,
+      "base_node": "n-2",
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "/RxndKvA4IoNgjGvtoRWABW0s4hJmAeQqgUa6QkKVslaF5EtUh/BmrOBF49bu3Z4a4d1Fm852kM0iYAKlt5qHw=="
+    },
+    {
+      "action": "delete",
+      "key": "ttl",
+      "version": {
+        "counter": 9007199254740991,
+        "node": "n-1"
+      },
+      "expires_at": 1767225600,
+      "deleted_at": 1767225699,
+      "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+      "sig": "Y7G6lgxCz4ox+YLsQAjsciN/SGZDDaXJIU6eDLSEL/V9sZG9vWZY6Yv9cnPHYpRoX9tj8Qu7AG3cXY7oySRlEQ==",
+      "was": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    }
+  ],
+  "bad": [
+    {
+      "why": "not signed",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        }
+      }
+    },
+    {
+      "why": "another value",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028x",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "another key",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1x",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "another counter",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740990,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "another node",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-2"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "another expiry",
+      "update": {
+        "action": "set",
+        "key": "ttl",
+        "value": "x",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "expires_at": 1767225601,
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "Y7G6lgxCz4ox+YLsQAjsciN/SGZDDaXJIU6eDLSEL/V9sZG9vWZY6Yv9cnPHYpRoX9tj8Qu7AG3cXY7oySRlEQ=="
+      }
+    },
+    {
+      "why": "a set turned into a delete",
+      "update": {
+        "action": "delete",
+        "key": "ключ\n1",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "a set that never expires turned into an expired one",
+      "update": {
+        "action": "delete",
+        "key": "ключ\n1",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "deleted_at": 1767225699,
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A==",
+        "was": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+      }
+    },
+    {
+      "why": "an expired one with another value",
+      "update": {
+        "action": "delete",
+        "key": "ttl",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "expires_at": 1767225600,
+        "deleted_at": 1767225699,
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "Y7G6lgxCz4ox+YLsQAjsciN/SGZDDaXJIU6eDLSEL/V9sZG9vWZY6Yv9cnPHYpRoX9tj8Qu7AG3cXY7oySRlEQ==",
+        "was": "00711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+      }
+    },
+    {
+      "why": "a delete that carries a value",
+      "update": {
+        "action": "delete",
+        "key": "gone",
+        "value": "x",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "deleted_at": 1767225600,
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "ggvx9j5XSTOJNPqmtm/Zb9hZghYe+oS14WWKiKSdlhdrzuL7A1woG4bMryuij69YAZmOeLXGSwi9SWj1P84J0Q=="
+      }
+    },
+    {
+      "why": "another time of a delete",
+      "update": {
+        "action": "delete",
+        "key": "gone",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "deleted_at": 1767225601,
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "ggvx9j5XSTOJNPqmtm/Zb9hZghYe+oS14WWKiKSdlhdrzuL7A1woG4bMryuij69YAZmOeLXGSwi9SWj1P84J0Q=="
+      }
+    },
+    {
+      "why": "another type",
+      "update": {
+        "action": "set",
+        "key": "s",
+        "value": "[[[\"w1\",1]],[[\"é\\\"\",[[\"w1\",1]]]]]",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "type": "counter",
+        "base_counter": 4,
+        "base_node": "n-2",
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "/RxndKvA4IoNgjGvtoRWABW0s4hJmAeQqgUa6QkKVslaF5EtUh/BmrOBF49bu3Z4a4d1Fm852kM0iYAKlt5qHw=="
+      }
+    },
+    {
+      "why": "another base",
+      "update": {
+        "action": "set",
+        "key": "s",
+        "value": "[[[\"w1\",1]],[[\"é\\\"\",[[\"w1\",1]]]]]",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "type": "set",
+        "base_counter": 5,
+        "base_node": "n-2",
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "/RxndKvA4IoNgjGvtoRWABW0s4hJmAeQqgUa6QkKVslaF5EtUh/BmrOBF49bu3Z4a4d1Fm852kM0iYAKlt5qHw=="
+      }
+    },
+    {
+      "why": "a stray field",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A==",
+        "was": "00"
+      }
+    },
+    {
+      "why": "a line break in the signature",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB\n7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    },
+    {
+      "why": "a signature without its padding",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A"
+      }
+    },
+    {
+      "why": "a cut signature",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "1ZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVww==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB"
+      }
+    },
+    {
+      "why": "a key that is no point of the curve",
+      "update": {
+        "action": "set",
+        "key": "ключ\n1",
+        "value": "значение \u003c\u0026\u003e\u2028",
+        "version": {
+          "counter": 9007199254740991,
+          "node": "n-1"
+        },
+        "by": "AZB2pF45Iipx4UuhWr6q2K2C4gI4jh4m1xb7HoA9HpzNaP+JaKNC8FeDj9WtZhAJ7n+535QKNNtXw5DNw6JVAA==",
+        "sig": "dHCzaPkPeqCIaxmBbsgCIznjbzSUJUyWWcfGaKZB7VrhyuzlNvV3eoGUgumJKvUtdX8W1a9jI4Y1dAFd+2nh9A=="
+      }
+    }
+  ]
+}

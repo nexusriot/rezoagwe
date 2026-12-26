@@ -609,3 +609,14 @@ test('a restore preview tells a tombstone from an empty value, and dates an expi
   assert.equal(S.describeRestoreSide({ action: 'set', value: '', expiresAt: 0 }), '(empty) · expires never');
   assert.equal(S.describeRestoreSide({ action: 'set', value: 'v', expiresAt: 1792948030 }), 'v · expires 2026-10-25T17:07:10.000Z');
 });
+
+test('a restore job tells local writes from replica agreement', () => {
+  const job = { state: 'done', total: 5, processed: 5, restored: 4, changed: 1, refused: 0, notAttempted: 0, peers: 2, converged: false, error: '' };
+  assert.match(S.describeRestoreJob(job), /4 of 5 keys written on this node; 1 skipped.*Not every peer agrees/);
+  assert.match(S.describeRestoreJob({ ...job, converged: true }), /Every peer agrees/);
+  assert.match(S.describeRestoreJob({ ...job, peers: 0, converged: true }), /No peers were connected/);
+  const cancelled = S.describeRestoreJob({ ...job, state: 'cancelled', restored: 1, changed: 0, notAttempted: 4 });
+  assert.match(cancelled, /^Cancelled\. 1 of 5 .*4 not attempted/);
+  assert.doesNotMatch(cancelled, /peer/i);
+  assert.equal(S.describeRestoreJob({ ...job, state: 'running', phase: 'writing', processed: 2 }), '2 of 5 keys');
+});

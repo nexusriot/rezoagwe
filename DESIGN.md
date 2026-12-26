@@ -62,8 +62,17 @@ rezoagwe/
 ├── pkg/
 │   ├── proto/
 │   │   ├── wire.go                  message kinds and bodies (all JSON)
-│   │   ├── typed.go                 counters and sets: parse, merge, render
-│   │   └── codec.go                 framing, HMAC authentication, replay guard
+│   │   ├── typed.go                 counters, sets and maps: parse, merge, render
+│   │   ├── value.go                 values that are not text, as base64
+│   │   ├── seal.go                  keys, and XAES-256-GCM
+│   │   ├── identity.go              member keys and signatures (§3.3)
+│   │   ├── signed.go                what the signature of a value covers (§3.4)
+│   │   ├── session.go               temporary keys between two nodes (§3.1)
+│   │   ├── rule.go                  what the signature of a write rule covers (§3.5)
+│   │   ├── keys.go                  a changed pre-shared key, signed (§3.7)
+│   │   ├── invite.go                invitation codes (§3.6)
+│   │   ├── private.go               private values and the rules about them (§3.9)
+│   │   └── codec.go                 framing, encryption, key change and upgrade, replay guard
 │   │
 │   ├── transport/
 │   │   ├── transport.go             Transport interface + stream framing
@@ -75,6 +84,15 @@ rezoagwe/
 │   │   └── histogram.go             timings: gossip rounds, lateness, stream exchanges
 │   │
 │   ├── client/client.go             Go client for the gateway, incl. the watch stream
+│   ├── members/members.go           this node's key, and who belongs (§3.3)
+│   ├── members/rules.go             who may change which keys (§3.5)
+│   ├── members/private.go           who can read which values (§3.9)
+│   ├── members/invites.go, join.go  invitations, made and used (§3.6)
+│   ├── members/keyring.go           the pre-shared keys since the first one (§3.7)
+│   ├── hooks/hooks.go               commands and web addresses run when keys change (§16.2)
+│   ├── qr/qr.go                     a text as a QR code
+│   ├── vault/vault.go               what is stored, encrypted: files, records, exports (§4.5)
+│   ├── secret/secret.go             keys and tokens from files and the environment
 │   │
 │   ├── bootstrap/
 │   │   ├── model/model.go           roster + persistence + stale eviction
@@ -84,25 +102,42 @@ rezoagwe/
 │   │
 │   └── discovery/
 │       ├── model/kvstore.go         versioned store: LWW, typed merge, CAS, TTL, digest, GC
+│       ├── model/barred.go          values a write rule no longer covers (§3.5)
+│       ├── model/private.go         where values are encrypted and decrypted (§3.9)
 │       ├── model/tree.go            the comparison tree over hashed key names
+│       ├── model/keyindex.go        the keys in order: pages, and the parts of a sync
+│       ├── model/chathistory.go     chat beyond the recent lines: file, pages, search
 │       ├── model/model.go           peers, nicks, ids, chat ring, identity
 │       ├── model/persist.go         atomic, generation-guarded state file
 │       ├── model/journal.go         journal / journal-sync delta records + checkpoints
 │       ├── model/disklog.go         disk / disk-sync: values in an append-only log
+│       ├── model/inspect.go         reading and recovering a stopped node's state
+│       ├── model/writer.go          noticing lost state: the writer id and the version skip
 │       ├── model/profiles.go        per-cluster state/identity profile paths
 │       ├── node/node.go             engine lifecycle and loops
 │       ├── node/handlers.go         packet dispatch
 │       ├── node/antientropy.go      digest exchange and repair
+│       ├── node/members.go          what a sender may do, joining and the member list
+│       ├── node/proof.go            who a value is from, and vouching (§3.4)
+│       ├── node/rules.go            setting a rule, and signing what it covers (§3.5)
+│       ├── node/private.go          choosing readers, and encrypting what is there (§3.9)
+│       ├── node/joining.go          invitations and changing the key (§3.6, §3.7)
 │       ├── node/statesync.go        stream state sync + bootstrap handshake
 │       ├── node/chat.go             chat, direct messages, slash commands
 │       ├── node/chatseq.go          per-author sequencing and gap repair
+│       ├── node/confirm.go          having peers save a value, and hearing who did (§5.15)
+│       ├── node/fields.go           fields of a map (§5.10)
+│       ├── node/changes.go          what changed, for a web page that shows it
 │       ├── node/chatrelay.go        forwarding to peers the author could not reach
 │       ├── node/watch.go            live subscriptions to store mutations
+│       ├── node/watchfile.go        what watchers and hooks go on from after a restart (§16.1)
 │       ├── node/snapshot.go         periodic exports with rotation
 │       ├── node/mdnsjoin.go         LAN discovery wired into the peer table
 │       ├── node/consistency.go      fingerprint exchange: are the replicas equal?
+│       ├── node/repairqueue.go      per-peer repair queues and the rate they share
 │       ├── node/repair.go           guarded repair: re-stamp and replicate named keys
 │       ├── node/restore.go          restore preview + apply from a backup
+│       ├── node/restorejob.go       restores of any size, in the background
 │       ├── node/reflexive.go        the address the rendezvous saw us arrive from
 │       ├── node/diagnose.go         assembles the diagnostics snapshot
 │       ├── node/api.go              public operations (Set/CAS/Import/…)
@@ -110,6 +145,8 @@ rezoagwe/
 │       ├── topology/topology.go     the cluster graph, from gossiped peer lists
 │       ├── diagnostics/diagnostics.go  counters → causes, as pure rules
 │       ├── httpapi/httpapi.go       REST gateway (token, TLS, read-only)
+│       ├── httpapi/selfcert.go      a certificate of the gateway's own (§8.3)
+│       ├── httpapi/web.go, ui/      the web page and what it may do (§8.2)
 │       ├── view/view.go             keys / details / nodes / feed / input
 │       └── controller/controller.go TUI glue implementing node.Events
 │
@@ -117,7 +154,7 @@ rezoagwe/
 ├── electron/                        JS port: node + bootstrap + desktop UI
 ├── e2e/                             containerised cluster + the suite that drives it
 ├── scripts/                         e2e.sh, render-chart.sh, shell helpers
-├── testdata/                        cross-port fixtures: vectors.json, boundaries.json, journal.json
+├── testdata/                        cross-port fixtures: vectors, wire, members, joining, private values, values, vault, boundaries, journal
 ├── packaging/                       systemd units, /etc/default files, layout.sh
 ├── DEBIAN/                          Debian packaging metadata + maintainer scripts
 ├── .github/workflows/ci.yml         Go, cross-build, desktop, Android, e2e
@@ -130,35 +167,107 @@ rezoagwe/
 
 ---
 
-## 3. Wire protocol (v2)
+## 3. Wire protocol (v3)
 
 One protocol, one framing, for every packet — node-to-node *and*
 node-to-bootstrap. Wire v1 had bootstrap speaking raw protobuf on its own
 unauthenticated path, which meant two codecs, two framings, and no way to
-authenticate a REGISTER. Protobuf is gone; every body is JSON.
+authenticate a REGISTER. Wire v2 made every body JSON and authenticated every
+packet, and left the body readable to anyone on the network. v3 encrypts it.
 
 ### 3.1 Frame
 
 ```
-byte[0]      MessageKind
-byte[1..8]   nonce
-byte[9..16]  unix timestamp, big endian
-byte[17..48] HMAC-SHA256 tag
-byte[49..]   body (JSON)
+byte[0]      0xE3
+byte[1..4]   key id: the fingerprint of the key it is sealed with
+byte[5..28]  nonce, random
+byte[29..]   XAES-256-GCM(key, nonce, kind || unix seconds, 8 bytes big endian || body)
+             authenticating byte[0..4]; the last 16 bytes are the tag
 
-tag = HMAC-SHA256(key, kind || nonce || timestamp || body)
+salt = "rezoagwe/wire/v3" || 0x00 || cluster
+key  = PBKDF2-HMAC-SHA256(hex(sha256(psk)), salt, 600000 rounds, 32 bytes)
+key  = HMAC-SHA256("", salt)                    with no -psk
+```
+
+An encrypted packet shows its length, its key id and its addresses, and nothing
+else: the kind and the time are sealed with the body. It costs 54 bytes.
+
+* **XAES-256-GCM** derives a key per packet from the first half of a 24-byte
+  nonce. Plain AES-GCM allows a 12-byte one, and random nonces that short are
+  only safe for so many packets under a key that every node shares and nobody
+  counts. It is built from AES and GCM alone, which every platform here has.
+* **PBKDF2** is what a passphrase needs: one packet is enough to try guesses
+  against, so each guess has to be expensive. A node pays for it once, at start.
+  A long random `-psk` is still worth more than any number of rounds.
+* With no `-psk` the key comes from the cluster name alone, which keeps two
+  clusters on one LAN apart but — the name being public — hides nothing. The
+  diagnostics say so (*No pre-shared key*).
+* The key of the cluster alone would let whoever records packets and learns it later read
+  them. Between two nodes that have met, temporary keys prevent that (below).
+
+A frame is rejected, and counted, when it does not open, when the timestamp sits
+outside ±30 s, or when the nonce has been seen before. The replay cache is pruned
+past twice the skew, since such a nonce can never be accepted again on timestamp
+grounds anyway.
+
+**Temporary keys.** Each node keeps a second P-256 key pair in memory only, makes a new one
+every hour and forgets the old one two minutes later. The public half travels in `Hello` and
+`StateRequest` as `session`. Whoever has the key of the other side sends it this frame:
+
+```
+0xE5 || start of sha256(receiver's public key), 4 bytes || nonce(24) || sender's public key(64) ||
+  XAES-256-GCM(form || kind || time || [member key(64) || signature(64)] || body)
+
+key = HMAC-SHA256(cluster key, "rezoagwe/session/v1" || 0x00 || ECDH x(32) || sender's || receiver's)
+```
+
+authenticating the first five bytes. `form` is 1 for a frame signed by a member (§3.3) and
+0 otherwise. Reading it later takes the cluster's key *and* a private half that nobody has
+any more, about an hour after it was sent. Frames to an address use its key for 90 seconds after
+that address last named it. A new key is answered with a `Hello` at once, and a `Goodbye` makes
+the others forget it, so a node that restarts is not sent what it cannot open; the
+few packets that still are get counted (`old_session_drops_total`) and come again with the
+next repair.
+
+These stay under the cluster's key alone: `Hello`, `Goodbye`, `Members`, `StateRequest`, all
+to and from the rendezvous, and whatever goes to a node that has named no key, as before its
+first `Hello` or in an older version. Without administrators, somebody who has the
+cluster's key *and* can change traffic on its way can put in a key of their own. With them
+`Hello` is signed, and they cannot. `testdata/session.json` pins the frames.
+
+**Changing the key.** `-psk-accept` names a further key whose packets are opened
+too; what a node sends is sealed with `-psk` alone. So a key changes one node at
+a time, in three passes: everyone accepts the new key, everyone sends with it
+while accepting the old, everyone drops the old
+([manual](MANUAL.md#15-encryption-and-changing-the-key)). An answer on a stream
+is sealed with the node's own key, which the asker accepts for the same reason.
+The key id says which key a packet needs, so a wrong one costs no decryption, and
+the diagnostics can say how many nodes still use the other key, and when none does.
+
+**Nodes from before encryption.** They speak v2, whose frame is
+
+```
+kind(1) || nonce(8) || unix seconds(8) || HMAC-SHA256 tag(32) || body
 key = HMAC-SHA256(psk, "rezoagwe/wire/v2" || 0x00 || cluster)
 ```
 
-Every packet is authenticated: there is no unauthenticated path to keep
-tested. With no `-psk` the key is derived from the cluster name alone,
-which still keeps two clusters on one LAN apart but — the name being
-public — provides no secrecy.
+and drop anything else. By default the two do not mix: a v2 packet is refused,
+counted (`unencrypted_drops_total`) and its sender named, whatever it says.
+`-allow-unencrypted` is the exception for the length of an upgrade. With it a node
 
-A frame is rejected, and counted, when the tag does not verify, when the
-timestamp sits outside ±30 s, or when the nonce has been seen before. The
-replay cache is pruned past twice the skew, since such a nonce can never
-be accepted again on timestamp grounds anyway.
+* opens v2 packets, and answers each request in the form it was asked in;
+* sends a peer the form it was heard in during the last 30 s; `Hello` lists
+  `sealed` among its `caps`, so two upgraded nodes stop writing readable packets
+  as soon as they have met;
+* sends **both** forms to an address it has not heard from. They share the first
+  8 bytes of the nonce, so a node that reads both takes the message once.
+
+While it is set anyone recording the network can read what goes to an old node or
+to an address not heard from yet, so it is a setting to take out again, and the
+diagnostics say when nothing needs it any more.
+
+`testdata/wire.json` holds keys, frames and values that all three implementations
+have to produce byte for byte.
 
 Streams (TCP) carry exactly the same frames with a 4-byte length prefix,
 so a payload larger than a datagram needs no separate chunking protocol.
@@ -181,7 +290,7 @@ cannot talk can tell "the key differs" from "the network drops packets" — is
 fingerprint = hex(sha256(key)[0..4])
 ```
 
-a hash *of* the framing key, never a prefix of it. Both matter, and they are
+a hash *of* the sealing key, never a prefix of it. Both matter, and they are
 the same requirement seen twice. A prefix would be four bytes of live key
 material on screen and on the clipboard, which is the opposite of what the
 fingerprint is for; and the value has to be identical in all three ports, or
@@ -189,7 +298,9 @@ the one check whose entire job is to be believed tells two correctly
 configured nodes that they disagree. The Android and desktop ports printed
 `key[0..4]` while Go printed the digest, so a phone and a Go node sharing a
 key reported a mismatch — found on hardware, and now pinned to the same fixed
-vectors in all three suites.
+vectors in all three suites. Wire v3 derives a different key, so every cluster's
+fingerprint changed with it: a node from before encryption shows another one
+although its settings are the same.
 
 ### 3.2 Message kinds
 
@@ -197,10 +308,10 @@ vectors in all three suites.
 |------|----------------------|--------------------------------------------------|
 | 0    | `KV`                 | versioned set / delete (LWW)                     |
 | 1    | `Chat`               | chat broadcast                                   |
-| 2    | `StateRequest`       | "send me your store"                             |
-| 3    | `StateResponse`      | versioned entries + recent chat; typed values in a field of their own |
+| 2    | `StateRequest`       | "send me your store", and optionally a summary of what I have, that I read parts, and how much chat I keep (§4.1) |
+| 3    | `StateResponse`      | versioned entries + recent chat; typed values in a field of their own; `more` when another part follows |
 | 4    | `PeerGossip`         | "here are the peers I know"                      |
-| 5    | `Hello`              | "hi, I am `addr`, id `uuid`" + chat position + store limits + `caps` |
+| 5    | `Hello`              | "hi, I am `addr`, id `uuid`" + chat position + store limits + `caps`, and the temporary key (§3.1) |
 | 6    | `Goodbye`            | "I am shutting down" (clean leave)               |
 | 7    | `Digest`             | anti-entropy: what I hold for a key range        |
 | 8    | `PullRequest`        | anti-entropy: "(re)send me these keys"           |
@@ -208,13 +319,323 @@ vectors in all three suites.
 | 10   | `DirectMessage`      | chat to one peer only                            |
 | 11   | `Fingerprint`        | "summarise your whole store" (optionally `digest_version: 2`) |
 | 12   | `FingerprintReply`   | bucket digests, and the keys in the buckets asked for |
-| 13   | `ChatPull`           | "re-send these of your own chat lines"           |
+| 13   | `ChatPull`           | "re-send these of your own chat lines", or with `author` those of somebody else (§5.7) |
 | 14   | `ChatBacklog`        | the lines asked for, and the ones gone for good  |
-| 15   | `Typed`              | counters and sets, in the body of a `KVBatch` (§5.10) |
+| 15   | `Typed`              | counters, sets and maps, in the body of a `KVBatch` (§5.10) |
 | 16   | `Tree`               | anti-entropy: nodes and leaves of the comparison tree (§5.11) |
+| 17   | `Members`            | the administrators' decisions about who belongs (§3.3), who may change what (§3.5) and who can read what (§3.9) |
+| 18   | `Confirm`            | "save this update, and tell me when you have" (§5.15); streams only |
+| 19   | `Confirmed`          | the answer: `saved`, `synced`, `memory`, `superseded` or `refused` |
 | 20   | `BootstrapRegister`  | "I exist at `addr`"                              |
 | 21   | `BootstrapDiscover`  | "who is in the cluster?"                         |
-| 22   | `BootstrapRoster`    | the roster, with nicknames, and where the asker was seen from |
+| 22   | `BootstrapRoster`    | the roster, with nicknames, and where the asker was seen from; `refused` when the rendezvous only serves members (§3.8) |
+| 23   | `Keys`               | the changes of the pre-shared key, for a member that lacks them (§3.7) |
+| 24   | `Join`               | "I have an invitation" (§3.6); streams only      |
+| 25   | `Joined`             | the answer: the keys, administrators, seeds and member list, or why not |
+| 26   | `Rendezvous`         | which member a rendezvous is, and which list and key it goes by (§3.8) |
+
+### 3.3 Members
+
+The pre-shared key says that a packet comes from the cluster, and cannot say from
+whom: everybody has it. So each node also has a key pair of its own.
+
+**Keys.** ECDSA over P-256 with SHA-256, which Go, Node and Android all have. A
+public key is its two coordinates, a signature is `r` and `s`: 64 bytes each. The
+**member id**, what a person compares, is the first 32 hex digits of the SHA-256 of
+the public key. A signature covers
+
+```
+sha256(domain || 0x00 || for each part: length, 4 bytes big endian || part)
+```
+
+with a domain per use (`rezoagwe/frame/v1`, `rezoagwe/chat/v1`,
+`rezoagwe/member/v1`, `rezoagwe/value/v1`, `rezoagwe/rule/v1`, `rezoagwe/key/v1`), so none can pass for another.
+`testdata/members.json` and `testdata/values.json` hold keys, signatures, records and
+values, good and bad, that all three implementations have to agree on.
+
+**A signed frame** differs from a sealed one (§3.1) in its first byte and in what is
+sealed:
+
+```
+0xE4 || key id || nonce || XAES-256-GCM(kind || time || public key(64) || signature(64) || body)
+```
+
+It is 128 bytes longer. The signature covers the cluster name, nonce, kind, time and
+body. The key travels inside, so somebody without the pre-shared key does not learn who
+is talking. A node offers `signed` among its `caps` and, without administrators, sends
+signed frames only to peers that did, so nodes from before this keep working. What goes
+to a rendezvous is signed only where administrators are set, since it may be older.
+
+**Who decides.** `-admin` names one or more member ids, or `self`, and it is
+configuration on every node: nothing received can make an administrator. Without it
+nobody is checked and the cluster is as open as before. With it a node signs
+everything, and a **member record** says what an administrator decided:
+
+```
+{ member, role: writer | reader | rendezvous | removed, nick, node, seq, at, by, sig }
+```
+
+Higher `seq` wins. The records replicate as `Members`; `Hello` carries a hash of the
+list, and two nodes whose hashes differ exchange the lists, which each checks record by
+record. So a decision reaches a node that was away as soon as it meets anybody.
+
+| | Talked to | Its writes | Its chat |
+|---|---|---|---|
+| administrator, `writer` | yes | taken | taken |
+| `reader` | yes | refused, on every node | taken |
+| `rendezvous` (§3.8) | gets the member list and the key | refused | refused |
+| not decided | gets the member list and a greeting | refused | refused |
+| `removed` | gets the record that says so | refused | refused |
+
+A node applies the same rules to itself: local writes, imports and restores are refused
+at once (`403` over HTTP) rather than kept where nobody else would take them.
+
+**What a member says about itself has to be its own**: the address and the node id it
+names, the node id in the version of a write, and the author of a chat line, which is
+signed by itself since lines travel through others (§3.4). A node id belongs to the member it
+was approved with, or else to the first heard using it. An address belongs to the member
+last heard there, for 30 seconds. Violations are counted (`member_impostors_total`),
+and what goes out follows the same rule: data only leaves for an address at which a
+member was heard.
+
+**The key and the list** are kept in `<state file>.members`, encrypted with the storage
+key if there is one, readable by the owner only and synced. If it cannot be read it is set
+aside as `.corrupt-…` and the node gets a new key, so it has to be approved again; a
+missing storage key stops the start instead (§4.5). A save that fails is tried again on
+every heartbeat; a *decision* that cannot be saved is not made.
+
+**What it does not do:**
+
+* **A writer can write anything, in its own name**, unless a rule says otherwise (§3.5).
+  What it cannot do is write in another's (§3.4).
+* A **removed device keeps the pre-shared key**. It gets nothing any more, but can read
+  packets somebody captures. Changing the key with it (§3.7) ends that.
+* A node **without `-admin` checks nobody** and may pass data on in both directions.
+  The diagnostics on the others name it.
+* A **rendezvous** lists the address of whoever has the pre-shared key, unless it is told
+  to serve only members (§3.8).
+* A new node believes the first list it gets, which may be an older one, until it meets
+  somebody with a newer one.
+* What a node wrote just before it became read-only and had not sent stays with it.
+
+### 3.4 Signed values
+
+Most of what a node holds reached it through others: repairs, state sync, imports. A
+signed frame says who passed an entry on, not who wrote it. So every entry is signed by
+itself, with these optional fields of an update, a stored entry and an export:
+
+| Field | |
+|---|---|
+| `by`  | the signer's public key, base64 |
+| `sig` | the signature, base64 |
+| `was` | on a tombstone that an expiry left: the SHA-256 of the value, in hex |
+
+It covers, in domain `rezoagwe/value/v1`: cluster, key, action, SHA-256 of the value in
+hex (empty for an empty value), version counter, version node, `expires_at`,
+`deleted_at`, type, base counter, base node. Numbers are signed as decimal text. Peers from before this ignore the
+fields, and pass entries on without them.
+
+**Every node signs, and only one with administrators checks.** So a cluster that names
+an administrator later finds most of its values signed already. An entry is taken if the
+signature is good, the signer is a member or was one before being removed, and, for an
+ordinary value or a delete, the signer owns the node id in the version (§3.3). The check
+comes before anything else changes, the Lamport clock included: a forged counter would
+otherwise use up the versions. An entry that would change nothing is not checked. What
+is refused is counted in `kv_unproven_total`, apart from `kv_refused_total`.
+
+**Expiry** turns a value into a tombstone on every node by itself, so there is nobody to
+sign it. Such a tombstone (a delete with `expires_at`) keeps the signature of the value it
+was, whose hash is in `was`. It is refused if the time has not come, give or take a minute
+of clock difference: saying it early would be a way to delete.
+
+**Counters and sets** are merged from what many nodes wrote (§5.10). The whole state is
+signed by the author of the last operation, or by a node whose merge gave a state that
+nobody had before, and that only if both parts were signed. The signer therefore vouches
+for all of it, and need not own the version's node id. It has to be in the canonical form,
+since that is what is stored.
+
+**Chat history** in a state response carries the author's `key` and `sig` of the original
+line. With administrators, lines that are not by their author are left out, and so are
+notices such as *joined*.
+
+**What no member signed** stays readable where it is and is not passed on: entries from
+before this version, of a member who was never approved, or of a lone administrator that
+was replaced. The diagnostics count them. *Vouching* (`POST /vouch`, `rezoagwectl vouch`,
+`/vouch`, *Sign them* in the apps) signs them as this node's, each under a new version,
+which any writer may do. A counter keeps its base, so what others add meanwhile still
+counts. As with a repair (§14.2), the new version can outrank a write this node had not
+seen yet. A merging import refuses such entries as well; `-seed` and restores write
+everything anew.
+
+**What it costs**: about 190 bytes per entry in memory, on disk and on the wire, and for each
+entry that is new to a node one verification, 0.07 ms in Go and 0.1 ms in the
+desktop app on a current PC. A first sync of 100,000 keys takes some 7 seconds more in
+Go. The digests and the comparison tree leave signatures out, so two nodes that hold the
+same entry with different signatures agree.
+
+**What it does not show**: who made each addition to a counter or a set, only who signed
+the state; that a value is *right*; and that nothing is held back. A node id that no record names
+belongs to whoever is first heard using it.
+
+### 3.5 Write rules
+
+With administrators, a **rule** says who may change the keys that start with a prefix:
+
+```
+{ prefix, writers: [member id, …] | ["*"], off, seq, at, by, sig }
+```
+
+Of all rules that fit a key only the one with the **longest prefix** holds; the empty prefix
+fits every key. `writers` is sorted, `*` is every writer and an empty list means
+administrators only. Administrators may always write, and a rule never lets a read-only
+member write. Changing or ending (`off`) a rule is a new record for the same prefix; the
+higher `seq` wins, then the greater signature. The signature is an administrator's, in domain
+`rezoagwe/rule/v1`, over cluster, prefix, `off`, writers joined by commas, `seq` and `at`.
+There can be 1024 rules with 256 writers each, and a prefix has at most 512 bytes.
+`testdata/rules.json` pins all of it.
+
+Rules are kept and travel with the member list. `Hello` has a hash of them of its own,
+`rules`, from nodes with the cap `rules`, so a difference is noticed at the next heartbeat.
+
+**Every node applies them** to its own writes (`403` over HTTP), and to each entry it
+receives, by who *signed* it and not by who passed it on. So a refused write gets nowhere by
+a detour through a repair, a state sync or an import.
+
+**What was there before a rule.** Setting one, the administrator's node signs the values it
+holds under the prefix that would no longer count, as if it had vouched for them (§3.4),
+and says how many. A value some node has under a rule that its signer does not satisfy is
+*barred*: it can still be read there, but counts as absent between nodes, so it is not
+passed on, and what a permitted member signed replaces it whatever the versions are. It is
+judged again when the rules change. `kv_barred_total` counts refused updates, and the
+diagnostics name nodes from before rules and keys that are barred.
+
+**What rules do not do:** they hide nothing, as every node holds every key; §3.9 does that for values. A node from before
+them neither obeys nor passes them on. It cannot make the others take a forbidden
+write, but shows it itself, and so do other old nodes. A node that was away may accept a
+write until it hears of the rule, and then bars it. A counter or a set is judged by who
+signed its whole state (§3.4), so one forbidden addition is refused with the state it is in.
+
+### 3.6 Invitations
+
+An administrator's node makes a code that lets one device in, once:
+
+```
+"rezoagwe:" || base64url(1 || expires(4) || secret(16) || administrator(16)
+                         || len cluster || count || (len address)... || sha256(all before)[:4])
+```
+
+As a link it opens the phone app, which is what a camera does with the QR code of it. The
+code holds a secret **and not the pre-shared key**, so one that was used or has expired is
+worth nothing.
+
+The new device opens a stream to the administrator's address and sends `Join`, sealed with
+`HMAC-SHA256(secret, "rezoagwe/invite/v1" || 0x00 || cluster)` in place of the cluster's key
+and signed with its own. The node knows the invitation by the key id of the frame, makes
+the member record, and answers `Joined`: keys, administrators, seeds, a few addresses, the
+member list and the rules. That goes to the temporary key in the request, so somebody who
+finds the code later cannot read a recorded answer, and is signed by the administrator the
+code names, so nobody else who has the code can answer.
+
+* The node that made it keeps it, and no other. That node has to run when the code is
+  used, and is what makes *once* true. The same device asking again gets the same answer.
+* It is good for a day unless told otherwise, 30 at most, for a `writer`, a `reader` or a
+  `rendezvous`. Someone removed after it was made cannot come back with it.
+* What was learned is kept in `<state file>.members`, so later starts need no key,
+  administrator or seed, only the name of the cluster; the Go node refuses to start under
+  another. The addresses of up to eight nodes that were there last stand in
+  for a rendezvous.
+* The code is shown once and is never put into the chat, which other nodes are given.
+
+### 3.7 Changing the pre-shared key
+
+With administrators the key changes in one step. An administrator's node makes 32 random
+bytes and signs `{ seq, key, at }`; the highest `seq` holds.
+
+* **Who gets it.** Greetings say which key a node goes by, as `{ seq, id }`, `id` being its
+  fingerprint. A node that has a newer one sends `Keys`, only to a member or an approved
+  rendezvous, and only under the temporary key that came with that very greeting. So
+  neither a removed device nor somebody who has the old key can read it on its way.
+* **Meanwhile** a node uses, for each peer, the newest key that both have, and accepts
+  the four before it. Nothing is interrupted, and a peer that is too old to take a new key
+  goes on with the old one, which the diagnostics report.
+* **Who was away** still has the old key. A greeting to somebody not heard for 30 seconds
+  goes out under each key, so the two meet, and the member proves itself with its own key.
+  After more than four changes while it was away it needs a new invitation.
+* **An old key is no introduction**: whoever is no member and only has a replaced one is
+  not put on the waiting list.
+
+The changes are kept beside the state file, with the key the node was started with then.
+Started with the same or none, the stored ones hold; started with one that is not among
+them, that one does.
+
+Without administrators there is nobody to believe, and the key is changed by hand (§3.1).
+
+### 3.8 A rendezvous that knows the members
+
+With `-admin`, or `-join` and an invitation for one, a rendezvous has a member key too. It
+asks to be approved through the nodes that register, and gets the role `rendezvous`: the
+member list and the changed keys, and no data. It then answers only members. Others get an
+empty roster with `refused`:
+
+| `refused` | Who | Gets |
+|---|---|---|
+| `unsigned` | a node without administrators, or from before this | nothing |
+| `waiting` | one that nobody approved | the administrators' addresses, to ask there; nothing if it used a replaced key |
+| `removed` | one that was removed | nothing |
+
+One without `-admin` works as before and does not learn a changed key. Until it is
+restarted with the new one it is talked to with the old.
+
+### 3.9 Private values
+
+With administrators, a **private rule** says who can *read* the values of the keys that start
+with a prefix. Every node still stores them and passes them on, encrypted. Unlike a write
+rule it needs no honesty: a node that is no reader does not have the key.
+
+```
+{ prefix, readers: [member id, …], off, public, boxes: [{member, box}, …], older, seq, at, by, sig }
+```
+
+* The prefix has a P-256 key pair of its own. Whoever writes encrypts for `public`, and so needs
+  not be able to read. The private half is in `boxes`, encrypted for each reader **and every
+  administrator**. `older` has the private halves this one replaced, up to 8, for whoever has the newest.
+* The longest prefix that fits holds, alone. The higher `seq` wins, then the greater signature,
+  which is an administrator's, in domain `rezoagwe/private/v1`. There can be 256 rules with
+  128 readers each, administrators included.
+* Rules travel with the member list and write rules; `Hello` has a hash of them in `private`, from
+  nodes with the cap `private`.
+
+**Encryption.** A box is made with a temporary key pair, used for an hour at most:
+
+```
+box = sender public(64) nonce(24) XAES-256-GCM(key, nonce, plaintext)
+key = HMAC-SHA256(ECDH(sender, receiver), "rezoagwe/box/v1" 0x00 sender public, receiver public)
+```
+
+It authenticates the cluster and the key of the value, or the prefix and the member, so neither passes for
+another. A value is stored as `rezoagwe:private:<key id>:<box in base64>`, where the id is the
+first 8 hex digits of the SHA-256 of `public`. `testdata/private.json` pins all of it.
+
+**Where it happens.** A value is encrypted where a local write enters the store and decrypted where
+somebody is shown it. Signatures, digests, journals, repairs, exports and snapshots see only
+the stored form and need to know nothing. A node that cannot read a value shows none, and says why.
+
+**Changing the readers.** The administrator's node sends the rule, then encrypts the values it holds
+that are not yet stored as it says, or decrypts them (`off`). A new reader gets the key there
+is, and so can read what is there already. When somebody is no longer to read, there is a new key,
+and the values are encrypted again. Removing a member does that for each prefix they could read. **It protects
+what is written from then on**: nobody can take back what a device has read or kept, and it still has the old key.
+
+If two administrators change one prefix at once, one rule wins. The node whose rule lost then
+puts its key into the one that won, so that no value is lost with it.
+
+**What it does not hide:** names of keys, sizes, times, expiry, who wrote a value and who can read it.
+Counters, sets and maps cannot be private, since nodes that cannot read them could not merge them: a new one is
+refused (`409`), and one that was there stays readable. A member's own key opens every value it can read, those recorded
+earlier too; temporary keys (§3.1) do not help there. A reader has to have been heard by the administrator's
+node once, as it takes their public key. A node from before private values stores
+its own writes readable for all; the diagnostics name such nodes and such values, and choosing the readers again encrypts them.
+If every administrator and reader loses their key, the values are gone.
 
 ---
 
@@ -231,14 +652,31 @@ vectors in all three suites.
    possible, falling back to datagrams whose reply arrives asynchronously.
 3. **Hello-storm**: greet every peer learned, so existing nodes learn the
    new node back without bootstrap having to push anything.
-4. **State sync**: ask up to three random peers for their stores, at the same
-   time, and merge every answer. One peer's store carries that peer's gaps;
-   what three hold between them carries far fewer. A peer that does not answer
-   costs only its own timeout. Over a stream this is
-   the whole store; the datagram fallback is bounded to what fits. The
+4. **State sync**: ask up to three random peers for their stores and merge
+   every answer. One peer's store carries that peer's gaps; what three hold
+   between them carries far fewer. A request says what the joiner already holds
+   (`have`: one level of its comparison tree, §5.11, as the 16-byte hashes in
+   order in base64; the length gives the level, the shallowest with a node per
+   key). The answer leaves out every key under a node that matches. So the peers
+   are asked in turn: the first sends the store, the others what it lacked, and
+   a restarted node gets only what changed meanwhile. A peer that has not
+   answered within two seconds no longer holds up the next. One that predates
+   `have` ignores it and sends everything. Over a stream the answer is complete;
+   the datagram fallback is bounded to what fits.
+
+   A joiner that says `chunks` gets the answer **in parts** on the one stream, each
+   of up to 1000 entries or 1 MiB (or one entry, if that is larger), with `more`
+   set on all but the last. Each part is merged as it comes, so neither side holds
+   the whole answer in one piece, a store may be larger than a frame, and what a
+   broken transfer brought is kept: the next request's `have` says so. The two
+   seconds count from the last part, not from the start. A part that is empty and
+   not the last ends the exchange, or a peer could keep it up for ever. A joiner
+   that does not say `chunks` gets one frame, as before. The
    joiner *merges* by version rather than overwriting, so a local edit made
-   before the reply arrives is not clobbered. Recent chat history rides
-   along — minus direct messages, which are never handed to a joiner.
+   before the reply arrives is not clobbered. Chat history comes last — up to
+   what the joiner keeps (`chat_lines`), and for one that has had it all before only
+   from an hour before its newest line (`chat_since`) — minus direct messages and
+   notices, which are never handed to a joiner.
 5. **Run** until `Ctrl+Q` (or a signal, under `-headless`).
 
 Splitting "start serving" from "join" is deliberate: it is what lets a test
@@ -364,12 +802,23 @@ state file with an append-only log in `<state file without .json>.db/`:
   is superseded, so the directory may hold more than twice the live data for a
   while.
 * An unfinished record at the end of the log, which is what a crash leaves, is
-  cut off. Damage anywhere else blocks saving and keeps the files.
+  cut off. If intact records follow it, it was not a crash: the node copies the
+  log to `<name>.db.damaged-…`, removes only the damaged part, loads the rest and
+  says so in its diagnostics. If it cannot make the copy, it changes nothing and
+  saves nothing. Damage of any other kind blocks saving and keeps the files.
 * Switching modes migrates in either direction on the next start. What is
   superseded is renamed (`.migrated-…`, `.retired-…`), never deleted.
 
 Export, state sync and the consistency check still visit every entry, and an
-export or a state sync still assembles the whole answer in memory.
+export still assembles the whole answer in memory. A state sync sends parts (§4.1).
+
+**Chat history** (`-chat-history`, 5000 lines unless set; 0 keeps the recent 500 only)
+is a file of its own, `<state file>.chat`, one JSON line each, appended to as lines
+come and rewritten once it holds a good deal more than is kept. It is encrypted under the storage
+key like the rest (§4.5). A line that cannot be read is left out, the file as it was is kept as
+`.corrupt-…`, and the diagnostics say that some older chat could not be read; the
+store and the identity are not affected. Turning the history off removes the file.
+The desktop and Android do the same.
 
 The ports coalesce too. Kotlin debounces the same 250 ms on a background
 coroutine and flushes synchronously in `stop()` and for a newly minted
@@ -387,6 +836,70 @@ each other.
 The file also reads the wire-v1 format, where chat history was a list of
 pre-rendered strings — otherwise upgrading a node would fail to parse its
 own data file and discard the KV store along with the chat.
+
+### 4.5 Encrypted storage
+
+With a **storage key**, what a node or a rendezvous keeps on disk is encrypted:
+the state file, journal, disk log, roster and snapshots. It is a separate key from
+the pre-shared one, so that a cluster can change that without rewriting files, and
+each node may have its own. Exports use the same format with a password. All three
+implementations read and write it (`testdata/vault.json`):
+
+```
+sealed = header(32) nonce(24) box
+header = "RZGWENC1" salt(16) check(8)
+key    = PBKDF2-HMAC-SHA256(hex(sha256(passphrase)), "rezoagwe/file/v1\0" salt, 600000)
+check  = the first 8 bytes of sha256(key)
+box    = XAES-256-GCM(key, nonce, plaintext; header and kind authenticated)
+```
+
+`kind` is `state`, `journal`, `segment`, `roster`, `events` or `export`, so a file of one
+kind does not pass for another. A journal has one sealed record per line, in
+base64. A disk segment starts with the header, and each of its records has a nonce
+and a box of its own, so that a value is still read without its neighbours. A
+node's files share one salt, which makes a start cost one key derivation.
+
+**A missing key is not damage.** Damaged state is set aside and the node starts
+over (§4.4). Doing that for want of a key would throw away a good state, so the
+check tells the two apart, and a node that has the wrong key, or none, **refuses to
+start and changes nothing**. The first 32 bytes of a file are the exception: damage
+there reads as another key.
+
+**Turning it on, changing the key and turning it off** all happen at the next
+start. Whatever was read in another form is written again at once, before the node
+serves: a snapshot or journal by a full checkpoint, a disk log by compacting every
+segment that is not under the current key.
+
+Files are created readable by their owner only, encrypted or not.
+
+What it does not do:
+
+* Older **readable copies** stay: files set aside, the original of a state that
+  moved into a profile, earlier snapshots. The diagnostics list them and nothing
+  deletes them. Deleting does not wipe an SSD either.
+* Somebody who can write to the disk can put an **older encrypted file** back
+  without being noticed as an attacker; the node notices it as lost state (§5.12).
+* File sizes and times are visible, and so is `<state file>.writer`, which holds
+  ids and counters. Logs are written as before.
+* A running node has its key and values in memory.
+
+Where the keys are kept:
+
+| | Pre-shared key | Storage key |
+|---|---|---|
+| Go | a flag, a file (`-psk-file`) or `$REZOAGWE_PSK` | a file (`-storage-key-file`) or `$REZOAGWE_STORAGE_KEY`; there is no flag for the key itself, since the process list shows those |
+| Desktop | the system's secret storage (Electron `safeStorage`) | the same; random, made when *Encrypt stored data* is turned on |
+| Android | encrypted by a key in the Android Keystore | the same |
+
+Where an app finds no secret storage (on Linux, no keyring) it keeps the pre-shared
+key readable in its settings, says so, and does not offer encrypted storage: a key
+beside the data protects nothing. When a key that was stored cannot be read, neither
+role starts. Without the storage key a node would start empty, and without the
+pre-shared one it would talk to whoever has none. Settings then takes the recovery
+key, or renames the locked files and starts a new node.
+
+Losing the storage key makes that node's files unreadable for good. Other nodes
+refill a new one; what only this node held is gone.
 
 ---
 
@@ -607,8 +1120,8 @@ is a bug or a forgery. Taking one put it in *our* log, which is what every
 state snapshot is built from, so one bad line spread to every node that synced
 and silenced us across the cluster. `chat_self_attributed_total` counts them.
 
-Neither guard is a security boundary — the frame is authenticated, and §11
-notes that one shared psk means any member can impersonate any other. They are
+Neither guard is a security boundary — the frame is encrypted, and §11
+notes that without administrators any member can impersonate any other. They are
 there because a repair channel that can introduce state is a worse failure than
 the loss it repairs, and because a buggy peer needs no malice to cause it.
 
@@ -623,10 +1136,19 @@ fifteen-second timeout deliberately does *not* drop the bookkeeping — a peer
 that falls quiet and comes back is exactly the one whose outstanding gaps are
 still worth asking for — but the explicit *forget this peer* action does.
 
+**When the author cannot answer, somebody else may.** If the author has left, or
+says that it no longer has the line, the receiver asks a peer that announced
+`history` in its `caps`, naming the `author` whose lines it wants. Such a line
+is taken only if it was asked for and proves itself: it has to carry the
+author's signature, made by a member who writes under that node id or, where
+no administrator says who belongs, by the key that author's lines were signed with before. A
+line that nobody signed is not passed on. Up to 64 lines are asked for in a gossip
+round. A line that nobody has is given up on and counted as lost.
+
 Three things this deliberately is not. It is not ordering: lines from
 different authors are still interleaved by arrival. It is not a guarantee —
-a line is recoverable only while the author still holds it in its ring, and
-`ChatBacklog.Unavailable` is how a receiver finds out it never will be. And
+a line is recoverable only while some node still keeps it, and
+`ChatBacklog.Unavailable` is how a receiver finds out that its author does not. And
 it is not retroactive: a peer that predates the field sends `Seq 0`, which
 is never gap-checked, because claiming a gap against a sender that does not
 number its lines would invent losses on every hop.
@@ -666,7 +1188,7 @@ channel may only ever fill a gap that was asked for; forwarding out of it would
 make it the one path in the system that *introduces* chat into the cluster,
 which is the failure §5.7 was built to rule out.
 
-### 5.9 What the wire cannot carry
+### 5.9 Values that are not text
 
 Bodies are JSON, and every JSON encoder replaces a byte that is not valid
 UTF-8 with `U+FFFD`. Silently: there is no error to notice.
@@ -674,58 +1196,53 @@ UTF-8 with `U+FFFD`. Silently: there is no error to notice.
 A value of arbitrary bytes was therefore held intact by the node that wrote it
 and mangled on every replica — at the **same version**. Anti-entropy compares
 versions, finds them equal and is right to do nothing, which makes this the one
-kind of divergence no repair path can reach. The consistency check does see it,
-because the fingerprint folds a hash of the value (§14), and then has nothing
-to offer. `Persister` marshals the same way, so a restart destroyed the last
-intact copy. Measured: five bytes in, eleven bytes out.
+kind of divergence no repair path can reach. Then such a value was refused. Now
+it travels as what it is:
 
-A key is worse. It is mangled the same way and the result is a *different key*:
-the entry exists under one name here and another everywhere else, and a later
-delete tombstones only one of them.
+```
+{"key":"icon","value":"AP/+gEE=","enc":"b64","version":{…}}
+```
 
-So a write whose key or value is not valid UTF-8 is refused —
-`ErrNotRepresentable`, `Refusal.NOT_REPRESENTABLE`, `REFUSAL.NOT_REPRESENTABLE`,
-`422` at the gateway — for exactly the reason `ErrUnshippable` refuses a value
-too large to replicate (§8.1): storing it, reporting success and leaving the
-cluster permanently split is the alternative. The check runs on every path,
-including deletes, because a delete carries a key; and on remote updates too,
-although a JSON decoder cannot produce an invalid string, so that the invariant
-belongs to the store rather than to whoever remembered to call it.
+`enc` appears only on a value that is not valid UTF-8, so text looks as it always
+did — on the wire, in state files, in exports and in listings. What belongs to the
+value belongs to its **bytes**: the hash the consistency check folds, and the
+length `-max-value-bytes` counts. The ceiling of §8.1 counts the base64, which is
+what has to fit a frame.
 
-**All three implementations refuse it, and they have to.** A hardware round
-with a Go node, an Android tablet and the desktop client found that only Go did:
-a value holding an unpaired surrogate, written in the desktop client's own UI,
-reached the Go node as `U+FFFD` and the Android node as `"?"`. Three
-implementations, three different values, one version — which anti-entropy
-compares and is right to call agreement.
+The encoding is strict, because two spellings of one value would be two values
+here and one there: `enc` is `b64` or absent, the base64 is canonical, and base64
+of text is read as that text. An entry with an `enc` a node does not know fails to
+decode rather than being stored as something else.
 
-What each language can express differs, so each port checks what it can hold. A
-Go string is arbitrary bytes, so it tests `utf8.ValidString`. A Kotlin or
-JavaScript string is UTF-16, where the only unrepresentable form is an unpaired
-surrogate, so those test for one. The three agree on every string any of them
-can hold, which is what the interop suite pins.
+Go holds a value as bytes. A Kotlin or JavaScript string cannot, so those two hold
+a binary value as its base64 behind an unpaired surrogate, which no text can begin
+with; `value.js` and `Value.kt` are the only places that know. None of the three
+offers to edit one in its screens; they show `(binary, N bytes)`.
 
-The desktop client had a second bug behind the first: `valueHash` hashed
-`value` re-encoded as UTF-8, and that substitutes `U+FFFD` for an unpaired
-surrogate. So a node holding one reported the hash of a value it did not hold,
-and the consistency check — the one tool built to find divergence — called it
-agreement with the peer that actually held `U+FFFD`. It now hashes the WTF-8
-bytes, which are identical to UTF-8 for every well-formed string (so the three
-ports stay pinned byte for byte) and differ only for the surrogate, which is the
-truth about what it holds.
+**While nodes from before this are allowed** (`-allow-unencrypted`, §3.1) a local
+write of a binary value is refused — `409`, `ErrBinaryNotYet` — since those nodes
+would take the base64 for the value. One that arrives from a peer is kept, and left
+out of whatever is sent to an old node.
 
-Chat crosses the wire the same way and the gateway refuses an invalid message
-for the same reason. It is the only chat path that can carry arbitrary bytes:
-every other front end feeds chat from a keyboard.
+**Keys, elements of a set and chat stay text.** They name things, or are read by
+people, and a mangled key is a *different key*: the entry exists under one name
+here and another everywhere else. So these are refused — `ErrNotRepresentable`,
+`Refusal.NOT_REPRESENTABLE`, `REFUSAL.NOT_REPRESENTABLE`, `422` at the gateway. The
+check runs on every path, deletes included, and on remote updates too, so that the
+invariant belongs to the store rather than to whoever remembered to call it.
+
+What each language can express differs, so each port checks what it can hold. A Go
+string is arbitrary bytes, so it tests `utf8.ValidString`. A Kotlin or JavaScript
+string is UTF-16, where the only unrepresentable form is an unpaired surrogate, so
+those test for one, in a value as well: typed into a screen it is a mistake, not
+bytes. A hardware round found that only Go checked, and three implementations held
+three different values at one version.
 
 Nothing here refuses a value for looking unusual. Control characters, quotes,
-newlines, combining marks and emoji are all valid UTF-8, all cross the wire
-byte for byte, and all are tested doing so. What is refused is what cannot
-arrive as it left.
+newlines, combining marks and emoji are all valid UTF-8, all cross the wire byte
+for byte, and all are tested doing so.
 
-The fix that would carry bytes rather than refuse them is an encoding tag on
-`KVUpdate` (`"enc":"b64"`). That is a wire v3 bump across three
-implementations and belongs with the AEAD work, not ahead of it.
+---
 
 ### 5.10 Typed values
 
@@ -733,10 +1250,14 @@ Last-write-wins discards one of two concurrent writes by design. For a count or
 a collection that is the wrong answer, so an entry may carry a `type`, and its
 replicas are then **merged** instead of compared:
 
-* `counter` — each node keeps its own running totals of what it added and
+* `counter` — each writer keeps its own running totals of what it added and
   subtracted; the value is the sum. Concurrent increments all count.
 * `set` — each add carries a mark unique to it, and a remove removes the marks
   it has seen. An add another node made at the same time survives the remove.
+* `map` — each field is last-write-wins on its own, so two people who change
+  different fields both keep their edit. Of two values for *one* field, the one with the
+  higher count wins, then the higher node, then a value over a removal. The count is one
+  more than the highest in the map, so an edit wins over all that its writer had seen.
 
 The state travels in `value` as JSON, in one canonical form, because replicas
 compare hashes of it:
@@ -744,7 +1265,16 @@ compare hashes of it:
 ```
 counter   [["node", added, removed], …]
 set       [[["node", seen], …], [["element", [["node", mark], …]], …]]
+map       [["field", count, "node", "value"], …]      null for a removed field
 ```
+
+**Who a node counts as.** The `"node"` in a state is a *writer id*, not the node
+id. A writer must never use a number twice: a node that came back with older
+state than it had published, after a crash or from a backup, would repeat
+numbers its peers already hold, and they would take its next increments for old
+ones. So a node keeps its writer id across a restart only when it can tell that
+nothing was lost (§5.12), and otherwise takes a new random one. It also takes one
+when a peer sends back more under its writer id than it holds itself.
 
 Lists are sorted by code point and numbers are plain digits up to 2^53−1. A
 receiver puts a state into that form itself, and refuses one that breaks the
@@ -755,7 +1285,7 @@ An entry also carries the **base** it was created over (`base_counter`,
 one key are ordered by, in turn:
 
 1. epoch — a typed value's base, or an ordinary entry's version; newer wins;
-2. type — ordinary, then counter, then set;
+2. type — ordinary, then counter, then map, then set;
 3. and if both are the same typed value, neither wins: they are joined, under
    the newer of the two versions.
 
@@ -767,7 +1297,7 @@ zero, on top of it.
 The rules that follow from this:
 
 * A typed value never expires.
-* A plain write over a live counter or set is refused (`409`), since it would
+* A plain write over a live counter, set or map is refused (`409`), since it would
   discard what every other replica has added. Delete the key first.
 * A restore, a seeding import and a repair install a state **whole**: they base
   it on a version nothing else has, so it replaces what the cluster holds
@@ -784,10 +1314,15 @@ consistency check against it says so until it is upgraded. An export taken from 
 newer node must not be imported into an older one: `type` is a field it
 does not know.
 
-**What it costs.** A counter grows with the number of nodes that ever changed it,
-and a set with its elements. A node that loses recent state — restarted from an
-old state file, or a crash before a save — and then increments again reuses
-numbers that other replicas have already counted, so those increments are lost.
+A peer that knows counters but not maps would refuse one for ever, so a node says
+`maps` in its `caps`, and a field cannot be set while a known peer has said what it
+can do and has not named maps.
+
+**What it costs.** A removed field leaves a marker in the map until the whole key is
+deleted. A counter grows with the number of nodes that ever changed it,
+and by one more entry each time such a node changes it again after a crash; a set
+grows with its elements. Increments that no peer had received when a node crashed
+unsaved are still lost.
 Tombstone GC has the hazard of §5.5 here too.
 
 ### 5.11 The comparison tree
@@ -822,6 +1357,118 @@ On one machine, per call:
 A node says it understands the tree with `"caps": ["tree"]` in its `Hello`. The
 tree is built the first time it is needed and kept up to date from then on.
 
+### 5.12 Coming back with older state
+
+A node that crashed before a save, or was started from an older state file, has
+published versions and chat lines it no longer knows of. Issuing a version again,
+for another value, would split the cluster on that key: neither value is newer, so
+neither replica gives way (§14). A chat line with a number already heard is
+dropped as a duplicate (§5.7).
+
+* **Noticing.** A clean shutdown leaves `<state file>.writer`: the node id, the
+  writer id of §5.10, and the clock and chat number that were saved. The next
+  start removes it, durably, before relying on it. No file means a crash. Another
+  clock or chat number means another state file, since every local change raises
+  the one and every line said the other.
+* **A fresh start.** The next version and the next chat number follow
+  `max(milliseconds since 1970 × 1024, last known, rounded down to 1024, + 2^24)`.
+  The wall clock is there because what is issued after one loss can be lost too,
+  and a fixed distance would lead to the same numbers again; the other term serves
+  a node whose clock is wrong. Both stay below 2^53 until the year 2248. The node
+  does not wait for a peer, so it works offline too. What it writes now is newer
+  than what was lost, and than anything peers wrote to the same keys meanwhile.
+* **When.** Versions move with the first write. Chat moves at startup, so that
+  heartbeats give the peers the new start and its first line can be missed.
+* **Until it has written something**, a shutdown leaves no file: the node is still
+  behind the next time.
+* **State and `.writer` put back together** look like a clean restart. The first
+  of its own lost writes or lines to come back from a peer gives it away, and the
+  node makes its fresh start then — once per run, or two nodes sharing an identity
+  (§14.1) would drive each other through the numbers. A write made before any peer
+  has answered can still collide, which `/consistency` reports and `/repair`
+  settles, and a line said that early can be dropped.
+
+**A receiver takes a jump of 2^16 or more in an author's chat numbers for a fresh
+start**, not for missing lines. Only lines of the new run can then be missing: those
+after the jump's target rounded down to 1024. A receiver older than this rule
+shows the new lines too, but counts the numbers skipped as lost.
+
+---
+
+### 5.13 Following a node across disconnects
+
+`client.Follow` keeps a watch going. It hands events to a function one at a time,
+and its position moves only once that function has returned, so an event cut
+short is delivered again.
+
+* **Reconnecting.** It waits half a second, doubling to 30 seconds, with jitter,
+  and starts over once a connection outlives the wait. Cancelling ends a wait at
+  once. A 4xx answer that will not change, such as a refused token, ends it.
+* **Silence.** The gateway writes a ping every 20 seconds. A connection silent for
+  a minute counts as dead; otherwise one whose other end vanished never ends. Only
+  time spent waiting for the node counts, not time spent in the function.
+* **Holes.** When the node cannot replay what was missed (it crashed, its history
+  has moved on, or the consumer fell behind), the next event is a snapshot marked
+  `Resnapshot`. It replaces everything built so far. What happened in between is
+  not known, and that is what the mark says.
+
+### 5.14 Sending repairs
+
+What anti-entropy finds a peer to lack waits in a queue of that peer's own. All
+three ports send from each queue independently, one frame at a time, so a peer that
+stalls delays nobody but itself. It used to be two transfers at once for everyone,
+which two stalled peers could occupy.
+
+* **Queues hold keys.** The entry is read from the store when its turn comes. A key
+  that is already waiting, or being sent, is not added again. At most 1024 keys wait
+  per peer; the rest are counted (`anti_entropy_deferred_total`) and found again by a
+  later round.
+* **A shared rate.** `-repair-rate`, or the setting in the apps, limits the bytes a
+  second of all queues together. Of the queues waiting, the one that has been granted
+  the fewest bytes sends next, so peers share by bytes and not by frames. A frame
+  larger than the limit still goes, and is paid off by waiting afterwards. Only
+  repairs are limited: heartbeats, digests, new writes, chat and state sync are not.
+  Without a limit, repairs on a slow uplink fill its buffer and heartbeats wait
+  behind them.
+* **Peers that take no connection.** An entry too large for a datagram needs one.
+  After a refusal such entries are skipped for that peer for 30 seconds, since every
+  attempt can cost the dial timeout, and the small ones keep going.
+* **Cancelling.** A peer's departure, its eviction and stopping the node empty the
+  queue and cut off the transfer in progress. A transfer also ends by itself: in Go
+  after a time that depends on its size, in the apps once nothing has moved for a
+  while.
+
+Diagnostics list each queue: entries waiting, how long the next one has waited, bytes
+sent and their rate, entries deferred and failed. One waiting for a minute is a
+warning.
+
+### 5.15 Having a write confirmed
+
+A write is done once this node has it. The rest hear of it a moment later, and if the
+node is lost in between, so is the write. Whoever needs more asks for it: `Confirm`
+sends the update to every known peer over a stream, and each merges it, **saves its
+state** and only then answers. The writer returns when enough have, when all have
+answered, or when the time is up (5 s unless said otherwise, at most a minute), with what each said:
+
+| Answer | Counts |
+|--------|--------|
+| `synced` | yes: saved, and synced to the disk (`journal-sync`, `disk-sync`) |
+| `saved` | yes, unless only synced copies were asked for |
+| `memory` | no: it keeps nothing on disk |
+| `superseded` | no: it already has something newer for the key |
+| `refused` | no: over its limits, not signed, read-only, disk full, … with the reason |
+
+For a counter, set or map a copy counts if everything the update says is in it,
+whatever others added since. One node counts once: two addresses with one node id, or among
+members one signature, are one copy. A read-only node refuses, since nobody would
+take the value back from it (§3.3). A peer that does not name `confirm` in its `caps`
+is not asked.
+
+**This is not a vote.** It says how many copies there are, not that no other value
+exists: two halves of a split cluster can each confirm a different value, and when they meet
+one of them loses (§5.1). A write that was not confirmed is not undone either. It is on this node and
+travels on as usual.
+
 ---
 
 ## 6. Concurrency model
@@ -853,7 +1500,11 @@ tree is built the first time it is needed and kept up to date from then on.
   that goes wrong *between* processes, so a rendezvous, three peers, a late
   joiner, a leaver, a restarting node, a node configured tighter than its peers,
   a node alone in its own cluster, a disk-backed node that is killed every few
-  seconds, and two strangers run as containers on a
+  seconds, a node that puts an older copy of its state back, two nodes on different keys of
+  one key change, a node that still allows unencrypted packets, a cluster of its own whose
+  administrator approves, restricts and removes members, sets write rules and makes values
+  private while values
+  prove who they are from, a gateway with a certificate of its own, and two strangers run as containers on a
   private network while a Go suite drives them through the HTTP gateway. It
   asserts what only exists between nodes — a write reaching a node it was never
   sent to, a stale compare-and-swap refused everywhere rather than locally, a
@@ -865,9 +1516,10 @@ tree is built the first time it is needed and kept up to date from then on.
   limits can only arrive over the wire, because a local write reports its
   refusal to the caller instead, so no in-process test could tell the two
   outcomes apart.
-* The Android port carries the Go implementation's own vectors: a frame
-  produced by the Go codec is decoded by the Kotlin one, and the derived
-  keys are compared against fixed values. A live interop test (opt-in via
+* `testdata/wire.json` does the same for the bytes on the wire: keys, frames,
+  binary values and message bodies, written by Go (`go test ./pkg/proto -run TestWireVectors -update`)
+  and reproduced exactly by the other two.
+* A live interop test (opt-in via
   `REZOAGWE_GO_BOOTSTRAP`) joins a running Go cluster and replicates
   through it in both directions. Two of its suites assert source rather than
   behaviour, because the behaviour needs a device: `UiThreadingTest` fails the
@@ -911,6 +1563,34 @@ tree is built the first time it is needed and kept up to date from then on.
   partition and packet-loss cases are deterministic there too. Its interop test
   (opt-in via `REZOAGWE_GO_INTEROP`) builds the Go binaries itself.
 
+### 7.1 Large stores and slow peers, measured
+
+`REZOAGWE_SCALE=100000 go test ./pkg/discovery/node -run TestScale -v` measures the Go
+node with that many keys, each with a value of some 45 bytes, on real sockets. One run on
+a laptop (i7-10875H), all nodes in one process, so the network costs nothing
+unless it is slowed down on purpose:
+
+| With 100,000 keys | |
+|---|---|
+| A page of 100 keys, while keys are written | 0.03 ms, at worst 5 ms |
+| The last page by `offset`, for comparison | 10 ms |
+| First sync | 0.8 s in 100 parts; 1.0 s in one frame |
+| First sync at 4 MB/s, 50 ms away | 10.3 s, a part every 0.1 s |
+| A comparison of two equal stores | 276 bytes |
+| Finding and repairing 10 changed keys | 6 ms, 72 kB |
+
+| With one of three peers accepting connections and never answering | |
+|---|---|
+| A write | 0.08 ms; 0.06 ms with all well |
+| A write of 200 KB | 14 ms |
+| A write confirmed as synced by one other node | 0.11 s; the first one 1.5 s |
+| A node joining, whoever it asks first | 1.2 s, at worst 3.1 s |
+
+With 1,000,000 keys a page takes 0.04 ms, and 0.1 s when it comes right after a write
+that added a key; the last page by `offset` takes 0.17 s. They take 0.7 GB of memory, and
+writing them took 42 s. Not measured: the desktop and
+Android at this size, real networks, and runs of hours.
+
 ---
 
 ## 8. HTTP gateway
@@ -919,7 +1599,7 @@ tree is built the first time it is needed and kept up to date from then on.
 what makes a cluster testable end to end without a terminal.
 
 The gateway is a full read/write control surface on a cluster that
-authenticates every packet on the wire, so it has its own guards:
+encrypts every packet on the wire, so it has its own guards:
 `-http-token` requires a bearer token on **every** route (there is no
 exemption for `/health` or `/metrics` — an unauthenticated route is one
 somebody eventually hangs something else off), `-http-tls-cert` and
@@ -928,8 +1608,8 @@ method. Without a token, anything that can reach the port can rewrite the
 whole cluster through `POST /import?mode=seed`, so the startup line (and the
 TUI's details pane) says so out loud.
 
-Browsers are refused outright. No client of the gateway is a web page, and a
-page the user merely visits can reach `127.0.0.1`: a cross-origin `text/plain`
+Browsers are refused outright, unless `-web` serves the page of §8.2, and then all
+but that page. A page the user merely visits can reach `127.0.0.1`: a cross-origin `text/plain`
 POST needs no CORS preflight, so it could rewrite the cluster through `/chat`,
 `/import` or `/repair` without reading a reply, and DNS rebinding makes the
 request same-origin and lets it read `/export`. So any request carrying an
@@ -945,29 +1625,56 @@ value it holds.
 
 | Method   | Path             | Notes                                              |
 |----------|------------------|----------------------------------------------------|
-| `GET`    | `/kv`            | listing; `prefix` filters; `limit`/`offset` page; `preview=true` truncates paged values; `watch=1` opens SSE (§16) |
-| `GET`    | `/kv/{key}`      | value as text; `ETag` carries the version          |
+| `GET`    | `/kv`            | listing; `prefix` filters; `after=` (empty for the first page) with `limit` and `contains` pages by key: `{entries, next}`, and no write in between hides or repeats a key; `limit`/`offset` pages by position; `preview=true` truncates paged values; `watch=1` opens SSE (§16) |
+| `GET`    | `/kv/{key}`      | the value, as its bytes: `text/plain`, or `application/octet-stream` for one that is not text; `ETag` carries the version |
 | `PUT`    | `/kv/{key}`      | body is the value; `If-Match` makes it a CAS (`*` or an empty value mean "must be absent"), `X-Rezoagwe-TTL` sets an expiry |
 | `DELETE` | `/kv/{key}`      | `If-Match` supported                               |
 | `POST`   | `/counter/{key}` | add `?by=` (default 1, may be negative) to a counter, creating it; answers the new total (§5.10) |
 | `POST`   | `/set/{key}`     | `?op=add` or `?op=remove` the element in the body; answers the elements as a JSON array |
+| `POST`   | `/map/{key}`     | `?field=` gets the value in the body; `&op=remove` removes it; answers the map as a JSON object |
+| `POST`   | `/confirm/{key}` | has other nodes save the current value, `?copies=N` or `all`, `synced=true`, `timeout=5s`; `503` if too few did (§5.15) |
 | `GET`    | `/history/{key}` | recorded versions with their writers               |
+| `GET`    | `/signature/{key}` | the member who signed the current version, and whether that proves it (§3.4) |
+| `POST`   | `/vouch`         | sign what no member signed as this node's: `{"keys":[…]}`, or all of it with an empty body |
 | `GET`    | `/peers`         | known peers                                        |
-| `GET`    | `/chat`          | chat log; `POST` sends (slash commands included)   |
+| `GET`    | `/members`       | this node's member id and role, who belongs, who asks to join (§3.3), and the invitations this node made, without their codes (§3.6) |
+| `POST`   | `/members/{member}` | `{"role":"writer"}`, `"reader"`, `"rendezvous"` or `"removed"`; the start of the id is enough. With `"removed"`, `"change_key":true` changes the pre-shared key too. `403` unless this node is an administrator |
+| `POST`   | `/invites`       | an invitation (§3.6): `{"role":"writer","seconds":86400,"addrs":["192.168.1.5:3137"]}`, all optional. The answer has `code` and `qr`, this once |
+| `DELETE` | `/invites/{id}`  | take one back |
+| `GET`    | `/key`           | the fingerprint of the pre-shared key, how often it was changed, and who does not have it yet (§3.7) |
+| `POST`   | `/key`           | change it; answers the same. `403` unless this node is an administrator |
+| `GET`    | `/rules`         | the write rules in force (§3.5) |
+| `POST`   | `/rules`         | `{"prefix":"config/","writers":["3f0c81"]}`; `[]` is administrators only, `["*"]` everybody who may write; `{"prefix":"config/","off":true}` ends it. Answers the rule and how many values were signed anew. `403` unless this node is an administrator |
+| `GET`    | `/private`       | the prefixes whose values are private, who can read them, and whether this node can (§3.9) |
+| `POST`   | `/private`       | `{"prefix":"hr/","readers":["3f0c81"]}`; `[]` is administrators only; `{"prefix":"hr/","off":true}` ends it. Answers how many values were encrypted or decrypted. `403` unless this node is an administrator |
+| `GET`    | `/hooks`         | the hooks of this node: runs, failures, the last error and what waits (§16.2) |
+| `GET`    | `/chat`          | recent chat; `?before=&q=&limit=` pages back through the history and searches it: `{lines, next}`; `POST` sends (slash commands included) |
 | `GET`    | `/activity`      | replication activity feed                          |
 | `GET`    | `/export`        | whole store, versions included                     |
 | `POST`   | `/import`        | merge by version; `?mode=seed` re-stamps as local, any other mode is a 400. Answers `applied`, `refused` and, when anything was, a `refusal` explaining the first |
 | `GET`    | `/health`        | status                                             |
+| `GET`    | `/session`       | what the web page needs to know first: version, status, read-only or not |
+| `GET`    | `/events`        | SSE: which of `kv`, `peers`, `chat` and `activity` changed, without the contents; at most a few a second |
+| `GET`    | `/ui/`           | the web page, with `-web` (§8.2); `/` redirects there |
 | `GET`    | `/metrics`       | Prometheus exposition, counters and gauges         |
 | `GET`    | `/topology`      | the cluster graph (§12)                            |
 | `GET`    | `/diagnostics`   | health findings; `?format=text` for a report (§13) |
 | `GET`    | `/consistency`   | asks every peer what it holds; `409` if they differ (§14) |
 | `POST`   | `/snapshot`      | write a snapshot now; `409` without `-snapshot-dir` (§18) |
-| `POST`   | `/restore/preview` | preview a backup diff; explicit cross-cluster and delete-missing options |
+| `POST`   | `/restore/preview` | preview a backup diff, of this node's own encrypted snapshots too; explicit cross-cluster and delete-missing options |
 | `POST`   | `/restore/apply` | apply selected keys from a guarded restore preview |
+| `POST`   | `/restore/jobs`  | start applying selected keys, or all, in the background; `202`, or `409` while another job runs (§14.5) |
+| `GET`    | `/restore/jobs`  | the last four jobs, without results                |
+| `GET`    | `/restore/jobs/{id}` | progress and a page of per-key results; `offset`, `limit`, `status` |
+| `POST`   | `/restore/jobs/{id}/cancel` | stop before the next key; what is written stays |
 | `POST`   | `/repair/preview` | read-only repair page: source, values, versions, and continuation offset |
 | `POST`   | `/repair/apply` | apply a preview with atomic local change guards and a post-repair consistency report |
 | `POST`   | `/repair`        | make this node's copy of the named keys win everywhere; `?divergent=true` takes the keys from its own consistency check (§14.2) |
+
+`PUT`, `DELETE`, `/counter`, `/set` and `/map` take `X-Rezoagwe-Confirm: N` (or `all`) and
+`X-Rezoagwe-Confirm-Timeout`, and then answer only once that many other nodes saved the
+write (§5.15), or `503` with who did and who did not. `X-Rezoagwe-Confirmed` is how
+many. With `X-Rezoagwe-Durability: durable` only synced copies count.
 
 A write the store will not take is refused, not reported as a write. The
 result of `Set` was discarded here once, so a value over `-max-value-bytes`,
@@ -976,13 +1683,17 @@ version: the client was told it had succeeded and had no way to learn
 otherwise. The three cases need different answers, and now get them —
 `413` for a value too large (for this node's limit, or for any node: see
 below), `507` when the store is at its key limit, `412` for a
-compare-and-swap that lost its race, and `422` for a key or value that cannot
-cross the wire unchanged (§5.9). An operation on a key that holds another type,
+compare-and-swap that lost its race, and `422` for a key that is not text (§5.9).
+A node that may not write, or not this key, answers `403` (§3.3, §3.5).
+A value that is not text answers `409` while `-allow-unencrypted` is set. An operation on a key that holds another type,
 a plain `PUT` over a counter or a set included, answers `409`; a counter at the
 largest value the protocol carries answers `422`.
 
 `GET /kv/{key}` answers a counter's total or a set's elements, and names the type
-in `X-Rezoagwe-Type`; listings carry it as `type`.
+in `X-Rezoagwe-Type`; listings carry it as `type`. A private value (§3.9) has `X-Rezoagwe-Private`, and `private`
+in listings: `open` or `locked`. A locked value, which this node is not one of the readers of, is empty in a
+listing, and asking for it alone answers `403`, as an empty value would be a wrong one. In JSON — listings, history,
+exports — a value that is not text is base64, and says so with `"enc":"b64"`.
 
 A `DELETE` is held to the same standard, for the same reason: a delete the
 store will not take is a delete that did not happen, and `204` says otherwise.
@@ -997,17 +1708,53 @@ the cluster then replicating a prefix of what the client sent.
 `-max-value-bytes` is policy. Above it sits a bound that is not: a value
 whose encoded form will not fit a 64 MB stream frame cannot be replicated
 by *any* path — the datagram refuses it on size, the stream refuses the
-frame, and a state sync builds that same frame. Accepting one means storing
+frame, and a part of a state sync is such a frame. Accepting one means storing
 it here, reporting success, and leaving it on one replica forever with
-nothing able to repair it, so the write is refused instead.
+nothing able to repair it, so the write is refused instead. Below it there is a softer
+one: `rezoagwectl` and both apps ask before they store a file of 8 MiB or more, since every
+node keeps a copy.
 
-It is measured as the value will be written, not as it sits in memory. A
-byte that is not valid UTF-8 becomes `U+FFFD` — six bytes once escaped —
-so a raw length check would wave a binary blob through to strand itself.
+It is measured as the value will be written, not as it sits in memory: escaped,
+or in base64 when it is not text (§5.9).
 Each implementation measures against its own encoder, whose escape sets
 differ; what they share is the byte ceiling. All three pin their counter to
 their encoder for every ASCII byte and for thousands of random inputs,
 because a size check that is merely close is a guess.
+
+---
+
+### 8.2 The web page
+
+`-web` serves a page at `/ui/` that shows and changes what the TUI does: keys with
+search and paging, values and files, maps, history and who signed what, peers, members and
+approvals, chat with its history, activity and diagnostics. It is plain HTML, CSS
+and JavaScript inside the binary, with no build step and nothing loaded from elsewhere.
+
+It needs a gateway with a token, and the node refuses to start without one. The
+page itself is served to anybody, as it holds nothing secret; it asks for the
+token and sends it as a header with every request, like any other client. There
+is no cookie, so another site has nothing to ride on. The token is kept for the browser
+tab only. A browser's request is taken only from the page itself: `Sec-Fetch-Site` has
+to be `same-origin`, and an `Origin` has to name the host the request went to. The page's
+content policy allows its own files only, and it cannot be framed. Over plain `http` the token and
+all values travel in the clear, so on anything but this computer use `-http-tls-cert`.
+
+The page listens to `/events` and fetches again what it shows when that changed. It reads the
+stream with `fetch`, not `EventSource`, which could not send the token except in the
+address. Keys named `.` and `..` cannot be opened in it, as a browser
+rewrites such an address before it sends it.
+
+### 8.3 A certificate of its own
+
+`-http-tls-cert auto` has the node make a certificate, for two years and signed by itself, with the
+names and addresses it knows for this computer. It is kept with its key in
+`<state file>.tls`, readable by the owner only and encrypted with the storage key if there
+is one, and renewed in its last 30 days under the same key. With `-data -` it is a new one at every
+start. Nothing vouches for such a certificate, so the node prints what to compare: the
+fingerprint a browser shows, and a **pin**, the SHA-256 of the public key. `rezoagwectl
+-tls-pin` accepts exactly the server with that key, whatever its name or date, and so
+survives a renewal. The browser warns once; clicking past it without comparing gives
+encryption, but no proof of who is at the other end.
 
 ---
 
@@ -1024,6 +1771,10 @@ duplicated deliberately and pinned by parity tests (§7).
   reconciliation, history, tombstone GC, store limits, and the store
   fingerprint (§14), whose digests are pinned to Go's byte for byte.
 * `core/KeyTree.kt` — the comparison tree of §5.11.
+* `core/Writer.kt` — noticing lost state, §5.12.
+* `core/KeyIndex.kt`, `core/ChatHistory.kt`, `core/Confirm.kt` — the keys in order,
+  chat beyond the recent lines, and confirmed writes (§5.15). `core/Files.kt` — a
+  value from a file, and back.
 * `core/NodeEngine.kt` — membership, replication, chat, anti-entropy,
   stream state sync, exposed to Compose as `StateFlow`s.
 * `core/BootstrapServer.kt` — the rendezvous role.
@@ -1036,6 +1787,12 @@ duplicated deliberately and pinned by parity tests (§7).
   since Doze is a cause of "the cluster forgot me" that no protocol counter
   can explain.
 * `core/Metrics.kt` — counters, per-address traffic and sampled rates.
+* `core/Vault.kt` and `core/Secrets.kt` — encrypted storage and exports, and the keys
+  kept by the Android Keystore (§4.5).
+* `proto/Private.kt` and `core/PrivateValues.kt` — private values (§3.9).
+* `core/Notices.kt` — which messages, requests to join and changes of keys become a
+  notification, and in what words; `service/NoticePoster.kt` puts them up. Names of keys only, never
+  values; not while the app is on the screen, and at most one of a kind in 15 seconds.
 * `core/Persistence.kt` — the same atomic, generation-guarded state file, and
   `core/Runtime.kt`, the process-wide holder both roles and the settings live
   in, since a foreground service and an Activity have to reach one node.
@@ -1048,9 +1805,12 @@ duplicated deliberately and pinned by parity tests (§7).
   runs while its screen is open is not participating in a cluster, since
   peers evict it seconds after the phone sleeps. It restores whichever roles
   the user left running, from the intent `Runtime` persists, so a sticky
-  restart rebuilds a node rather than an empty process.
+  restart rebuilds a node rather than an empty process. Its type is `specialUse`:
+  Android 15 ends a `dataSync` service after six hours a day and lets none start at boot.
+* `service/BootReceiver.kt` — starts it when the phone starts, if *Start the node again
+  when the phone starts* is on and a role was left running.
 * `MainActivity.kt` — starts that service whenever a role is wanted and not
-  up. The service cannot restore itself after a force-stop or a reboot,
+  up. The service cannot restore itself after a force-stop, or a reboot without that setting,
   because those are exactly the cases where no service is left to restart:
   the activity is the one component Android is certain to create, so it is
   where the persisted intent has to be read. Without it the app opened on a
@@ -1087,6 +1847,10 @@ replication rules in §5 are duplicated deliberately and pinned by parity tests
   reconciliation, history, tombstone GC, and the store fingerprint (§14), whose
   digests are pinned to Go's byte for byte.
 * `src/core/keytree.js` — the comparison tree of §5.11.
+* `src/core/writer.js` — noticing lost state, §5.12.
+* `src/core/keyindex.js`, `src/core/chathistory.js`, `src/core/confirm.js` — the keys
+  in order, chat beyond the recent lines, and confirmed writes (§5.15).
+  `src/core/files.js` — a value from a file, and back.
 * `src/core/node-engine.js` — membership, replication, chat, anti-entropy and
   stream state sync, exposed to the UI as events rather than polling.
 * `src/core/bootstrap-server.js` — the rendezvous role.
@@ -1096,6 +1860,16 @@ replication rules in §5 are duplicated deliberately and pinned by parity tests
 * `src/core/diagnostics.js` — the same counters-to-causes rules as the Go
   package (§13), written as pure functions over a snapshot for the same reason,
   and `src/core/metrics.js` behind them.
+* `src/proto/identity.js` and `src/core/members.js` — member keys and the list of who
+  belongs (§3.3).
+* `src/proto/private.js` and `src/core/private.js` — private values (§3.9).
+* `src/core/notices.js` — which messages, requests to join and changes of keys become a
+  notification, and in what words. Names of keys only, never values; not while the window has the
+  focus, and at most one of a kind in 15 seconds.
+* `src/autostart.js` — starting at login, by the system's own way on macOS and Windows and by a
+  file in `~/.config/autostart` on Linux.
+* `src/core/vault.js` and `src/core/secrets.js` — encrypted storage and exports, and
+  the system's secret storage (§4.5).
 * `src/core/persistence.js`, `src/core/settings.js` and `src/core/runtime.js` —
   the state file, what the user can configure (and what needs a restart to take
   effect), and the holder that owns both roles for the process.
@@ -1137,21 +1911,24 @@ replicates through them in both directions.
 |------------------|-------------------------------------------------------------------|-----------------------------------------------|
 | Consistency      | Last-write-wins by wall-order, not consensus; CAS is checked locally | Raft/Paxos for a real linearizable store    |
 | Repair           | `POST /repair` (§14.2) cures a same-version divergence by making one node's copy win, but *which* node is a judgement about the data that nothing in the protocol can make. Run against the wrong replica it spreads the wrong value | Nothing automatic; the decision is the operator's |
-| Data model       | An ordinary value is an LWW string, so concurrent writes to it lose data by design. Counters and sets merge (§5.10), but they cannot expire, there is no typed map or text, and a node restored from an old state file can lose its own later increments | More types; a fresh node id after a restore |
-| Binary values    | A value that is not valid UTF-8 cannot cross a JSON wire intact, so all three implementations refuse it rather than mangle it (§5.9). Callers with bytes to store must encode them. A node that already holds one — from a state file written before the refusal — keeps it, and reports it honestly rather than silently | An encoding tag on `KVUpdate`, with the wire v3 bump |
+| Data model       | An ordinary value is an LWW string, so concurrent writes to it lose data by design. Counters, sets and maps merge (§5.10), but they cannot expire, there is no text that merges, and of two values for one field of a map one is lost | More types |
+| Confirmed writes | A count of copies, not agreement: both halves of a split cluster can confirm different values (§5.15) | As above |
+| Binary values    | Replicated as their bytes (§5.9), and stored from and saved to a file rather than edited. Keys, set elements, map fields and chat are text only. Every node holds a file whole, in memory unless it uses a disk mode | Large values in pieces |
 | Liveness         | Heartbeat is best-effort; no quorum membership view                | Acked ping with a suspicion phase             |
-| Security         | The frame is authenticated but the body is plaintext, and one psk means any member can impersonate any other | AEAD payloads; per-node keys |
+| Joining          | Only the node that made an invitation can take it, so it has to run then | Share open invitations among administrators |
+| Security         | Without `-admin` any member can impersonate any other. With it, a writer can store anything in its own name where no rule forbids it (§3.4), and write rules hide nothing (§3.5). Private values hide neither names nor sizes, and a reader who is removed keeps what they had (§3.9). Temporary keys do not cover greetings, the member list, or nodes from before them (§3.1). Encrypted storage is optional and does not hide sizes or notice an older file put back (§4.5) | Hidden key names |
 | Bootstrap        | Seeds are static, and `-mdns` only covers one LAN: multicast does not cross subnets and is commonly blocked on guest Wi-Fi | A rendezvous reachable from every subnet, which is what bootstrap already is |
-| State sync       | Pulls the whole store from up to three peers, so a joiner receives it up to three times | Compare trees first and pull only differences |
+| State sync       | A peer from which nothing comes for two seconds is overlapped by the next, which may repeat what it sends. A peer from before parts still gets one frame, so it cannot sync a store larger than 64 MB. Past a few thousand keys each differing leaf brings its unchanged neighbours along | A deeper summary |
 | Anti-entropy     | The tree has a fixed 4096 leaves, so past a few hundred thousand keys each differing leaf lists hundreds of entries. Peers without it still get the flat digest | A deeper tree, negotiated like this one |
 | Persistence | Default snapshot mode coalesces writes and does not fsync. Optional journal-sync provides local durability after successful flush. Only the Go node's disk modes keep values out of memory, and keys stay in memory there too; the desktop and Android hold everything | Disk-backed storage in the ports, and measured load/power-loss validation; see [operating manual](MANUAL.md#14-persistence-watches-and-restore) |
 | Store limits | Limits are advertised in Hello; mismatches are diagnosed and repair skips values known to exceed the receiver limit. Key-count limits can still prevent convergence | Default sizing policy and admission feedback for ordinary writes |
 | Very large values | The protocol ceiling (§8.1) is what a frame can carry, not what a node can comfortably hold. Measured on a tablet: a store of ~100 MB delayed the gossip loop past the 15 s eviction window, so the phone flapped in and out of the cluster until the large keys were deleted. The diagnostics now name this — gossip lateness is timed and compared against the eviction threshold (§13) — but it is still a report after the fact, and `-max-value-bytes` is the lever and is off by default | A default value limit, and shedding gossip work when the loop is already behind |
-| Desktop renderer | Keys use bounded previews, pagination and virtual rows; full values load on demand. Sorting still scans the in-memory keyspace | Indexed browsing and measured million-key performance |
+| Desktop renderer | Keys use bounded previews, pagination and virtual rows; full values load on demand. A search still looks at every key | A search index |
 | Tombstones       | GC is age-based and off by default                                 | Track cluster-wide acknowledgement            |
-| Chat             | A dropped line is named and asked for (§5.7), but only the **author** can answer it, and only while the line is still in that node's ring — so a line lost while its author is away for longer than the ring is gone for good, and reported as such. Relaying (§5.8) closes the window where the author never knew a node existed, but only where gossip has already shown the asymmetry. No history beyond that ring, and no attachments | Persist chat beyond the ring; paged history |
-| Watch | Cursors replay bounded process-local history; an expired cursor or node restart requires resnapshot (§16) | Persisted event history and automatic client reconnect policies |
-| Android          | Runs on hardware; the battery cost of the 10 s gossip tick is still unmeasured. The foreground service is `dataSync`, which Android 15 caps at 6 h per 24 h: the service now stops cleanly (goodbyes sent) when the cap is reached instead of crashing, and has to be restarted from the app | Measure the battery cost over a night; move to a foreground-service type without the cap |
+| Chat             | A missed line comes from its author or from any node that keeps it (§5.7), at most 64 in a gossip round, so catching up on thousands takes a while. A line that no node keeps is gone for good, and reported as such. Relaying (§5.8) closes the window where the author never knew a node existed, but only where gossip has already shown the asymmetry. No attachments | Larger requests |
+| Web page         | Without `-http-tls-cert` the token travels in the clear, and a certificate the node makes itself has to be compared once (§8.3). Go node only (§8.2) | — |
+| Watch | Cursors replay bounded history, which survives a clean stop and no crash (§16.1). Hooks are at-least-once and run on the Go node only (§16.2) | An event log |
+| Android          | Runs on hardware; the battery cost of the 10 s gossip tick is still unmeasured. Notifications, starting at boot and the `specialUse` service type have not been run on a device, and a store such as Google Play asks for a reason for that type | Measure the battery cost over a night |
 | Desktop          | Close-to-tray needs a desktop that shows tray icons; some Linux ones need an extension for it. Without one, closing the window stops the node | A headless background service |
 
 For a prioritized version of this list — with effort estimates and what has
@@ -1211,6 +1988,16 @@ What it needed that the engine did not have:
 * **A key fingerprint.** Two nodes that cannot talk usually differ in the
   psk or the cluster name, and neither is printable. `Codec.KeyFingerprint`
   is comparable at a glance and gives nothing away.
+* **What is not encrypted, or uses another key.** The codec remembers how each
+  address was last heard, so the findings can count the nodes that still need
+  `-allow-unencrypted` or `-psk-accept`, name the ones a strict node refuses, and
+  say when a setting is no longer needed (§3.1).
+* **Who is let in.** With administrators: members that wait for a decision, this node
+  waiting for its own, peers that check nobody, packets that claimed to be from another
+  member, and a member key that could not be read or saved (§3.3). Also keys here that
+  no member signed, and updates refused for it (§3.4), and what write rules refused or bar,
+  with the nodes that do not know rules (§3.5). And values that should be private and are not, prefixes an
+  administrator has no key for, and nodes that do not encrypt (§3.9).
 * **A refusal counter.** Every rule here reads a counter, so a counter that
   conflates two causes makes the matching rule unwritable. `KVRefused` is
   kept apart from `KVRejectedStale` (§5.6) precisely so there can be a rule
@@ -1416,7 +2203,7 @@ Two signals, because they have different false-positive profiles:
   the rule fires at three. Measured on a live cluster, the twins reached 58
   flips while a genuine move stays at 1.
 
-Neither is a security boundary — a shared PSK means any member can claim
+Neither is a security boundary — without administrators (§3.3) any member can claim
 any id — and neither repairs anything. They exist because the failure is
 otherwise silent, permanent, and invisible to the one tool built to find
 it. The remedy is in the message: stop one node and delete its state file
@@ -1494,6 +2281,69 @@ journal modes, watch cursors, paging, repair limits and guarded restore, and
 
 ---
 
+### 14.4 Reading a damaged state
+
+`model.InspectState` and `model.RecoverState` (`rezoagwectl inspect`, `recover`)
+read the files of a stopped node without starting it. Starting is not harmless: a
+node cuts off an unfinished last record, renames a state file it cannot read, and
+converts between formats. These two write to nothing they read.
+
+What survives depends on the format:
+
+| Format | Damage shows as | What is read |
+|---|---|---|
+| state file | JSON that breaks; there is no checksum | the entries before the break |
+| journal | a checksum per record | every other record; a delta holds whole entries, so later ones are still right |
+| disk log | a checksum per record, and a gap in segment numbers | every other record; the next one is found by searching, as the damaged length cannot be trusted |
+
+Encrypted files need their key, and what is recovered from them is encrypted again
+(§4.5). An encrypted state file is sealed as a whole, so damage anywhere in it loses
+all of it; journals and disk logs lose only the damaged record.
+
+A key in a lost record is as an older record has it, or missing. A journal without
+its state file yields only the keys changed since that file was written, and the
+report says so rather than pass it off as a store.
+
+The report names what a node would do with the files: `loads`, `repairs` (in the
+last disk segment, damage that looks like a write cut short; see §4.4), `set-aside`
+or `blocked`.
+
+Recovery writes a new state file, never over an existing one, with the same
+identity. No `.writer` file vouches for it, so a node started from it makes a fresh
+start (§5.12) and cannot repeat a version the original had issued.
+
+### 14.5 Restore jobs
+
+Applying a preview is a sequence of guarded local writes, one per key. A job runs
+that sequence in the background, for a preview of any size, in all three
+implementations. The rules are the same as for a single repair:
+
+* A key is written only if it still reads **exactly** as in the preview — value,
+  version, expiry, type, or absence. Otherwise it is reported as `changed`.
+* Versions start above every clock a reachable peer reported when the job began.
+  A peer claiming the protocol's maximum clock is ignored, as in a repair.
+* Writes are paced, 50 keys and then 10 ms, so that a large restore does not overrun
+  the peers' socket buffers.
+
+A job is `running` (`preparing`, `writing`, then `comparing`), `done` or `cancelled`;
+the apps also have `failed`, for an error between keys. **Cancelling** takes effect
+between keys and promises no rollback: written keys stay, the rest are
+`not-attempted`, and a new preview of the same file offers exactly those. Once a job
+is comparing, everything is written and cancelling changes nothing.
+
+`applied` says every selected key was written **here**; `converged` says every peer
+was reached afterwards and agrees. They are separate because either can hold
+without the other.
+
+One job runs at a time. A job belongs to the node and profile whose preview it came
+from, and previews expire after ten minutes. Stopping the node cancels a Go or
+Android job before the state is saved. The apps refuse new settings while one runs.
+Jobs are kept in memory only: a restart forgets them, and a new preview shows what is
+left.
+
+Results, saved ones included, name keys, statuses, versions and reasons, but **no
+values**. A preview does hold values.
+
 ## 15. Command-line reference
 
 Every flag all three binaries accept. The README shows the ones a first run needs;
@@ -1510,17 +2360,31 @@ in any document, and a test now fails if that happens again (§7).
 | `-advertise`        | `-node`              | address peers are told to use — set this on a LAN (§13); `auto` asks a seed where it sees this node from (§13) |
 | `-nick`             | `anon`               | chat nickname                                           |
 | `-data`             | `<config dir>/rezoagwe/profiles/<cluster hash>/<node>.json` | state file; `-` disables persistence     |
-| `-psk`              | none                 | pre-shared key authenticating every packet (§3.1)       |
+| `-psk`              | none                 | pre-shared key encrypting every packet (§3.1)           |
+| `-psk-file`         | `$REZOAGWE_PSK`      | read `-psk` from this file, so that the process list does not show it (§4.5) |
+| `-psk-accept`       | none                 | a further key to accept, never used to send; may be repeated. For changing the key (§3.1) |
+| `-psk-accept-file`  | `$REZOAGWE_PSK_ACCEPT` | read a `-psk-accept` from this file; may be repeated  |
+| `-storage-key-file` | `$REZOAGWE_STORAGE_KEY` | encrypt what is stored with the key in this file (§4.5) |
+| `-storage-key-old-file` | `$REZOAGWE_STORAGE_KEY_OLD` | the key stored data was encrypted with before; without a new one it is decrypted |
+| `-allow-unencrypted` | `false`             | also work with nodes from before encryption, during an upgrade (§3.1) |
+| `-join`             | none                 | join the cluster of this invitation code the first time; later starts need no more than `-cluster` (§3.6) |
+| `-join-file`        | `$REZOAGWE_JOIN`     | read the code from this file                            |
+| `-admin`            | none                 | member id of an administrator, or `self`; repeated or comma separated, the same on every node. Only members they approve are talked to (§3.3). Excludes `-allow-unencrypted` |
 | `-cluster`          | `rezoagwe`           | cluster name; nodes only talk to their own              |
 | `-http`             | off                  | serve the HTTP gateway here, e.g. `:8080` (§8)          |
 | `-http-token`       | none                 | require this bearer token on **every** gateway route    |
-| `-http-tls-cert`    | none                 | serve the gateway over TLS with this certificate        |
+| `-http-token-file`  | `$REZOAGWE_HTTP_TOKEN` | read `-http-token` from this file                    |
+| `-http-tls-cert`    | none                 | serve the gateway over TLS with this certificate; `auto` makes one (§8.3) |
 | `-http-tls-key`     | none                 | private key for `-http-tls-cert`                        |
 | `-http-readonly`    | `false`              | refuse every mutating gateway request                   |
+| `-web`              | `false`              | serve the web page at `/ui/`; needs `-http` and a token (§8.2) |
+| `-chat-history`     | `5000`               | lines of chat to keep, at most 100000; `0` keeps only the recent 500 (§4.4) |
 | `-max-value-bytes`  | `0` (unbounded)      | refuse values longer than this, from a peer or a writer |
 | `-max-keys`         | `0` (unbounded)      | refuse writes that would exceed this many live keys     |
+| `-repair-rate`      | `0` (unbounded)      | most bytes a second anti-entropy may send, all peers together (§5.14) |
 | `-durability` | `snapshot` | persistence mode: snapshot, journal, journal-sync, disk, or disk-sync (§4.4) |
 | `-tombstone-ttl`    | `0` (GC off)         | reclaim tombstones older than this (§5.5)               |
+| `-hooks`            | none                 | run commands or call web addresses when keys change, as this JSON file says (§16.2) |
 | `-mdns`             | `false`              | find peers on the LAN with no seeds configured (§17)    |
 | `-snapshot-dir`     | off                  | write periodic store exports here (§18)                 |
 | `-snapshot-interval`| `1h`                 | how often to write a snapshot                           |
@@ -1539,6 +2403,15 @@ in any document, and a test now fails if that happens again (§7).
 | `-timeout`   | `30s`                                          | drop a node that has not registered within this    |
 | `-data`      | `<config dir>/rezoagwe/bootstrap-<port>.json`  | roster file; `-` disables persistence              |
 | `-psk`       | none                                           | pre-shared key; must match the nodes               |
+| `-psk-file`  | `$REZOAGWE_PSK`                                | read `-psk` from this file                         |
+| `-psk-accept` | none                                          | a further key to accept, as for a node; may be repeated |
+| `-psk-accept-file` | `$REZOAGWE_PSK_ACCEPT`                   | read a `-psk-accept` from this file; may be repeated |
+| `-storage-key-file` | `$REZOAGWE_STORAGE_KEY`                 | encrypt the roster with the key in this file (§4.5) |
+| `-storage-key-old-file` | `$REZOAGWE_STORAGE_KEY_OLD`         | the key it was encrypted with before               |
+| `-allow-unencrypted` | `false`                                | also answer nodes from before encryption           |
+| `-admin`     | none                                           | member id of an administrator; may be repeated. Only members they approve get the list of nodes (§3.8) |
+| `-join`      | none                                           | join with the code of an invitation for a rendezvous the first time; later starts need no more than `-cluster` |
+| `-join-file` | `$REZOAGWE_JOIN`                               | read the code from this file                       |
 | `-cluster`   | `rezoagwe`                                     | cluster name; must match the nodes                 |
 | `-headless`  | `false`                                        | run without the TUI                                |
 | `-debug`     | `false`                                        | debug logging — needs `-logfile`                   |
@@ -1553,7 +2426,7 @@ below the heartbeat evicts every node in the cluster on a regular cycle.
 
 `-psk` and `-cluster` have to agree on every process in a cluster, bootstrap
 included — they are both folded into the framing key (§3.1), so a mismatch is
-not a rejected login but a packet that never authenticates. `-doctor` prints
+not a rejected login but a packet that never opens. `-doctor` prints
 the key fingerprint precisely so the two ends can be compared without either
 printing the key.
 
@@ -1568,18 +2441,42 @@ at a cluster by becoming a member of it.
 |--------------|----------------------------------|------------------------------------------------------------|
 | `-server`    | `http://127.0.0.1:8080`          | gateway address; `$REZOAGWE_SERVER` overrides the default   |
 | `-token`     | `$REZOAGWE_TOKEN`                | bearer token, for a gateway started with `-http-token`      |
+| `-tls-pin`   | `$REZOAGWE_TLS_PIN`              | trust exactly the gateway with this key, which a node with `-http-tls-cert auto` prints (§8.3) |
 | `-ttl`       | `0` (never expires)              | expiry for `put`, e.g. `60s` (§5.2)                         |
 | `-if-match`  | none                             | make `put`/`del` a compare-and-swap; `*` means "only if absent" (§5.3) |
 | `-durable` | `false` | require an fsync acknowledgement for put |
 | `-delete-missing` | `false` | include local-only keys as restore deletions |
 | `-cross-cluster` | `false` | allow a restore preview from a different cluster |
+| `-confirm`   | none                             | with a write or `confirm`: wait until this many other nodes, or `all`, have saved it; with `-durable`, only synced copies count (§5.15) |
+| `-confirm-timeout` | `5s`                       | how long they get, at most `1m`                             |
+| `-file`      | none                             | with `put`: store this file; with `get`: write the value to it |
+| `-large`     | `false`                          | with `put -file`: allow 8 MiB or more; every node keeps a copy |
+| `-contains`  | none                             | with `list`: only keys that contain this                    |
+| `-search`    | none                             | with `chat`: only lines whose text or nickname contains this |
+| `-before`    | none                             | with `chat`: lines older than this cursor, which the page before printed |
 | `-seed`      | `false`                          | with `import`: make the file win over what the cluster holds |
 | `-preview` | `false` | with repair or restore: preview without mutation |
 | `-apply-plan` | empty | apply saved preview JSON, skipping concurrent changes |
 | `-plan` | empty | fetch a stable preview page, or apply selected restore keys |
-| `-offset` | `0` | existing repair/restore preview page offset |
-| `-limit` | `100` | repair/existing restore preview page size, maximum 500 |
+| `-all` | `false` | with `restore -plan`: restore every difference, as a job (§14.5) |
+| `-detach` | `false` | with `restore -plan`: start the job and return at once |
+| `-jobs` | `false` | with `restore`: list the node's recent jobs |
+| `-job` | empty | with `restore`: show a job and a page of its results |
+| `-status` | empty | with `-job`: only results with this status |
+| `-cancel` | `false` | with `-job`: stop it before its next key |
+| `-results` | empty | with `-job`: save every per-key result to this file |
+| `-offset` | `0` | repair/restore preview or job result page offset |
+| `-limit` | `100` | repair/restore preview or job result page size, maximum 500 |
 | `-divergent` | `false`                          | with `repair`: take the keys from this node's check (§14.2) |
+| `-reconnect` | `false`                          | with `watch`: carry on after a disconnect (§5.13)           |
+| `-records`   | `false`                          | with `inspect`: list every intact record (§14.4)            |
+| `-password-file` | `$REZOAGWE_EXPORT_PASSWORD`  | with `export`: encrypt the file with this password; with `import` and `restore -preview`: open one that is (§4.5) |
+| `-storage-key-file` | `$REZOAGWE_STORAGE_KEY`  | with `inspect` and `recover`: the key of an encrypted state (§4.5) |
+| `-read-only` | `false`                          | with `approve` and `invite`: the member may read and chat, not write (§3.3) |
+| `-rendezvous` | `false`                         | with `invite`: it is for a `rezoagwe-bootstrap` (§3.8)      |
+| `-valid`     | `24h`                            | with `invite`: how long the code can be used, at most `720h` |
+| `-address`   | what the node advertises         | with `invite`: where the new device reaches this node; several with commas |
+| `-change-key` | `false`                         | with `remove`: change the pre-shared key as well (§3.7)     |
 | `-json`      | `false`                          | machine-readable output where there is a choice             |
 | `-timeout`   | `30s`                            | per-request timeout                                         |
 
@@ -1590,8 +2487,11 @@ the first positional argument.
 
 Exit codes carry the result so a script need not parse the output: `0` ok,
 `1` error, `2` no such key, `3` version mismatch (a refused compare-and-swap),
-`4` replicas disagree (from `check`). `incr <key> [amount]`, `sadd <key>
-<element>` and `srem <key> <element>` change counters and sets and print what they
+`4` replicas disagree (from `check`), or a restore left keys unwritten or replicas
+not in agreement, `5` a damaged or incomplete state (from `inspect` and
+`recover`), `6` written here but not confirmed by as many nodes as asked for.
+`incr <key> [amount]`, `sadd <key> <element>`, `srem <key> <element>`, `hset <key>
+<field> [value]` and `hdel <key> <field>` change counters, sets and maps and print what they
 left. A cron job can branch on `rezoagwectl
 check` without reading the report.
 
@@ -1602,7 +2502,7 @@ check` without reading the report.
 `GET /kv?watch=1` streams every mutation as server-sent events. `?prefix=`
 scopes it. Without `Last-Event-ID`, the stream opens with a `snapshot`, then
 sends `kv` events. A valid cursor replays retained events followed by `ready`.
-Cursors are process/prefix-bound and history is limited to 2,048 events and
+Cursors are bound to the node and prefix, and history is limited to 2,048 events and
 approximately 8 MiB. An invalid or expired cursor returns HTTP 409
 `resnapshot_required`. An overflowing live subscription receives `dropped`,
 then `resnapshot`, and closes; the client must replace its baseline.
@@ -1640,6 +2540,42 @@ A watch with a silent hole in it is worse than no watch, because it is trusted.
 
 `rezoagwe_watchers` is the open subscription count, which is what makes one
 leaked by a client visible before it is a memory problem.
+
+### 16.1 After a restart
+
+A node that is stopped cleanly writes its recent events to `<state file>.events`, readable by the
+owner only and encrypted with the storage key if there is one. The next start reads that file, removes
+it, and goes on with the same cursors if the store holds exactly what it held then. So a
+watcher that reconnects misses nothing. After a crash there is no file, and after a restore from an
+older copy it does not match: cursors are then answered `409`, as ever. A replay
+that might have a hole in it is never given for a whole one.
+
+### 16.2 Hooks
+
+`-hooks <file>` has the node run a command or call a web address when keys change:
+
+```json
+[{"name": "reload", "prefix": "config/", "run": ["systemctl", "reload", "nginx"]},
+ {"name": "tell", "prefix": "orders/", "on": ["set"], "from": "others",
+  "post": "https://example.org/changed", "headers": {"Authorization": "Bearer …"}, "timeout": "10s"}]
+```
+
+They come from the same place as watch events, so they see local writes, those of others, and expiry.
+The file is read at the start, and a mistake in it keeps the node from starting. It cannot be changed over the
+network: somebody who may write keys must not get to choose commands.
+
+* **No shell** reads `run`. The value goes to standard input, and the rest into `REZOAGWE_HOOK`, `_KEY`, `_ACTION`
+  (`set`, `delete`, `expire`), `_VERSION`, `_TYPE`, `_SOURCE`, `_NODE` and `_PRIVATE`. Other variables that start
+  with `REZOAGWE_`, which can hold keys, are not passed on. `post` sends the same as JSON and follows no redirect,
+  as the headers may hold a secret.
+* **The latest state counts.** One run at a time per hook; changes of one key while it runs become one, with the value
+  as it is then.
+* **At least once.** A failure is tried five times, the wait doubling from one second. What was not
+  done when the node stopped is done after the next start. After a crash the node cannot know what was missed: a hook with
+  `"catch_up": true` then runs for every key there is, others go on from there.
+* A private value this node cannot read comes empty, with `REZOAGWE_PRIVATE=locked`.
+
+`GET /hooks` and `rezoagwectl hooks` say how they are doing, and a hook that fails is in the activity feed.
 
 ---
 
@@ -1686,7 +2622,9 @@ the seed the operator has already decided against (§13).
 ## 18. Snapshots
 
 `-snapshot-dir` writes a timestamped export on a timer and keeps the newest
-`-snapshot-keep` of them; `POST /snapshot` takes one immediately.
+`-snapshot-keep` of them; `POST /snapshot` takes one immediately. With a storage key
+they are encrypted with it (§4.5): the node itself, or `-password-file` with that
+key, opens them.
 
 The state file and optional journal represent the current replica, not a backup.
 Successful saves preserve accidental deletions and bad imports too. Use a

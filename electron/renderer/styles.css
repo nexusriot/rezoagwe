@@ -492,3 +492,8 @@ svg.graph.dragging { cursor: grabbing; }
 .key-viewport { height:65vh; overflow:auto; }
 .virtual-key-row { height:112px; box-sizing:border-box; overflow:hidden; }
 .restore-detail { width:100%; height:60vh; }
+.restore-progress { width: 100%; }
+.modal .notice:empty { display: none; }
+.map-field { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.check input[type="checkbox"] { flex: 0 0 auto; }
+[hidden] { display: none !important; }

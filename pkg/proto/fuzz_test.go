@@ -14,7 +14,8 @@ import (
 // cluster member — that is what it is for. A panic here is a remote crash, and
 // nothing else in the suite feeds it bytes it did not construct itself.
 func FuzzDecode(f *testing.F) {
-	c := NewCodec("psk", "cluster")
+	both := CodecOptions{PSK: "psk", Cluster: "cluster", AllowUnencrypted: true}
+	c := NewCodecWith(both)
 
 	// Seed with one well-formed frame of each shape, so the fuzzer starts from
 	// inputs that get past the MAC rather than from noise that never does.
@@ -28,31 +29,35 @@ func FuzzDecode(f *testing.F) {
 		{KindDigest, Digest{From: "10.0.0.1:3137", Entries: []KeyVersion{{Key: "k"}}}},
 		{KindBootstrapRoster, BootstrapRoster{Peers: []BootstrapPeer{{Addr: "10.0.0.1:3137"}}}},
 	} {
-		if pkt, err := c.Encode(seed.kind, seed.body); err == nil {
+		pkts, err := c.Message(seed.kind, seed.body).Frames("unknown")
+		if err != nil || len(pkts) != 2 {
+			f.Fatalf("%d frames, %v", len(pkts), err)
+		}
+		for _, pkt := range pkts {
 			f.Add(pkt)
 		}
 	}
 	f.Add([]byte{})
-	f.Add(make([]byte, headerLen))
+	f.Add(make([]byte, signHeaderLen))
+	f.Add(append([]byte{sealedMagic}, make([]byte, sealedOverhead)...))
 
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		// A fresh codec per input: the replay cache would otherwise make the
 		// result depend on what the fuzzer happened to try before.
-		dec := NewCodec("psk", "cluster")
-		kind, body, err := dec.Decode(frame)
+		dec := NewCodecWith(both)
+		got, err := dec.Open(frame)
+		kind, body := got.Kind, got.Body
 		if err != nil {
 			return
 		}
 		// An accepted frame must be self-consistent: it authenticated, so the
 		// body is exactly the bytes the sender covered with the MAC.
-		if len(frame) < headerLen {
-			t.Fatalf("accepted a frame shorter than the header: %d bytes", len(frame))
-		}
-		if got := MessageKind(frame[0]); got != kind {
-			t.Fatalf("kind = %v, want %v", kind, got)
-		}
-		if string(body) != string(frame[headerLen:]) {
-			t.Fatal("body is not the tail of the frame it was taken from")
+		if got.Encrypted {
+			if len(frame) != sealedOverhead+len(body) || frame[0] != sealedMagic {
+				t.Fatalf("a %d byte body from a %d byte frame", len(body), len(frame))
+			}
+		} else if MessageKind(frame[0]) != kind || string(body) != string(frame[signHeaderLen:]) {
+			t.Fatal("not what the frame it was taken from says")
 		}
 		// And the dispatcher's first move must not panic on it. An
 		// authenticated frame can still carry a body that is not the shape its

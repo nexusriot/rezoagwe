@@ -196,4 +196,12 @@ class SettingsTest {
             )
         }
     }
+
+    @Test
+    fun `nothing starts at boot and no key is watched unless somebody says so`() {
+        val s = Settings()
+        assertEquals(listOf(false, true, true), listOf(s.startAtBoot, s.notifyMessages, s.notifyJoins))
+        assertEquals("", s.notifyKeys)
+        assertEquals("door/, lamp", s.copy(notifyKeys = " door/, lamp ").sanitized().notifyKeys)
+    }
 }

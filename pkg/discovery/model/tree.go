@@ -2,6 +2,7 @@ package model
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
@@ -114,6 +115,44 @@ func (kv *KVStore) TreeNode(prefix string) (pb.TreeNode, bool) {
 	return kv.tree.node(prefix)
 }
 
+// TreeSummary is one level of the tree, for a StateRequest: the hashes of its
+// nodes in order, in base64. It takes the shallowest level with a node per key,
+// and is empty when there is nothing to summarise.
+func (kv *KVStore) TreeSummary(maxDepth int) string {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	keys := kv.tree.keys[0]
+	if keys == 0 {
+		return ""
+	}
+	depth := 1
+	for depth < maxDepth && 1<<(4*depth) < keys {
+		depth++
+	}
+	var raw []byte
+	for _, h := range kv.tree.hash[levelStart(depth):][:1<<(4*depth)] {
+		raw = append(raw, h[:]...)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func parseTreeSummary(s string) (hashes []treeHash, depth int, ok bool) {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, 0, false
+	}
+	for depth = 1; depth <= pb.TreeDepth; depth++ {
+		if len(raw) == len(treeHash{})<<(4*depth) {
+			hashes = make([]treeHash, 1<<(4*depth))
+			for i := range hashes {
+				copy(hashes[i][:], raw[i*len(treeHash{}):])
+			}
+			return hashes, depth, true
+		}
+	}
+	return nil, 0, false
+}
+
 // CompareTree answers a peer's tree nodes: for each that differs from this
 // store's, the nodes beneath it, or the entries themselves once there are few
 // enough or nothing is beneath it.
@@ -170,7 +209,7 @@ func (kv *KVStore) ReconcileLeaf(leaf pb.TreeLeaf) (push []pb.KVUpdate, pull []s
 	for _, adv := range leaf.Entries {
 		seen[adv.Key] = struct{}{}
 		local, ok := kv.store[adv.Key]
-		if !ok {
+		if !ok || kv.isBarred(adv.Key) {
 			pull = append(pull, adv.Key)
 			continue
 		}

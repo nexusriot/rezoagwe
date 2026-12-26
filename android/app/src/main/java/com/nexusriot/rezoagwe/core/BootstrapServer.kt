@@ -9,11 +9,20 @@ import com.nexusriot.rezoagwe.proto.BootstrapPeer
 import com.nexusriot.rezoagwe.proto.BootstrapRegister
 import com.nexusriot.rezoagwe.proto.BootstrapRoster
 import com.nexusriot.rezoagwe.proto.Codec
+import com.nexusriot.rezoagwe.proto.Frame
+import com.nexusriot.rezoagwe.proto.KeyRecord
+import com.nexusriot.rezoagwe.proto.KeyState
+import com.nexusriot.rezoagwe.proto.Keys
 import com.nexusriot.rezoagwe.proto.Kind
+import com.nexusriot.rezoagwe.proto.MemberRecord
+import com.nexusriot.rezoagwe.proto.Members
+import com.nexusriot.rezoagwe.proto.Rendezvous
+import com.nexusriot.rezoagwe.proto.Role
 import com.nexusriot.rezoagwe.proto.WireJson
 import java.io.File
 import java.net.Socket
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +39,13 @@ data class BootstrapConfig(
     val nodeTimeoutMs: Long = 30_000,
     val psk: String = "",
     val cluster: String = Codec.DEFAULT_CLUSTER,
+    val acceptPsks: List<String> = emptyList(),
+    val allowUnencrypted: Boolean = false,
+    /** Member ids whose decisions count. With [membersOnly], only members they approved get the list of nodes. */
+    val admins: List<String> = emptyList(),
+    val membersOnly: Boolean = false,
+    /** Keys that [psk] replaced, for a rendezvous that is not told about changes itself. */
+    val older: List<String> = emptyList(),
 )
 
 /** A registered node: where it is, what it calls itself, and when it last checked in. */
@@ -48,23 +64,35 @@ data class BootstrapStatus(
     val port: Int = 0,
     val nodes: Int = 0,
     val uptimeSec: Long = 0,
+    /** This rendezvous's own member id and role, when it is only for members. */
+    val member: String = "",
+    val role: String = "",
 )
 
 /**
- * The rendezvous service: it knows the set of node addresses and nothing else —
- * no KV data, no chat. Running it on a phone makes that phone the meeting point
+ * The rendezvous service: it knows the set of node addresses, with [BootstrapConfig.membersOnly]
+ * also who belongs, and nothing else — no KV data, no chat. Running it on a phone makes that phone the meeting point
  * for a LAN cluster.
  */
 class BootstrapServer(
     var config: BootstrapConfig,
     private val dataFile: File?,
     private val scope: CoroutineScope,
+    private val vault: Vault = Vault(),
 ) {
+    /** Why the stored roster cannot be opened, or "". Until it is, the service does not start. */
+    @Volatile var locked: String = ""
+        private set
     private val lock = Any()
     /** Serialises roster writes: the UDP, stream and sweep threads all save. */
     private val saveLock = Any()
     private val nodes = LinkedHashMap<String, RosterEntry>()
-    private var codec = Codec(config.psk, config.cluster)
+
+    /** Who belongs, or null when nobody is checked. */
+    @Volatile private var members: MemberList? = null
+    @Volatile private var membersError = ""
+    private val keyLock = Any()
+    @Volatile private var codec = newCodec()
     private var transport: UdpTransport? = null
     private var startedAtMs = 0L
     private val jobs = mutableListOf<Job>()
@@ -85,7 +113,10 @@ class BootstrapServer(
     fun start() {
         synchronized(lock) {
             if (transport != null) return
-            codec = Codec(config.psk, config.cluster)
+            if (locked.isNotEmpty()) throw LockedException(locked)
+            codec = newCodec()
+            if (locked.isNotEmpty()) throw LockedException(locked)
+            check(membersError.isEmpty()) { membersError }
             startedAtMs = System.currentTimeMillis()
             transport = UdpTransport(
                 bindPort = config.port,
@@ -104,6 +135,34 @@ class BootstrapServer(
         tr.close()
         synchronized(lock) { transport = null }
         publish()
+    }
+
+    private fun newCodec(): Codec {
+        val c = config
+        members = null
+        membersError = ""
+        if (c.membersOnly && locked.isEmpty()) try {
+            check(c.admins.isNotEmpty()) { "The rendezvous is only for members, and no administrator is set" }
+            check(!c.allowUnencrypted) { "A rendezvous only for members cannot allow nodes that do not encrypt yet" }
+            members = MemberList(dataFile?.let(MemberList::fileFor), vault, c.cluster, c.admins, nick = "rendezvous", psk = c.psk)
+        } catch (e: LockedException) {
+            locked = e.message!!
+        } catch (e: Exception) {
+            membersError = e.message ?: e.javaClass.simpleName
+        }
+        val m = members
+        val codec = Codec(c.psk, c.cluster, c.acceptPsks, c.allowUnencrypted, identity = m?.self, alwaysSign = m != null)
+        val keys = m?.keys ?: KeySet(c.psk, c.older)
+        if (keys.older.isNotEmpty() || keys.current != c.psk) codec.setKeys(keys.current, keys.older, c.acceptPsks)
+        return codec
+    }
+
+    /** Goes by a key that was changed, when it does not check members and so is not handed it. */
+    fun adoptKeys(keys: KeySet) {
+        config = config.copy(psk = keys.current, older = keys.older)
+        if (members != null) return
+        Codec.deriveKey(keys.current, config.cluster)
+        codec.setKeys(keys.current, keys.older, config.acceptPsks)
     }
 
     /** Records (or refreshes) a node, reporting whether this was a new arrival. */
@@ -167,7 +226,7 @@ class BootstrapServer(
         } catch (e: Exception) {
             return // unauthenticated traffic on an open port is background noise
         }
-        handle(frame.kind, String(frame.body), packet.from) { reply ->
+        handle(frame, packet.from) { reply ->
             synchronized(lock) { transport }?.send(replyAddr(packet.from, frame.kind, String(frame.body)), reply)
         }
     }
@@ -183,28 +242,99 @@ class BootstrapServer(
         // it compares hosts. Formatted exactly as the datagram path formats
         // Packet.from, so a reader cannot tell which transport carried it.
         val from = conn.inetAddress?.hostAddress?.let { NodeEngine.joinHostPort(it, conn.port) } ?: ""
-        handle(frame.kind, String(frame.body), from) { reply ->
+        handle(frame, from) { reply ->
             writeFrame(conn.getOutputStream(), reply)
         }
     }
 
-    private fun handle(kind: Byte, body: String, from: String, reply: (ByteArray) -> Unit) {
+    private fun handle(frame: Frame, from: String, reply: (ByteArray) -> Unit) {
         try {
-            when (kind) {
+            val body = String(frame.body)
+            when (frame.kind) {
                 Kind.BOOTSTRAP_REGISTER -> {
                     val reg = WireJson.decodeFromString<BootstrapRegister>(body)
-                    if (reg.from.isNotEmpty()) register(reg.from, reg.nick)
+                    if (reg.from.isNotEmpty()) {
+                        introduce(frame, reg, reply)
+                        if (refuses(frame, reg.from).isEmpty()) register(reg.from, reg.nick)
+                    }
                 }
                 Kind.BOOTSTRAP_DISCOVER -> {
                     val req = WireJson.decodeFromString<BootstrapDiscover>(body)
                     // Asking for the roster is itself proof of life, so a joiner
                     // whose REGISTER was lost still ends up known.
-                    if (req.from.isNotEmpty()) register(req.from, "")
-                    reply(codec.encode(Kind.BOOTSTRAP_ROSTER, rosterFor(req.from, from)))
+                    val refused = refuses(frame, req.from)
+                    if (req.from.isNotEmpty() && refused.isEmpty()) register(req.from, "")
+                    var roster = rosterFor(req.from, from)
+                    if (refused.isNotEmpty()) roster = roster.copy(refused = refused, peers = administrators(roster.peers, refused, frame))
+                    reply(codec.message(Kind.BOOTSTRAP_ROSTER, roster).reply(frame))
                 }
+                Kind.MEMBERS -> members?.let { takeMembers(it, WireJson.decodeFromString<Members>(body).records) }
+                Kind.KEYS -> members?.takeIf { it.belongs(frame.member) }?.let { takeKeys(it, WireJson.decodeFromString<Keys>(body).records) }
             }
         } catch (e: Exception) {
             // Malformed body: drop it.
+        }
+    }
+
+    /** Why somebody does not get the list of nodes, or "". */
+    private fun refuses(frame: Frame, claimed: String): String {
+        val m = members ?: return ""
+        return when {
+            frame.member.isEmpty() -> "unsigned"
+            m.role(frame.member) == Role.REMOVED -> "removed"
+            !m.belongs(frame.member) -> "waiting"
+            // Another member is at that address.
+            claimed.isNotEmpty() && !m.at(NodeEngine.normalizeAddr(claimed), frame.member) -> "waiting"
+            else -> ""
+        }
+    }
+
+    private fun roleAt(m: MemberList, addr: String) = m.role(m.memberAt(NodeEngine.normalizeAddr(addr)))
+
+    /**
+     * The nodes somebody who waits may know about, so that they can ask to be let in.
+     * A key that was changed is no introduction any more.
+     */
+    private fun administrators(peers: List<BootstrapPeer>, why: String, frame: Frame): List<BootstrapPeer> {
+        val m = members
+        if (m == null || why != "waiting" || codec.replaced(frame.key)) return emptyList()
+        return peers.filter { roleAt(m, it.addr) == Role.ADMIN }
+    }
+
+    /**
+     * Tells a node what this rendezvous does not know yet, when the node goes by
+     * another list or key. Once the key was changed it answers every time: that is how
+     * the nodes know that this rendezvous has it.
+     */
+    private fun introduce(frame: Frame, reg: BootstrapRegister, reply: (ByteArray) -> Unit) {
+        val m = members ?: return
+        if (frame.member.isEmpty()) return
+        val key = m.keys.seq.takeIf { it > 0 }?.let { KeyState(it, codec.fingerprint) }
+        if (m.selfRole == Role.RENDEZVOUS && reg.members == m.hash && key == null && (reg.key?.seq ?: 0) == 0L) return
+        reply(codec.message(Kind.RENDEZVOUS, Rendezvous(reg.seed, m.hash, key, codec.sessionKey())).reply(frame))
+    }
+
+    // What could not be saved is used all the same, and asked for again after a restart.
+
+    private fun takeMembers(m: MemberList, records: List<MemberRecord>) {
+        if (!runCatching { m.merge(records) }.getOrDefault(true)) return
+        // Whoever was removed must not be handed out until they time out.
+        synchronized(lock) { nodes.keys.removeAll { roleAt(m, it) == Role.REMOVED } }
+        save()
+        publish()
+    }
+
+    private fun takeKeys(m: MemberList, records: List<KeyRecord>) {
+        if (!runCatching { m.mergeKeys(records) }.getOrDefault(true)) return
+        val codec = codec
+        // Working a key out takes a while, and this may be the packet loop.
+        scope.launch(Dispatchers.IO) {
+            synchronized(keyLock) {
+                val keys = m.keys
+                Codec.deriveKey(keys.current, config.cluster)
+                codec.setKeys(keys.current, keys.older, config.acceptPsks)
+            }
+            publish()
         }
     }
 
@@ -242,19 +372,23 @@ class BootstrapServer(
             // so nobody could have checked in, and expiring the whole roster the
             // instant it loads would make persistence pointless.
             val now = System.currentTimeMillis() / 1000
-            val saved = WireJson.decodeFromString<RosterFile>(file.readText())
+            val opened = vault.open(Vault.ROSTER, file.readBytes())
+            val saved = WireJson.decodeFromString<RosterFile>(String(opened.plain, Charsets.UTF_8))
             synchronized(lock) {
                 saved.nodes.filter { it.addr.isNotEmpty() }.forEach {
                     nodes[it.addr] = it.copy(lastSeen = now)
                 }
             }
+            if (!opened.current) save()
+        } catch (e: LockedException) {
+            locked = "${file.path}: ${e.message}"
         } catch (e: Exception) {
             // A corrupt roster is not worth failing to start over.
         }
     }
 
     private fun save() {
-        val file = dataFile ?: return
+        val file = dataFile?.takeIf { locked.isEmpty() } ?: return
         // One writer at a time, and the snapshot taken inside: two at once
         // interleaved in the same temporary file, and could leave the older
         // roster on disk.
@@ -263,9 +397,9 @@ class BootstrapServer(
                 val snapshot = synchronized(lock) { RosterFile(nodes.values.toList()) }
                 file.parentFile?.mkdirs()
                 val tmp = File(file.parentFile, file.name + ".tmp")
-                tmp.writeText(WireJson.encodeToString(snapshot))
+                tmp.writeBytes(vault.seal(Vault.ROSTER, WireJson.encodeToString(snapshot).toByteArray(Charsets.UTF_8)))
                 if (!tmp.renameTo(file)) {
-                    file.writeText(tmp.readText())
+                    file.writeBytes(tmp.readBytes())
                     tmp.delete()
                 }
             } catch (e: Exception) {
@@ -275,12 +409,14 @@ class BootstrapServer(
     }
 
     private fun publish() {
-        _roster.value = synchronized(lock) { nodes.values.sortedBy { it.addr } }
+        synchronized(lock) { _roster.value = nodes.values.sortedBy { it.addr } }
         _status.value = BootstrapStatus(
             running = isRunning,
             port = config.port,
             nodes = _roster.value.size,
             uptimeSec = if (startedAtMs == 0L) 0 else (System.currentTimeMillis() - startedAtMs) / 1000,
+            member = members?.self?.member.orEmpty(),
+            role = members?.selfRole.orEmpty(),
         )
     }
 }

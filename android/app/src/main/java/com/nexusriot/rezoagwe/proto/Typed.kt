@@ -1,5 +1,6 @@
 package com.nexusriot.rezoagwe.proto
 
+import kotlinx.serialization.decodeFromString
 import java.math.BigInteger
 
 /**
@@ -12,10 +13,12 @@ import java.math.BigInteger
  *
  *     counter  [["node",added,removed],…]
  *     set      [[["node",seen],…],[["element",[["node",dot],…]],…]]
+ *     map      [["field",count,"node","value" or null],…]
  */
 object Typed {
     const val COUNTER = "counter"
     const val SET = "set"
+    const val MAP = "map"
 
     /** Bounds every number in a typed state: the largest integer JavaScript holds exactly. */
     const val MAX_COUNT: Long = (1L shl 53) - 1
@@ -24,12 +27,13 @@ object Typed {
     class Overflow : ArithmeticException("counter is at the largest value the protocol can carry")
 
     /** Orders types, so replicas creating one key as different types agree. */
-    fun rank(type: String): Int = listOf("", COUNTER, SET).indexOf(type)
+    fun rank(type: String): Int = listOf("", COUNTER, SET, MAP).indexOf(type)
 
     /** Validates a state and returns its canonical form. */
     fun normalize(type: String, state: String): String = when (type) {
         COUNTER -> encodeCounter(parseCounter(state))
         SET -> parseSet(state).encode()
+        MAP -> encodeMap(parseMap(state))
         else -> throw BadState()
     }
 
@@ -44,17 +48,22 @@ object Typed {
             encodeCounter(out)
         }
         SET -> parseSet(a).merge(parseSet(b)).encode()
+        MAP -> {
+            val out = parseMap(a)
+            for ((name, f) in parseMap(b)) if (out[name]?.let { f.over(it) } != false) out[name] = f
+            encodeMap(out)
+        }
         else -> throw BadState()
     }
 
-    /** What a reader sees: a counter's total, or a set's elements as a JSON array. An ordinary value is itself. */
+    /** What a reader sees: a counter's total, a set's elements as a JSON array, or a map's fields as an object. An ordinary value is itself. */
     fun render(type: String, state: String): String {
         if (type.isEmpty()) return state
         return try {
-            if (type == SET) {
-                sorted(parseSet(state).items.keys).joinToString(",", "[", "]", transform = ::quote)
-            } else {
-                parseCounter(state).values.fold(BigInteger.ZERO) { total, n ->
+            when (type) {
+                SET -> sorted(parseSet(state).items.keys).joinToString(",", "[", "]", transform = ::quote)
+                MAP -> fields(state).entries.joinToString(",", "{", "}") { (name, value) -> "${quote(name)}:${quote(value)}" }
+                else -> parseCounter(state).values.fold(BigInteger.ZERO) { total, n ->
                     total + BigInteger.valueOf(n.added) - BigInteger.valueOf(n.removed)
                 }.toString()
             }
@@ -90,6 +99,86 @@ object Typed {
         val s = parseSet(state)
         return if (s.items.remove(element) == null) null else s.encode()
     }
+
+    /** The fields a map has, sorted. */
+    fun fields(state: String): Map<String, String> {
+        val m = parseMap(state)
+        return sorted(m.keys).mapNotNull { name -> m.getValue(name).value?.let { name to it } }.toMap(LinkedHashMap())
+    }
+
+    /** The fields of a map from what [render] made of it, in the same order. */
+    fun shown(view: String): Map<String, String> = runCatching { WireJson.decodeFromString<Map<String, String>>(view) }.getOrDefault(emptyMap())
+
+    /** Gives one field of a map a value. An empty state is a map without fields. */
+    fun setField(state: String, node: String, name: String, value: String): String {
+        val m = parseMap(state)
+        m[name] = Field(nextCount(m), node, value)
+        return encodeMap(m)
+    }
+
+    /** Removes a field; null when it is absent. A marker stays, or an older value would come back. */
+    fun removeField(state: String, node: String, name: String): String? {
+        val m = parseMap(state)
+        if (m[name]?.value == null) return null
+        m[name] = Field(nextCount(m), node, null)
+        return encodeMap(m)
+    }
+
+    /**
+     * Whether [state] counts further for one writer than [mine] does. A writer
+     * that sees this of itself has lost operations it already published.
+     */
+    fun ahead(type: String, state: String, mine: String, writer: String): Boolean = try {
+        if (type == SET) {
+            (parseSet(state).seen[writer] ?: 0) > (parseSet(mine).seen[writer] ?: 0)
+        } else if (type == MAP) {
+            val held = parseMap(mine)
+            parseMap(state).any { (name, f) -> f.node == writer && held[name]?.let { f.over(it) } != false }
+        } else {
+            val theirs = parseCounter(state)[writer] ?: Tally(0, 0)
+            val ours = parseCounter(mine)[writer] ?: Tally(0, 0)
+            theirs.added > ours.added || theirs.removed > ours.removed
+        }
+    } catch (_: BadState) {
+        false // a broken state is the merge's to refuse
+    }
+
+    /** A field of a map. [value] is null once it was removed. */
+    private class Field(val count: Long, val node: String, val value: String?) {
+        /** Whether this one wins: the later write, and between writes at the same time any rule everybody shares. */
+        fun over(o: Field): Boolean {
+            if (count != o.count) return count > o.count
+            val byNode = compareWireStrings(node, o.node)
+            if (byNode != 0) return byNode > 0
+            return value != null && (o.value == null || compareWireStrings(value, o.value) > 0)
+        }
+    }
+
+    /** Later than every field of the map: a write has to win over all that its writer saw. */
+    private fun nextCount(m: Map<String, Field>): Long {
+        val last = m.values.maxOfOrNull { it.count } ?: 0
+        if (last >= MAX_COUNT) throw Overflow()
+        return last + 1
+    }
+
+    private fun parseMap(state: String): HashMap<String, Field> {
+        val m = HashMap<String, Field>()
+        if (state.isEmpty()) return m
+        for (row in list(StateReader(state).read())) {
+            val (name, count, node, value) = list(row, 4)
+            val f = Field(count(count), text(node), if (value === Null) null else text(value))
+            if (f.count == 0L || m.put(text(name), f) != null) throw BadState()
+        }
+        return m
+    }
+
+    private fun encodeMap(m: Map<String, Field>): String = sorted(m.keys).joinToString(",", "[", "]") {
+        val f = m.getValue(it)
+        "[${quote(it)},${f.count},${quote(f.node)},${f.value?.let(::quote) ?: "null"}]"
+    }
+
+    /** What the reader gives for null. */
+    private object Null
 
     private data class Tally(val added: Long, val removed: Long)
 
@@ -196,8 +285,8 @@ object Typed {
     }
 
     /**
-     * Reads the subset of JSON a state is made of: arrays, strings, and numbers
-     * written as plain digits. A general parser accepts forms (1.0, 1e3) that
+     * Reads the subset of JSON a state is made of: arrays, strings, null, and
+     * numbers written as plain digits. A general parser accepts forms (1.0, 1e3) that
      * the other ports refuse, and a state only some replicas accept never
      * converges.
      */
@@ -223,6 +312,7 @@ object Typed {
                 '[' -> if (depth > MAX_DEPTH) throw BadState() else array(depth)
                 '"' -> string()
                 in '0'..'9' -> number()
+                'n' -> if (next() == 'u' && next() == 'l' && next() == 'l') Null else throw BadState()
                 else -> throw BadState()
             }
         }

@@ -4,6 +4,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/nexusriot/rezoagwe/pkg/discovery/model"
 	pb "github.com/nexusriot/rezoagwe/pkg/proto"
 )
 
@@ -33,7 +34,21 @@ const (
 	// inside each author were bounded from the start; the authors were not,
 	// which made the one unbounded thing a long-running node accumulates.
 	maxTrackedAuthors = 64
+	// chatRunJump is the distance from which a jump means that the author came
+	// back from a loss and started a new run of numbers (model/writer.go), not
+	// that this many lines are missing.
+	chatRunJump = 1 << 16
 )
+
+// firstMissing is where the gap between last and a higher seq begins. Across
+// the start of a new run only the lines of that run count: the numbers skipped
+// were never used.
+func firstMissing(last, seq uint64) uint64 {
+	if seq-last < chatRunJump {
+		return last + 1
+	}
+	return seq - seq%model.RunAlign + 1
+}
 
 // chatOutcome is what a receiver should do with a message it just decoded.
 type chatOutcome int
@@ -59,6 +74,8 @@ type chatSender struct {
 	last uint64
 	// missing maps a gap to how many times it has been asked for.
 	missing map[uint64]int
+	// gone are gaps the author no longer has the lines for. Others may.
+	gone map[uint64]struct{}
 	// lost counts gaps given up on: the author said it no longer holds them,
 	// or it never answered. These are the ones that will not arrive.
 	lost uint64
@@ -135,7 +152,7 @@ func (t *chatTracker) Observe(m pb.ChatMessage) chatOutcome {
 		st.last = m.Seq
 		return chatAccept
 	case m.Seq > st.last+1:
-		st.markMissingLocked(st.last+1, m.Seq-1)
+		st.markMissingLocked(firstMissing(st.last, m.Seq), m.Seq-1)
 		st.last = m.Seq
 		return chatAccept
 	}
@@ -143,7 +160,7 @@ func (t *chatTracker) Observe(m pb.ChatMessage) chatOutcome {
 	// At or below the high-water mark: either the gap we asked for, or a line
 	// already held.
 	if _, waiting := st.missing[m.Seq]; waiting {
-		delete(st.missing, m.Seq)
+		st.dropLocked(m.Seq)
 		st.recovered++
 		return chatFilledGap
 	}
@@ -210,7 +227,7 @@ func (st *chatSender) trimLocked() {
 	}
 	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 	for _, s := range seqs[:len(st.missing)-maxTrackedGaps] {
-		delete(st.missing, s)
+		st.dropLocked(s)
 		st.lost++
 	}
 }
@@ -255,7 +272,7 @@ func (t *chatTracker) Seed(entries []pb.ChatEntry) {
 			st.addr = e.Sender
 		}
 		if _, waiting := st.missing[e.Seq]; waiting {
-			delete(st.missing, e.Seq)
+			st.dropLocked(e.Seq)
 			st.recovered++
 		}
 		if e.Seq > st.last {
@@ -304,35 +321,46 @@ func (t *chatTracker) Announce(author, addr string, seq uint64) {
 	if seq <= st.last {
 		return
 	}
-	st.markMissingLocked(st.last+1, seq)
+	st.markMissingLocked(firstMissing(st.last, seq), seq)
 	st.last = seq
 }
 
-// chatPullPlan is one request to make: which author, where it lives, and which
-// of its lines to ask for.
+// chatPullPlan is what to ask for one author's sake: the lines to ask them for,
+// at Addr, and the ones to ask somebody else for.
 type chatPullPlan struct {
-	Addr string
-	Seqs []uint64
+	Author string
+	Addr   string
+	Seqs   []uint64
+	Others []uint64
 }
 
 // PullPlans lists the requests worth making now, charging an attempt to each
 // gap it names. A gap that has been asked for maxPullAttempts times without
 // ever being answered is given up on here — an author that is simply gone
 // would otherwise be asked for the same line on every tick forever.
-func (t *chatTracker) PullPlans() []chatPullPlan {
+//
+// Others are asked too once the author has not answered the first time, and at
+// once when it cannot: when it is no peer now or said that the line is gone.
+// canAsk says whether there are any; a gap nobody can be asked about waits.
+func (t *chatTracker) PullPlans(isPeer func(addr string) bool, canAsk func(author, addr string) bool) (plans []chatPullPlan, lost int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var plans []chatPullPlan
-	for _, st := range t.senders {
-		if st.addr == "" || len(st.missing) == 0 {
+	for author, st := range t.senders {
+		if len(st.missing) == 0 {
+			continue
+		}
+		there, others := st.addr != "" && isPeer(st.addr), canAsk(author, st.addr)
+		if !there && !others {
 			continue
 		}
 		seqs := make([]uint64, 0, len(st.missing))
 		for s, attempts := range st.missing {
-			if attempts >= maxPullAttempts {
-				delete(st.missing, s)
+			_, gone := st.gone[s]
+			if attempts >= maxPullAttempts || gone && !others {
+				st.dropLocked(s)
 				st.lost++
+				lost++
 				continue
 			}
 			seqs = append(seqs, s)
@@ -344,13 +372,38 @@ func (t *chatTracker) PullPlans() []chatPullPlan {
 		if len(seqs) > pb.MaxChatPull {
 			seqs = seqs[:pb.MaxChatPull]
 		}
+		plan := chatPullPlan{Author: author, Addr: st.addr}
 		for _, s := range seqs {
+			_, gone := st.gone[s]
+			if there && !gone {
+				plan.Seqs = append(plan.Seqs, s)
+			}
+			if others && (!there || gone || st.missing[s] > 0) {
+				plan.Others = append(plan.Others, s)
+			}
 			st.missing[s]++
 		}
-		plans = append(plans, chatPullPlan{Addr: st.addr, Seqs: seqs})
+		plans = append(plans, plan)
 	}
 	sort.Slice(plans, func(i, j int) bool { return plans[i].Addr < plans[j].Addr })
-	return plans
+	return plans, lost
+}
+
+func (st *chatSender) dropLocked(seq uint64) {
+	delete(st.missing, seq)
+	delete(st.gone, seq)
+}
+
+// Waiting reports whether a line of an author is missing here.
+func (t *chatTracker) Waiting(author string, seq uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.senders[author]
+	if !ok {
+		return false
+	}
+	_, waiting := st.missing[seq]
+	return waiting
 }
 
 // Expecting reports whether this node is waiting for exactly this line from
@@ -363,9 +416,8 @@ func (t *chatTracker) PullPlans() []chatPullPlan {
 // below it and is dropped as a duplicate — silencing them, permanently and
 // silently, through the mechanism built to stop chat going missing.
 //
-// The address has to match too. Only the author can be sure what its own Seq 7
-// was; a copy from anyone else is hearsay, which the serving side already
-// refuses to hand out and the receiving side used not to refuse to take.
+// The address has to match too: a line that does not prove itself is taken from
+// its author only. See Waiting for one that does.
 func (t *chatTracker) Expecting(author, addr string, seq uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -377,10 +429,8 @@ func (t *chatTracker) Expecting(author, addr string, seq uint64) bool {
 	return waiting
 }
 
-// MarkUnavailable records lines the author says it no longer holds. This is
-// what turns "still waiting" into "gone": without it a receiver asks for the
-// same rotated-out line until it gives up on a timer, and reports a gap that
-// could still heal when it cannot.
+// MarkUnavailable records lines the author says it no longer holds, so that it is
+// not asked again. Only somebody else can have them now (PullPlans).
 func (t *chatTracker) MarkUnavailable(addr string, seqs []uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -390,8 +440,10 @@ func (t *chatTracker) MarkUnavailable(addr string, seqs []uint64) {
 		}
 		for _, s := range seqs {
 			if _, waiting := st.missing[s]; waiting {
-				delete(st.missing, s)
-				st.lost++
+				if st.gone == nil {
+					st.gone = map[uint64]struct{}{}
+				}
+				st.gone[s] = struct{}{}
 			}
 		}
 	}

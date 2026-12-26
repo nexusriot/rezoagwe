@@ -2,8 +2,8 @@ package model
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,10 +12,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	pb "github.com/nexusriot/rezoagwe/pkg/proto"
+	"github.com/nexusriot/rezoagwe/pkg/vault"
 )
 
 // Journal records contain only changed keys plus node/chat metadata. Each line
-// is checksummed; only an unterminated final line may be discarded on recovery.
+// is checksummed, or encrypted and then in base64; only an unterminated final
+// line may be discarded on recovery.
 type journalDelta struct {
 	NodeID  string             `json:"node_id"`
 	Clock   uint64             `json:"clock"`
@@ -23,6 +27,8 @@ type journalDelta struct {
 	ChatSeq uint64             `json:"chat_seq"`
 	Set     map[string]kvEntry `json:"set"`
 	Remove  []string           `json:"remove"`
+
+	chat pb.ChatLog // Chat, decoded
 }
 type journalRecord struct {
 	Data   string `json:"data"`
@@ -66,7 +72,7 @@ func (p *Persister) writeState(state PersistState) error {
 		if err := os.Remove(p.path + ".wal"); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		p.previous = state
+		p.previous, p.rewrite = state, false
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(p.path), 0700); err != nil {
@@ -94,12 +100,10 @@ func (p *Persister) writeState(state PersistState) error {
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(data)
-	line, err := json.Marshal(journalRecord{Data: string(data), SHA256: hex.EncodeToString(sum[:])})
+	line, err := encodeDelta(data, p.vault)
 	if err != nil {
 		return err
 	}
-	line = append(line, '\n')
 	f, err := os.OpenFile(p.path+".wal", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
@@ -131,7 +135,7 @@ func (p *Persister) writeState(state PersistState) error {
 	}
 	p.previous = state
 	p.journalRecords++
-	if p.journalRecords >= 64 || info.Size()+int64(len(line)) > 16<<20 {
+	if p.rewrite || p.journalRecords >= 64 || info.Size()+int64(len(line)) > 16<<20 {
 		if err := p.writeAtomic(state); err != nil {
 			return err
 		}
@@ -149,10 +153,21 @@ func (p *Persister) writeState(state PersistState) error {
 		if closeErr != nil {
 			return closeErr
 		}
-		p.journalRecords = 0
+		p.journalRecords, p.rewrite = 0, false
 	}
 	return nil
 }
+
+func encodeDelta(data []byte, v *vault.Vault) (line []byte, err error) {
+	if v.Seals() {
+		line = base64.StdEncoding.AppendEncode(nil, v.Seal(vault.Journal, data))
+	} else {
+		sum := sha256.Sum256(data)
+		line, err = json.Marshal(journalRecord{Data: string(data), SHA256: hex.EncodeToString(sum[:])})
+	}
+	return append(line, '\n'), err
+}
+
 func syncDirectory(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
@@ -193,30 +208,12 @@ func (p *Persister) replay(state PersistState) (PersistState, bool, error) {
 		if readErr != nil {
 			return state, found, readErr
 		}
-		var rec journalRecord
-		if err := json.Unmarshal(bytes.TrimSpace(line), &rec); err != nil {
+		d, current, err := decodeDelta(line, p.vault)
+		if err != nil {
 			return state, found, fmt.Errorf("journal record at %d: %w", offset, err)
 		}
-		sum := sha256.Sum256([]byte(rec.Data))
-		if hex.EncodeToString(sum[:]) != rec.SHA256 {
-			return state, found, fmt.Errorf("journal checksum mismatch at %d", offset)
-		}
-		var d journalDelta
-		if err := json.Unmarshal([]byte(rec.Data), &d); err != nil {
-			return state, found, err
-		}
-		state.NodeID = d.NodeID
-		state.Clock = d.Clock
-		state.ChatSeq = d.ChatSeq
-		if err := json.Unmarshal(d.Chat, &state.Chat); err != nil {
-			return state, found, err
-		}
-		for k, e := range d.Set {
-			state.Entries[k] = e
-		}
-		for _, k := range d.Remove {
-			delete(state.Entries, k)
-		}
+		p.rewrite = p.rewrite || !current
+		d.apply(&state)
 		found = true
 		offset += int64(len(line))
 		p.journalRecords++

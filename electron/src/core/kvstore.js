@@ -8,7 +8,10 @@ const {
   TREE_DEPTH, TREE_LEAF_KEYS,
 } = require('../proto/wire');
 const T = require('../proto/typed');
+const V = require('../proto/value');
 const { KeyTree, HASH_BYTES } = require('./keytree');
+const { KeyIndex, firstAfter } = require('./keyindex');
+const { newWriterId, freshStart } = require('./writer');
 
 /**
  * Why a write was refused. A bare null says only that it did not land, which
@@ -17,6 +20,8 @@ const { KeyTree, HASH_BYTES } = require('./keytree');
  */
 const REFUSAL = Object.freeze({
   NOT_REPRESENTABLE: 'not-representable',
+  /** A binary value, while nodes from before encryption are allowed: they would never be sent it. */
+  BINARY_NOT_YET: 'binary-not-yet',
   UNSHIPPABLE: 'unshippable',
   TOO_LARGE: 'too-large',
   TOO_MANY_KEYS: 'too-many-keys',
@@ -32,6 +37,22 @@ const REFUSAL = Object.freeze({
   BAD_TYPED_STATE: 'bad-typed-state',
   COUNT_OVERFLOW: 'count-overflow',
   TYPED_TTL: 'typed-ttl',
+  /** A map, while a peer is known whose version would refuse it. */
+  NO_MAPS: 'no-maps',
+  /** Writes every other node would refuse, since an administrator did not allow this one any. */
+  NOT_APPROVED: 'not-approved',
+  READ_ONLY_MEMBER: 'read-only-member',
+  REMOVED_MEMBER: 'removed-member',
+  /** Passed on by somebody, but no member can be shown to have written it. */
+  UNPROVEN: 'unproven',
+  /** A write rule does not let this node, or whoever signed the value, change the key. */
+  BARRED: 'barred',
+  /** A counter, a set or a map where values are private: nodes that cannot read them could not merge them. */
+  PRIVATE_TYPED: 'private-typed',
+  /** The rule that makes a value private has no key to encrypt with. */
+  NO_PRIVATE_KEY: 'no-private-key',
+  /** Encrypted with a key this node does not have, so that it cannot be encrypted for others. */
+  LOCKED: 'locked',
 });
 
 /**
@@ -74,6 +95,11 @@ function representable(s) {
     }
   }
   return true;
+}
+
+/** Whether a value can: text that does, or the exact form of some bytes that are not text (see value.js). */
+function representableValue(v) {
+  return V.isBinary(v) ? V.fromBytes(V.toBytes(v)) === v : representable(v);
 }
 
 /**
@@ -146,6 +172,9 @@ function orderOf(a, b) {
 const typedFields = (e) => (e.type
   ? { type: e.type, baseCounter: e.baseCounter || 0, baseNode: e.baseNode || '' } : {});
 
+/** What proves who an entry is from. See signed values in proto/identity.js. */
+const proofFields = (e) => (e.sig || e.was ? { by: e.by || '', sig: e.sig || '', ...(e.was ? { was: e.was } : {}) } : {});
+
 /** How many versions of a key are remembered. History is a debugging aid: neither persisted nor synced. */
 const HISTORY_PER_KEY = 20;
 
@@ -162,6 +191,16 @@ const HISTORY_PER_KEY = 20;
 class KvStore {
   constructor(nodeId, opts = {}) {
     this.nodeId = nodeId;
+    /**
+     * What this store's own counts are recorded under in counters and sets.
+     * behind means this node may have published versions it no longer knows of,
+     * so the next one it issues has to skip past them; skipped, that it has
+     * done so. See writer.js.
+     */
+    this.writer = nodeId;
+    this.behind = false;
+    this.skipped = false;
+    this.nowMs = opts.nowMs || Date.now;
     this.nowSec = opts.nowSec || (() => Math.floor(Date.now() / 1000));
     // Bounds on what the store will hold, from a local writer or a peer. Off by
     // default: a limit is a choice to stay up rather than to converge, since an
@@ -173,48 +212,125 @@ class KvStore {
     this.store = new Map();
     this.history = new Map();
     this.onChange = null;
+    /** Gives { by, sig } for an update this node writes or merges, when it signs. */
+    this.sign = null;
+    /** Each public key once: most entries share a few. */
+    this.signers = new Map();
     /** Built the first time a peer asks for it, and kept up to date from then on. */
     this.keyTree = null;
+    /** Every key in order, likewise. */
+    this.keyIndex = null;
+    /**
+     * Encrypts and decrypts the values under private prefixes; core/private.js is
+     * one. The store holds them encrypted, like every other node: they are encrypted
+     * where a local write comes in and decrypted where a value is shown, so that
+     * whatever passes them on, hashes or saves them needs to know nothing of it.
+     */
+    this.privacy = null;
+    /** Decides which entries are barred; see setBar. */
+    this.bar = null;
+    this.barred = new Set();
   }
 
-  /** Every change to the map goes through put or drop, so the tree cannot miss one. */
+  /**
+   * Has f decide which entries are barred, now and whenever one is stored: those a
+   * write rule did not let their signer write. They stay readable, but between
+   * nodes they count as absent, so that a peer sends what it has for the key and
+   * that replaces them whatever its version. Null bars nothing. Go's
+   * pkg/discovery/model/barred.go.
+   */
+  setBar(f) {
+    this.bar = f;
+    for (const [k, e] of this.store) this.place(k, e);
+  }
+
+  /** Whether an entry counts between nodes. */
+  place(key, e, barred = !!this.bar && this.bar(KvStore.entryUpdate(key, e))) {
+    if (barred) this.barred.add(key);
+    else this.barred.delete(key);
+    if (!this.keyTree) return;
+    if (barred) this.keyTree.drop(key);
+    else this.keyTree.put(key, KvStore.treeHash(key, e));
+  }
+
+  /** The entry for a key as other nodes see it: a barred one is not there. */
+  counted(key) {
+    return this.barred.has(key) ? undefined : this.store.get(key);
+  }
+
+  /** Every change to the map goes through put or drop, so the tree and the index cannot miss one. */
   put(key, e) {
+    if (e.by) {
+      if (!this.signers.has(e.by)) {
+        if (this.signers.size >= 1024) this.signers.clear(); // only costs memory
+        this.signers.set(e.by, e.by);
+      }
+      e.by = this.signers.get(e.by);
+    }
+    if (this.keyIndex && !this.store.has(key)) this.keyIndex.put(key);
     this.store.set(key, e);
-    if (this.keyTree) this.keyTree.put(key, KvStore.treeHash(key, e));
+    this.place(key, e);
   }
 
   drop(key) {
-    this.store.delete(key);
+    if (this.store.delete(key) && this.keyIndex) this.keyIndex.drop(key);
     this.history.delete(key);
+    this.barred.delete(key);
     if (this.keyTree) this.keyTree.drop(key);
   }
 
   tree() {
     if (!this.keyTree) {
       this.keyTree = new KeyTree();
-      for (const [k, e] of this.store) this.keyTree.put(k, KvStore.treeHash(k, e));
+      for (const [k, e] of this.store) if (!this.barred.has(k)) this.keyTree.put(k, KvStore.treeHash(k, e));
     }
     return this.keyTree;
+  }
+
+  /** Every key in order, tombstones included. Not to be changed. */
+  keys() {
+    if (!this.keyIndex) this.keyIndex = new KeyIndex(this.store.keys());
+    return this.keyIndex.keys();
+  }
+
+  /** Issues the next version, or null when the counter is exhausted. */
+  tick() {
+    if (this.behind) {
+      this.clock = freshStart(this.clock, this.nowMs());
+      this.behind = false;
+      this.skipped = true;
+    }
+    if (this.clock >= MAX_VERSION_COUNTER) return null;
+    this.clock++;
+    return version(this.clock, this.nodeId);
   }
 
   setOnChange(f) {
     this.onChange = f;
   }
 
+  /** Throws when a persisted value is in an encoding this version does not know. */
+  static checkState(entries) {
+    for (const e of Object.values(entries || {})) if (e && e.enc) V.decodeValue(String(e.value), e.enc);
+  }
+
   /** Installs a persisted state without firing onChange (startup, before the persister is wired). */
   loadState(clock, entries) {
     this.clock = Number(clock) || 0;
     this.store.clear();
+    this.barred.clear();
     this.keyTree = null;
+    this.keyIndex = null;
     for (const [k, e] of Object.entries(entries || {})) {
       if (!e || typeof e !== 'object') continue;
       this.store.set(k, {
-        value: typeof e.value === 'string' ? e.value : '',
+        value: typeof e.value === 'string' ? V.decodeValue(e.value, e.enc) : '',
         version: version(e.version && e.version.counter, e.version && e.version.node),
         deleted: e.deleted === true,
         expiresAt: Number(e.expires_at) || 0,
         deletedAt: Number(e.deleted_at) || 0,
         ...(e.type ? { type: String(e.type), baseCounter: Number(e.base_counter) || 0, baseNode: String(e.base_node || '') } : {}),
+        ...proofFields(e),
       });
     }
   }
@@ -224,7 +340,7 @@ class KvStore {
     // Keys are user data: __proto__ must be an own property, not a setter.
     const entries = Object.create(null);
     for (const [k, e] of this.store) {
-      const out = { value: e.value, version: { counter: e.version.counter, node: e.version.node } };
+      const out = { ...V.encodeValue(e.value), version: { counter: e.version.counter, node: e.version.node } };
       if (e.deleted) out.deleted = true;
       if (e.expiresAt) out.expires_at = e.expiresAt;
       if (e.deletedAt) out.deleted_at = e.deletedAt;
@@ -233,6 +349,9 @@ class KvStore {
         if (e.baseCounter) out.base_counter = e.baseCounter;
         if (e.baseNode) out.base_node = e.baseNode;
       }
+      if (e.by) out.by = e.by;
+      if (e.sig) out.sig = e.sig;
+      if (e.was) out.was = e.was;
       entries[k] = out;
     }
     return { clock: this.clock, entries };
@@ -253,7 +372,7 @@ class KvStore {
     for (const [key, e] of this.store) {
       if (!KvStore.visible(e, now)) continue;
       liveKeys++;
-      const bytes = Buffer.byteLength(e.value, 'utf8');
+      const bytes = V.byteSize(e.value);
       if (maxValueBytes > 0 && bytes > maxValueBytes) oversized.push({ key, bytes });
     }
     oversized.sort((a, b) => b.bytes - a.bytes || compareWireStrings(a.key, b.key));
@@ -272,7 +391,7 @@ class KvStore {
     // unchanged is refused outright, whatever its length. The key matters more
     // than the value — a mangled key becomes a *different* key, so the entry
     // exists under one name here and another everywhere else.
-    if (!representable(key) || !representable(value)) return REFUSAL.NOT_REPRESENTABLE;
+    if (!representable(key) || !representableValue(value)) return REFUSAL.NOT_REPRESENTABLE;
     // Measured as the value will be written on the wire, not as it sits in
     // memory: an unpaired surrogate is escaped to six characters, and a raw
     // length check would wave it through to strand itself.
@@ -282,11 +401,11 @@ class KvStore {
     // can exceed it however badly it escapes. escapedLen counts the quotes,
     // which the reserve covers, so they come back off here.
     if (value.length > MAX_REPLICABLE_VALUE_BYTES / 6
-      && escapedLen(value) - 2 > MAX_REPLICABLE_VALUE_BYTES) {
+      && (V.isBinary(value) ? value.length - 1 : escapedLen(value) - 2) > MAX_REPLICABLE_VALUE_BYTES) {
       return REFUSAL.UNSHIPPABLE;
     }
     const { maxValueBytes, maxKeys } = this.limits;
-    if (maxValueBytes > 0 && Buffer.byteLength(value, 'utf8') > maxValueBytes) return REFUSAL.TOO_LARGE;
+    if (maxValueBytes > 0 && V.byteSize(value) > maxValueBytes) return REFUSAL.TOO_LARGE;
     if (maxKeys <= 0) return null;
     const existing = this.store.get(key);
     if (existing && KvStore.visible(existing, nowSec)) return null; // an update never grows the keyspace
@@ -295,9 +414,57 @@ class KvStore {
     return live < maxKeys ? null : REFUSAL.TOO_MANY_KEYS;
   }
 
-  /** Whether a value of this size may be stored under this key. */
-  admits(key, value, nowSec) {
-    return this.admit(key, value, nowSec) === null;
+  /** The same for a write made on this node. */
+  admitWrite(key, value, nowSec, type = '') {
+    return this.prepare(key, value, nowSec, type).refusal;
+  }
+
+  /** A value of this node as it will be stored: { value, refusal }. */
+  prepare(key, value, nowSec, type) {
+    const refused = (refusal) => ({ value, refusal });
+    if (this.textOnly && V.isBinary(value)) return refused(REFUSAL.BINARY_NOT_YET);
+    if (this.privacy && representable(key) && representableValue(value)) {
+      if (type) {
+        if (this.privacy.privateFor(key)) return refused(REFUSAL.PRIVATE_TYPED);
+      } else {
+        try {
+          value = this.privacy.sealValue(key, value);
+        } catch {
+          return refused(REFUSAL.NO_PRIVATE_KEY);
+        }
+      }
+    }
+    return refused(this.admit(key, value, nowSec));
+  }
+
+  /** A stored value as a reader sees it: { value, private }, private being '', 'open', or 'locked' when this node cannot read it. */
+  reveal(key, type, stored) {
+    if (type) return { value: T.renderTyped(type, stored), private: '' };
+    if (!this.privacy || !V.privateKeyOf(stored)) return { value: stored, private: '' };
+    const value = this.privacy.openValue(key, stored);
+    return value === null ? { value: '', private: 'locked' } : { value, private: 'open' };
+  }
+
+  /**
+   * Writes a value again that is not stored the way it should be, encrypted or not.
+   * It does not change and neither does its expiry. Gives { update, refusal }.
+   */
+  reseal(key) {
+    const e = this.store.get(key);
+    const { value, private: state } = this.reveal(key, '', e.value);
+    if (state === 'locked') return { update: null, refusal: REFUSAL.LOCKED };
+    const { refusal } = this.prepare(key, value);
+    const update = refusal ? null : this.write(key, value, { expiresAt: e.expiresAt });
+    return { update, refusal: refusal || (update ? null : REFUSAL.CLOCK_EXHAUSTED) };
+  }
+
+  /** The keys that should be private, going by their name, and hold a value in plain. */
+  exposed() {
+    const now = this.nowSec();
+    return this.keys().filter((k) => {
+      const e = this.store.get(k);
+      return !e.type && KvStore.visible(e, now) && !V.privateKeyOf(e.value) && this.privacy.privateFor(k);
+    });
   }
 
   /**
@@ -337,6 +504,7 @@ class KvStore {
    */
   static valueHash(e) {
     if (e.deleted || !e.value) return '';
+    if (V.isBinary(e.value)) return createHash('sha256').update(V.toBytes(e.value)).digest('hex');
     // One pass for the usual case; the tree hashes a value whenever it changes.
     if (representable(e.value)) return createHash('sha256').update(e.value, 'utf8').digest('hex');
     // wtf8, not update(value, 'utf8'): the latter substitutes U+FFFD for an
@@ -365,11 +533,6 @@ class KvStore {
 
   static treeHash(key, e) {
     return KvStore.entryHash(key, e, 2).subarray(0, HASH_BYTES);
-  }
-
-  /** What a reader sees: the value, a counter's total, or a set's elements. */
-  static view(e) {
-    return T.renderTyped(e.type, e.value);
   }
 
   static visible(e, nowSec) {
@@ -415,7 +578,11 @@ class KvStore {
         return null;
       }
     }
-    if (!remove && (!this.admits(key, value, now) || (!opt.replace && this.wrongType(key, opt.type, now)))) return null;
+    if (!remove) {
+      const ready = this.prepare(key, value, now, opt.type);
+      if (ready.refusal !== null || (!opt.replace && this.wrongType(key, opt.type, now))) return null;
+      value = ready.value;
+    }
     if (opt.expect) {
       const current = this.store.get(key);
       if (!current || !KvStore.visible(current, now)) {
@@ -426,9 +593,8 @@ class KvStore {
         return null;
       }
     }
-    if (this.clock >= MAX_VERSION_COUNTER) return null;
-    this.clock++;
-    const ver = version(this.clock, this.nodeId);
+    const ver = this.tick();
+    if (!ver) return null;
     const e = remove
       ? { value: '', version: ver, deleted: true, expiresAt: 0, deletedAt: now }
       : { value, version: ver, deleted: false, expiresAt: opt.expiresAt || 0, deletedAt: 0 };
@@ -438,7 +604,13 @@ class KvStore {
     return this.commitLocal(key, e);
   }
 
-  commitLocal(key, e) {
+  signed(key, e) {
+    const { by, sig, was, ...bare } = e;
+    return this.sign ? { ...bare, ...this.sign(KvStore.entryUpdate(key, bare)) } : bare;
+  }
+
+  commitLocal(key, entry) {
+    const e = this.signed(key, entry);
     this.put(key, e);
     this.record(key, e, true);
     this.changed();
@@ -453,18 +625,29 @@ class KvStore {
 
   /** Adds delta to a counter, creating it at zero. Returns as operate does. */
   increment(key, delta) {
-    return this.operate(key, T.TYPE_COUNTER, (state) => T.incrementCounter(state, this.nodeId, delta));
+    return this.operate(key, T.TYPE_COUNTER, (state) => T.incrementCounter(state, this.writer, delta));
   }
 
   /** Adds an element to a set, creating it empty. */
   addElement(key, elem) {
     if (!representable(elem)) return { update: null, refusal: REFUSAL.NOT_REPRESENTABLE };
-    return this.operate(key, T.TYPE_SET, (state) => T.addToSet(state, this.nodeId, elem));
+    return this.operate(key, T.TYPE_SET, (state) => T.addToSet(state, this.writer, elem));
   }
 
   /** Removes an element from a set. */
   removeElement(key, elem) {
     return this.operate(key, T.TYPE_SET, (state) => T.removeFromSet(state, elem));
+  }
+
+  /** Gives one field of a map a value, creating the map empty. */
+  setField(key, name, value) {
+    if (!representable(name) || !representable(value)) return { update: null, refusal: REFUSAL.NOT_REPRESENTABLE };
+    return this.operate(key, T.TYPE_MAP, (state) => T.setField(state, this.writer, name, value));
+  }
+
+  /** Removes one field of a map. */
+  removeField(key, name) {
+    return this.operate(key, T.TYPE_MAP, (state) => T.removeField(state, this.writer, name));
   }
 
   /**
@@ -474,6 +657,7 @@ class KvStore {
   operate(key, type, op) {
     const refused = (refusal) => ({ update: null, refusal });
     if (!representable(key)) return refused(REFUSAL.NOT_REPRESENTABLE);
+    if (this.privacy && this.privacy.privateFor(key)) return refused(REFUSAL.PRIVATE_TYPED);
     const now = this.nowSec();
     const cur = this.store.get(key);
     const live = !!cur && KvStore.visible(cur, now);
@@ -490,11 +674,11 @@ class KvStore {
     if (next === null) return refused(null);
     const refusal = this.admit(key, next, now);
     if (refusal) return refused(refusal);
-    if (this.clock >= MAX_VERSION_COUNTER) return refused(REFUSAL.CLOCK_EXHAUSTED);
-    this.clock++;
+    const ver = this.tick();
+    if (!ver) return refused(REFUSAL.CLOCK_EXHAUSTED);
     return {
       update: this.commitLocal(key, {
-        value: next, version: version(this.clock, this.nodeId), deleted: false, expiresAt: 0, deletedAt: 0,
+        value: next, version: ver, deleted: false, expiresAt: 0, deletedAt: 0,
         type, baseCounter: base.counter, baseNode: base.node,
       }),
       refusal: null,
@@ -539,6 +723,7 @@ class KvStore {
       expiresAt: u.expiresAt || 0,
       deletedAt: deleted && !u.deletedAt ? this.nowSec() : u.deletedAt || 0,
     };
+    Object.assign(e, proofFields(u));
     if (u.type && !deleted) { // a tombstone has no type
       try {
         e = { ...e, value: T.normalizeTyped(u.type, e.value), expiresAt: 0, deletedAt: 0, ...typedFields(u) };
@@ -546,24 +731,44 @@ class KvStore {
         return { applied: false, refusal: typedRefusal(err) };
       }
     }
-    if (u.version.counter > this.clock) this.clock = u.version.counter;
+    if (u.version.counter > this.clock) {
+      // Its own write, and one it does not know of. Once is enough: the skip
+      // clears whatever else is still to come back, and two nodes sharing an
+      // identity would set each other off without end.
+      if (u.version.node === this.nodeId && !this.skipped) this.behind = true;
+      this.clock = u.version.counter;
+    }
     // Staleness first: an update that lost the race would not have been stored
     // whatever its size, so calling it refused reports a divergence that does
     // not exist.
-    const current = this.store.get(u.key);
+    const current = this.counted(u.key);
+    let joined = false;
     if (current) {
       let order = orderOf(e, current);
+      if (order >= 0) this.checkWriter(e, current);
       if (order === 0 && e.type) {
         // Two states of one value: join them, under the newer of the versions.
+        const given = e.value;
         try {
           e.value = T.mergeTyped(e.type, current.value, e.value);
         } catch (err) {
           return { applied: false, refusal: typedRefusal(err) };
         }
         if (versionNewer(current.version, e.version)) e.version = current.version;
-        if (e.value !== current.value || !versionEqual(e.version, current.version)) order = 1;
+        if (e.value !== current.value || !versionEqual(e.version, current.version)) {
+          order = 1;
+          if (e.value !== given || !versionEqual(e.version, u.version)) {
+            // Nobody has signed this. If both parts were, this node does.
+            const both = !!e.sig && !!current.sig;
+            const { by, sig, ...bare } = e;
+            e = both ? this.signed(u.key, bare) : bare;
+            joined = both;
+          }
+        }
       }
       if (order <= 0) return { applied: false, refusal: null };
+    } else {
+      this.checkWriter(e, null);
     }
     // Enforced against a peer as well as a local writer: a limit that the node
     // it protects is the only one unable to fill is not a limit.
@@ -572,9 +777,60 @@ class KvStore {
       if (refusal !== null) return { applied: false, refusal };
     }
     this.put(u.key, e);
+    // Every node that may write the key makes the same of the same two parts, and
+    // signs that, so this one agrees with them although it may not.
+    if (joined) this.place(u.key, e, false);
     this.record(u.key, e, false);
     this.changed();
     return { applied: true, refusal: null };
+  }
+
+  /**
+   * Whether an update would change anything here, so that one that would not need
+   * not be checked. A counter past the clock is a change as well.
+   */
+  wants(u) {
+    if (u.version.counter > this.clock) return true;
+    const current = this.counted(u.key);
+    if (!current) return true;
+    const e = { version: u.version, ...(u.action === KVAction.DELETE ? {} : typedFields(u)) };
+    const order = orderOf(e, current);
+    return order > 0 || (order === 0 && !!e.type
+      && (!versionEqual(u.version, current.version) || (u.value || '') !== current.value));
+  }
+
+  /** The keys whose entry fails a check, sorted, tombstones included. */
+  unlike(check) {
+    const out = [];
+    for (const [k, e] of this.store) if (!check(KvStore.entryUpdate(k, e))) out.push(k);
+    return out.sort(compareWireStrings);
+  }
+
+  /**
+   * Signs an entry as this node's, under a new version. Unlike a rewrite it keeps
+   * the base of a counter or a set, so that operations made elsewhere at the same
+   * time are not lost. Returns the update, or null if there is no such key or no
+   * version left.
+   */
+  vouch(key) {
+    const held = this.store.get(key);
+    const ver = held ? this.tick() : null;
+    if (!ver) return null;
+    const e = { ...held, version: ver };
+    if (e.deleted) Object.assign(e, { value: '', expiresAt: 0, deletedAt: e.deletedAt || this.nowSec() });
+    return this.commitLocal(key, e);
+  }
+
+  /**
+   * Retires the writer id if a replica holds counts under it that this one does
+   * not: they were lost here, and counting on from the older number would
+   * repeat them.
+   */
+  checkWriter(e, current) {
+    if (!e.type || !e.value.includes(this.writer)) return;
+    const mine = current && current.type === e.type ? current.value : '';
+    if (!T.typedAhead(e.type, e.value, mine, this.writer)) return;
+    this.writer = newWriterId();
   }
 
   get(key) {
@@ -586,22 +842,60 @@ class KvStore {
   entry(key) {
     const e = this.store.get(key);
     if (!e || !KvStore.visible(e, this.nowSec())) return null;
-    return KvStore.reading(key, e);
+    return this.reading(key, e);
   }
 
-  static reading(key, e) {
-    return { key, value: KvStore.view(e), version: e.version, expiresAt: e.expiresAt, ...(e.type ? { type: e.type } : {}) };
+  reading(key, e) {
+    const { value, private: state } = this.reveal(key, e.type, e.value);
+    return { key, value, version: e.version, expiresAt: e.expiresAt, ...(e.type ? { type: e.type } : {}), ...(state ? { private: state } : {}) };
   }
 
   /** Every live key with its version and expiry, sorted by key. */
   entries() {
     const now = this.nowSec();
     const out = [];
-    for (const [k, e] of this.store) {
-      if (KvStore.visible(e, now)) out.push(KvStore.reading(k, e));
+    for (const k of this.keys()) {
+      const e = this.store.get(k);
+      if (KvStore.visible(e, now)) out.push(this.reading(k, e));
     }
-    out.sort((a, b) => compareWireStrings(a.key, b.key));
     return out;
+  }
+
+  /** An entry as a listing shows it: only the beginning of a long value. */
+  brief(key, e) {
+    const r = this.reading(key, e);
+    if (V.isBinary(r.value)) return { ...r, value: V.describeValue(r.value), truncated: false, valueLength: V.byteSize(r.value), binary: true };
+    return { ...r, value: r.value.slice(0, 512), truncated: r.value.length > 512, valueLength: r.value.length };
+  }
+
+  /**
+   * Up to limit live keys that sort after a key and contain a text: { total,
+   * offset, entries, next }, next being '' at the end. Because the place is a key and not
+   * a number, writes between two pages cannot make a key that was there all along
+   * appear twice or not at all.
+   */
+  pageAfter({ query = '', after = '', limit = 200 } = {}) {
+    limit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 200)));
+    const needle = String(query).toLowerCase();
+    const now = this.nowSec();
+    const keys = this.keys();
+    const found = [];
+    let total = 0;
+    let offset = 0;
+    let more = false;
+    const from = after ? firstAfter(keys, after) : 0;
+    for (let i = 0; i < keys.length; i++) {
+      const e = this.store.get(keys[i]);
+      if (!KvStore.visible(e, now) || (needle && !keys[i].toLowerCase().includes(needle))) continue;
+      total++;
+      if (i < from) {
+        offset++;
+        continue;
+      }
+      if (found.length < limit) found.push(this.brief(keys[i], e));
+      else more = true;
+    }
+    return { total, offset, entries: found, next: more ? found.at(-1).key : '' };
   }
 
   page({ query = '', offset = 0, limit = 200 } = {}) {
@@ -609,14 +903,9 @@ class KvStore {
     offset = Math.max(0, Math.floor(Number(offset) || 0));
     const needle = String(query).toLowerCase(), now = this.nowSec();
     const keys = [];
-    for (const [k,e] of this.store) if (KvStore.visible(e,now) && k.toLowerCase().includes(needle)) keys.push(k);
-    keys.sort(compareWireStrings);
+    for (const k of this.keys()) if (KvStore.visible(this.store.get(k),now) && (!needle || k.toLowerCase().includes(needle))) keys.push(k);
     if(offset>=keys.length)offset=keys.length ? Math.floor((keys.length-1)/limit)*limit : 0;
-    return { total: keys.length, offset, limit, entries: keys.slice(offset,offset+limit).map(k => {
-      const e=this.store.get(k);
-      const r=KvStore.reading(k,e);
-      return {...r,value:r.value.slice(0,512),truncated:r.value.length>512,valueLength:r.value.length};
-    }) };
+    return { total: keys.length, offset, limit, entries: keys.slice(offset,offset+limit).map(k => this.brief(k,this.store.get(k))) };
   }
 
   size() {
@@ -641,7 +930,7 @@ class KvStore {
     let keys = 0;
     let tombstones = 0;
     for (const [k, e] of this.store) {
-      const size = Buffer.byteLength(e.value, 'utf8');
+      const size = V.byteSize(e.value);
       valueBytes += size;
       if (size > largestValueBytes) {
         largestValueBytes = size;
@@ -661,12 +950,54 @@ class KvStore {
     };
   }
 
-  /** Every entry, tombstones included — the snapshot a joining peer merges. */
-  updates() {
-    const out = [];
-    for (const [k, e] of this.store) out.push(KvStore.entryUpdate(k, e));
-    out.sort((a, b) => compareWireStrings(a.key, b.key));
-    return out;
+  /**
+   * Every entry, tombstones included — the snapshot a joining peer merges —
+   * without what the peer's tree summary shows it already holds.
+   */
+  updates(have = '') {
+    return this.updatesFor(this.keysBeyond(have));
+  }
+
+  /** Names what updates would return. */
+  keysBeyond(have = '') {
+    const beyond = have ? this.tree().keysBeyond(have) : null;
+    return beyond ? beyond.sort(compareWireStrings) : this.keys();
+  }
+
+  /**
+   * Updates for the keys from a position on, stopping before they take more than
+   * maxBytes or there are more than maxCount: { updates, next }, next being the
+   * position to go on from. One entry is returned whatever its size.
+   */
+  updatesFrom(keys, from, maxCount, maxBytes) {
+    const updates = [];
+    let size = 0;
+    for (let i = from; i < keys.length; i++) {
+      const e = this.store.get(keys[i]);
+      if (!e) continue; // reclaimed meanwhile
+      if (updates.length === maxCount || (updates.length && size + e.value.length > maxBytes)) return { updates, next: i };
+      updates.push(KvStore.entryUpdate(keys[i], e));
+      size += keys[i].length + Buffer.byteLength(e.value);
+    }
+    return { updates, next: keys.length };
+  }
+
+  /** Whether this store has an update: 'it', 'other' for something newer, or 'not'. */
+  holds(u) {
+    const cur = this.store.get(u.key);
+    if (!cur) return 'not';
+    const deleted = u.action === KVAction.DELETE;
+    const e = { version: u.version, ...(deleted ? {} : typedFields(u)) };
+    const order = orderOf(e, cur);
+    if (order !== 0) return order < 0 ? 'other' : 'not';
+    if (e.type) {
+      try {
+        return T.mergeTyped(e.type, cur.value, u.value) === cur.value ? 'it' : 'not';
+      } catch {
+        return 'not';
+      }
+    }
+    return cur.deleted === deleted && (deleted || cur.value === u.value) ? 'it' : 'not';
   }
 
   /** Updates for the named keys this node actually holds — how a pull request is answered. */
@@ -680,7 +1011,10 @@ class KvStore {
   }
 
   historyOf(key) {
-    return (this.history.get(key) || []).map((h) => (h.type ? { ...h, value: KvStore.view(h) } : h));
+    return (this.history.get(key) || []).map((h) => {
+      const { value, private: state } = this.reveal(key, h.type, h.value);
+      return { ...h, value, ...(state ? { private: state } : {}) };
+    });
   }
 
   /**
@@ -697,7 +1031,7 @@ class KvStore {
    */
   digest(after, limit) {
     const keys = [];
-    for (const [k, e] of this.store) if (!e.type && (after === '' || compareWireStrings(k, after) > 0)) keys.push(k);
+    for (const [k, e] of this.store) if (!e.type && !this.barred.has(k) && (after === '' || compareWireStrings(k, after) > 0)) keys.push(k);
     keys.sort(compareWireStrings);
     const batch = keys.length > limit ? keys.slice(0, limit) : keys;
     // hi is exclusive and has to be the last key's exact successor, so the next
@@ -773,7 +1107,7 @@ class KvStore {
     const advertised = new Set();
     for (const adv of d.entries) {
       advertised.add(adv.key);
-      const local = this.store.get(adv.key);
+      const local = this.counted(adv.key);
       if (!local) {
         pull.push(adv.key);
         continue;
@@ -783,7 +1117,7 @@ class KvStore {
       if (take) pull.push(adv.key);
     }
     for (const [k, e] of this.store) {
-      if (advertised.has(k)) continue;
+      if (advertised.has(k) || this.barred.has(k)) continue;
       if (!e.type && KvStore.inDigestRange(k, d.lo, d.hi)) push.push(KvStore.entryUpdate(k, e));
     }
     push.sort((a, b) => compareWireStrings(a.key, b.key));
@@ -841,7 +1175,7 @@ class KvStore {
     const seen = new Set();
     for (const adv of leaf.entries) {
       seen.add(adv.key);
-      const local = this.store.get(adv.key);
+      const local = this.counted(adv.key);
       const { give, take } = local ? KvStore.compare(local, adv) : { give: false, take: true };
       if (give) push.push(KvStore.entryUpdate(adv.key, local));
       if (take) pull.push(adv.key);
@@ -866,7 +1200,8 @@ class KvStore {
     let swept = 0;
     for (const [k, e] of this.store) {
       if (e.deleted || !KvStore.expired(e, now)) continue;
-      this.put(k, { ...e, value: '', deleted: true, deletedAt: now });
+      const was = e.sig ? KvStore.valueHash(e) : '';
+      this.put(k, { ...e, value: '', deleted: true, deletedAt: now, ...(was ? { was } : {}) });
       swept++;
     }
     if (swept > 0) this.changed();
@@ -903,6 +1238,7 @@ class KvStore {
       expiresAt: e.expiresAt,
       deletedAt: e.deletedAt,
       ...typedFields(e),
+      ...proofFields(e),
     };
   }
 }

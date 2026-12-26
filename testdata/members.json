@@ -1,0 +1,35 @@
+{
+  "secret": "73f9af07e5b199b0af76dd1c82b8a5bccf9c2c46c668e5063572bbeb1407e528",
+  "public": "94ecfc5f7e220707d00cc7d19bb3c5503d1e2ed8a803c8e4e3e7116771265bec32fe5e94adb040cb19a4a0cb84a45ec871f668ece0b8d10138f8478068e898dd",
+  "member": "712c6fbf0e4d26387483e80da1d1606e",
+  "psk": "s3cret",
+  "cluster": "home",
+  "frame": {
+    "kind": 6,
+    "ts": 1767225600,
+    "body": "{\"from\":\"10.0.0.1:3137\",\"nick\":\"зоя\"}",
+    "frame": "e4061aa3030102030405060708090a0b0c0d0e0f1011121314151617182073a0d5680b7066cbd4140f97ed4b83d5e81b4e30beaf1c7f1c4226b38046bbc574927835b11f5949bc9ff716c205e7ca0e833d167b294e457dc4fbb5159ea1792a5b43ff52d6eeaa21a691ed8a129ffb394788de462adba046f5885b9f7a5f661dd44bedc645fcea85376cfeeebfbb1bf57493f90e82b19d003e4c8a76abaf7ba668696c11adf2458fbfafd0abebf8100adbbdaa699c96514c6b9b863033fb7205e420315654d0fba38d024a2a8be3f9dca61ff683c5e749a08ea83cd09addf0",
+    "forged": "e4061aa3030202030405060708090a0b0c0d0e0f10111213141516171894edc7be2a585f16a4ee645e0e8b6c2296537804d84b61c3e5e787efc7fc2483dd6e73c832983d2449e5c6d0c9ec4ed28a98093f5c7b19f6a5f29bf8c7a84b9bd391106148c9e3844c7313cd19f93f85043995a79ce12236c776a61bb9718e631968c945dbceb833d212f18240a89018955eab3c9a9affbebaaaa9ed1112716b52169c6ad94a604a72e22ac1141861dd1cfa8fc16b654d858be11bf2e26c08dc5a3bfa01b39af31a31e71ef6c4b67d7578d7b38e60f4e53c3e160785afd1399e52"
+  },
+  "chat": {
+    "sender": "10.0.0.1:3137",
+    "nick": "зоя",
+    "text": "line one\n\u003cb\u003e\u0026two",
+    "ts": 1767225600,
+    "action": true,
+    "seq": 7,
+    "node": "n-1",
+    "key": "lOz8X34iBwfQDMfRm7PFUD0eLtioA8jk4+cRZ3EmW+wy/l6UrbBAyxmkoMuEpF7IcfZo7OC40QE4+EeAaOiY3Q==",
+    "sig": "53sl3Ug9JnZTJox5ohbUzIMhr0By7HYLdrgDqhbkgo6ovI5wgUvCec9k+K+JNe6MjAvAmdygKtIIRnvHhoNTig=="
+  },
+  "record": {
+    "member": "00112233445566778899aabbccddeeff",
+    "role": "reader",
+    "nick": "télé",
+    "node": "n-2",
+    "seq": 3,
+    "at": 1767225600,
+    "by": "lOz8X34iBwfQDMfRm7PFUD0eLtioA8jk4+cRZ3EmW+wy/l6UrbBAyxmkoMuEpF7IcfZo7OC40QE4+EeAaOiY3Q==",
+    "sig": "nDka8s5cuqr14z896+VYPwF/JGZyC1ft5y9ieWBFELPk82R6561eLUsEkSW/n4p0GE9WEqkfAjKaBY5nii0RTQ=="
+  }
+}

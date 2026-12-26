@@ -5,9 +5,13 @@ import com.nexusriot.rezoagwe.proto.DecodeError
 import com.nexusriot.rezoagwe.proto.DecodeException
 import com.nexusriot.rezoagwe.proto.Hello
 import com.nexusriot.rezoagwe.proto.KVAction
+import com.nexusriot.rezoagwe.proto.KVBatch
 import com.nexusriot.rezoagwe.proto.KVUpdate
 import com.nexusriot.rezoagwe.proto.Kind
+import com.nexusriot.rezoagwe.proto.StateResponse
+import com.nexusriot.rezoagwe.proto.Version
 import com.nexusriot.rezoagwe.proto.WireJson
+import com.nexusriot.rezoagwe.proto.valueOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -73,23 +77,6 @@ class CodecTest {
     }
 
     /**
-     * Key derivation has to match the Go implementation exactly, or this app
-     * silently cannot talk to any cluster. These vectors come from the Go
-     * `proto.DeriveKey`.
-     */
-    @Test
-    fun keyDerivationMatchesGo() {
-        assertEquals(
-            "557630ced9a5d93a06aa171910b5453186a09d1db4cc1f22c16ca0aa6b4b7eec",
-            Codec.deriveKey("", "rezoagwe").toHex(),
-        )
-        assertEquals(
-            "02e49ce58c95bd03572f543a1a2b99a9bd3d9a5e65e2b9196ea4865898efb43c",
-            Codec.deriveKey("s3cret", "prod").toHex(),
-        )
-    }
-
-    /**
      * The fingerprint is the one thing two devices that cannot talk are told to
      * compare, and the Go node, this app and the desktop client all print it.
      * It therefore has to be the same function everywhere. It was not: this port
@@ -100,9 +87,9 @@ class CodecTest {
      */
     @Test
     fun keyFingerprintMatchesGo() {
-        assertEquals("a4b7437d", Codec.keyFingerprint("", "rezoagwe"))
-        assertEquals("f3e8452a", Codec.keyFingerprint("s3cret", "prod"))
-        assertEquals("b526a31e", Codec.keyFingerprint("demo", "hwtest"))
+        assertEquals("4501509b", Codec.keyFingerprint("", "rezoagwe"))
+        assertEquals("0439919f", Codec.keyFingerprint("s3cret", "prod"))
+        assertEquals("ac4dfc2e", Codec.keyFingerprint("demo", "hwtest"))
     }
 
     /**
@@ -116,29 +103,7 @@ class CodecTest {
         assertNotEquals(keyPrefix, Codec.keyFingerprint("demo", "hwtest"))
     }
 
-    /**
-     * A real frame produced by the Go node, decoded here: it proves the framing,
-     * the MAC input order and the JSON field names all agree across the two
-     * implementations. The clock is pinned to the frame's own timestamp so the
-     * skew check does not turn this into a test with a shelf life.
-     */
-    @Test
-    fun decodesFrameProducedByGo() {
-        val frame = GO_FRAME.fromHex()
-        val codec = Codec("s3cret", "prod", now = { GO_FRAME_TS * 1000 })
-
-        val decoded = codec.decode(frame)
-        assertEquals(Kind.KV, decoded.kind)
-
-        val update = WireJson.decodeFromString<KVUpdate>(String(decoded.body))
-        assertEquals(KVAction.SET, update.action)
-        assertEquals("colour", update.key)
-        assertEquals("blue", update.value)
-        assertEquals(7L, update.version.counter)
-        assertEquals("go-node", update.version.node)
-    }
-
-    /** The reverse direction: what this app encodes has to be what Go expects to read. */
+    /** What this app encodes has to be what Go expects to read; how it is sealed is in WireVectorsTest. */
     @Test
     fun encodesFrameGoCanRead() {
         val update = KVUpdate(
@@ -154,8 +119,67 @@ class CodecTest {
         )
 
         val frame = Codec("s3cret", "prod").encode(Kind.KV, update)
-        assertEquals(Kind.KV, frame[0])
-        assertEquals(Codec.HEADER_LEN + body.length, frame.size)
+        assertEquals(Codec.SEALED_OVERHEAD + body.length, frame.size)
+        assertTrue("the packet can be read on the network", "colour" !in String(frame, Charsets.ISO_8859_1))
+    }
+
+    private fun forms(c: Codec, addr: String) = c.message(Kind.HELLO, Hello()).frames(addr).map { it[0] == Codec.SEALED_MAGIC }
+
+    @Test
+    fun `a peer gets the form it was last heard in, and both when it was not heard`() {
+        var now = 1_000_000_000L
+        val c = Codec("k", "c", allowUnencrypted = true, now = { now })
+        assertEquals(listOf(true, false), forms(c, "a:1"))
+        c.heard("a:1", c.decode(Codec("k", "c", allowUnencrypted = true, now = { now }).message(Kind.HELLO, Hello()).signed!!))
+        assertEquals(listOf(false), forms(c, "a:1"))
+        c.understands("a:1")
+        assertEquals(listOf(true), forms(c, "a:1"))
+        now += 31_000
+        assertEquals(listOf(true, false), forms(c, "a:1"))
+        assertEquals(0, c.links().size)
+        assertEquals(listOf(true), forms(Codec("k", "c"), "a:1"))
+    }
+
+    @Test
+    fun `a message sent both ways is taken once, whichever arrives first`() {
+        for (order in listOf(listOf(0, 1), listOf(1, 0))) {
+            val frames = Codec("k", "c", allowUnencrypted = true).message(Kind.HELLO, Hello()).frames("x:1")
+            val to = Codec("k", "c", allowUnencrypted = true)
+            to.decode(frames[order[0]])
+            assertRejects(DecodeError.TWIN) { to.decode(frames[order[1]]) }
+            assertRejects(DecodeError.REPLAY) { to.decode(frames[order[0]]) }
+        }
+    }
+
+    @Test
+    fun `a refused unencrypted packet does not use up its encrypted twin`() {
+        val (sealed, signed) = Codec("k", "c", allowUnencrypted = true).message(Kind.HELLO, Hello(from = "x:1")).frames("x:1")
+        val strict = Codec("k", "c")
+        assertRejects(DecodeError.UNENCRYPTED) { strict.decode(signed) }
+        strict.decode(sealed)
+    }
+
+    @Test
+    fun `an unencrypted packet leaves out binary values, and is not sent for one alone`() {
+        val c = Codec("k", "c", allowUnencrypted = true)
+        val bin = KVUpdate(KVAction.SET, "b", valueOf(byteArrayOf(-1)), Version(1, "n"))
+        val text = bin.copy(key = "t", value = "x")
+        assertEquals(1, c.message(Kind.KV, bin).frames("a:1").size)
+        assertEquals(null, c.message(Kind.KV_BATCH, KVBatch(listOf(bin))).signed)
+        val batch = c.message(Kind.KV_BATCH, KVBatch(listOf(bin, text)))
+        assertEquals(listOf(text), WireJson.decodeFromString<KVBatch>(String(c.decode(batch.signed!!).body)).updates)
+        val state = c.message(Kind.STATE_RESPONSE, StateResponse(kv = listOf(bin, text)))
+        assertEquals(listOf(text), WireJson.decodeFromString<StateResponse>(String(c.decode(state.signed!!).body)).kv)
+        assertEquals(listOf(bin, text), WireJson.decodeFromString<StateResponse>(String(Codec("k", "c").decode(state.sealed).body)).kv)
+    }
+
+    @Test
+    fun `a further key is opened, never used to send`() {
+        val next = Codec("new", "c", accept = listOf("old"))
+        val old = Codec("old", "c")
+        assertEquals(Codec.keyFingerprint("old", "c"), next.decode(old.encode(Kind.HELLO, Hello())).key)
+        assertEquals(listOf(Codec.keyFingerprint("old", "c")), next.acceptedKeys())
+        assertRejects(DecodeError.BAD_MAC) { old.decode(next.encode(Kind.HELLO, Hello())) }
     }
 
     /** Fields Go omits with `omitempty` must not be written, or the wire drifts apart. */
@@ -205,17 +229,4 @@ class CodecTest {
     }
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
-
-    private fun String.fromHex(): ByteArray =
-        chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-    companion object {
-        private const val GO_FRAME =
-            "00f22451949b5ebb9e000000006a7efed20c99f6e1b637e6b1604e08b2168d0cea" +
-                "c41edf41f1e81f52429255b1cf25c7777b22616374696f6e223a22736574222c22" +
-                "6b6579223a22636f6c6f7572222c2276616c7565223a22626c7565222c22766572" +
-                "73696f6e223a7b22636f756e746572223a372c226e6f6465223a22676f2d6e6f64" +
-                "65227d7d"
-        private const val GO_FRAME_TS = 1786707666L
-    }
 }
